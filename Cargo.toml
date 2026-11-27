@@ -20,9 +20,8 @@ repository.workspace = true
 readme = "README.md"
 
 [lints.rust]
-# pgrx 0.12.9 emits an internal `cfg(pgrx_embed)` that newer rustc's check-cfg
-# doesn't know about; declare it so `clippy -D warnings` stays clean. Revisit on a
-# pgrx upgrade.
+# pgrx emits an internal `cfg(pgrx_embed)` that rustc's check-cfg doesn't know
+# about; declare it so `clippy -D warnings` stays clean.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pgrx_embed)'] }
 
 [lib]
@@ -35,23 +34,20 @@ path = "./src/bin/pgrx_embed.rs"
 
 [features]
 default = ["pg17"]
-# pg12/pg13 are declared because pgrx's pg_module_magic! references them; they're
-# not in the CI matrix (supported majors are pg14-pg17).
-pg12 = ["pgrx/pg12", "pgrx-tests/pg12"]
-pg13 = ["pgrx/pg13", "pgrx-tests/pg13"]
-pg14 = ["pgrx/pg14", "pgrx-tests/pg14"]
+# Supported majors in pgrx 0.20 are pg15-pg18; the CI matrix covers pg16/pg17.
 pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
 pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
 pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 # Enables the pgrx integration-test harness (`cargo pgrx test`).
 pg_test = []
 
 [dependencies]
 brindle-core = { path = "crates/brindle-core" }
-pgrx = "=0.12.9"
+pgrx = "=0.20.1"
 
 [dev-dependencies]
-pgrx-tests = "=0.12.9"
+pgrx-tests = "=0.20.1"
 
 [profile.dev]
 panic = "unwind"
