@@ -78,7 +78,7 @@ fine for tiny result sets and catastrophic for large ones. The principled fix is
 │  Core (pure Rust, no Postgres deps — unit-testable)         │
 │   • vector type / views over f32 (later f16, int8)          │
 │   • distance kernels: L2², cosine, inner product (SIMD)     │
-│   • quantization: scalar → binary (Phase 5)                 │
+│   • quantization: RaBitQ codes + exact re-rank              │
 │   • RRF fusion                                              │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -181,6 +181,8 @@ crates/brindle-core/  # pure core: no pgrx, plain `cargo test -p brindle-core`
                     #   predicate-aware traversal, codec
     filter.rs       # predicate model: equality + numeric ranges, AND
     fusion.rs       # RRF over ranked lists
+    quantize.rs     # RaBitQ (1-bit) and 8-bit scalar codes, distance
+                    #   estimators, exact re-rank
   benches/          # criterion micro-benchmarks (distance, graph decode)
 src/                # the extension: Postgres boundary only
   lib.rs            # pg_module_magic, extension entry, #[pg_extern] surface
@@ -198,8 +200,9 @@ benches/sql/        # SQL benchmarks run against a live index
 tests/sql/          # SQL tests against a committed database
 ```
 
-Not built, and where it will go when it is: `quantize.rs` (RaBitQ, Phase 5), in
-`crates/brindle-core/src/`. `hnsw.rs` is one
+`quantize.rs` is the quantizer core only — nothing in the index stores or
+searches codes yet; that needs the paged storage of Phase 3, so the graph can
+keep codes resident and fetch full vectors only to re-rank. `hnsw.rs` is one
 module rather than the `hnsw/` package this section used to predict — splitting
 it is worth doing when it stops being navigable, not before.
 
