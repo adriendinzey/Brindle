@@ -51,10 +51,12 @@ jobs:
 
   test:
     name: clippy + test (pg${{ matrix.pg }})
-    # Pinned, not ubuntu-latest: from 26.04 on, `apt install libclang-dev` brings
-    # libclang 21, and the bindgen that pgrx 0.12.9 pins (0.70) then generates
-    # Postgres structs with no fields, so pgrx-pg-sys itself fails to compile.
-    # Unpin together with a pgrx upgrade whose bindgen supports that libclang.
+    # Pinned, not ubuntu-latest: 26.04+ ships libclang 21 (via libclang-dev).
+    # pgrx 0.12.9's bindgen (0.70) could not parse it — it generated Postgres
+    # structs with no fields and pgrx-pg-sys failed to compile, which is what
+    # had turned CI red. pgrx 0.20's bindgen (0.73) may well handle libclang 21,
+    # but that is unverified here, so the pin stays until a green run on
+    # ubuntu-latest confirms it; then it can be lifted.
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
