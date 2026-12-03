@@ -20,7 +20,7 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - id: check
         run: |
@@ -44,7 +44,7 @@ jobs:
       matrix:
         pg: [16, 17]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Duplicated from ci.yml rather than factored into a composite action (this
       # workflow only runs on tags, so the duplication cost is low); keep both in
