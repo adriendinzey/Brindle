@@ -144,7 +144,7 @@ fn parse_elt(
 
 /// `amoptions`: parse and validate a `WITH (...)` clause into [`BrindleOptions`].
 #[pg_guard]
-pub(super) unsafe extern "C" fn amoptions(
+pub(super) unsafe extern "C-unwind" fn amoptions(
     reloptions: pg_sys::Datum,
     validate: bool,
 ) -> *mut pg_sys::bytea {
