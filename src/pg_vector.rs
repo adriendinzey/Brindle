@@ -321,8 +321,14 @@ unsafe impl BoxRet for BrindleVector {
 }
 
 unsafe impl SqlTranslatable for BrindleVector {
-    const TYPE_IDENT: &'static str = SQL_NAME;
-    const TYPE_ORIGIN: TypeOrigin = TypeOrigin::External;
+    // brindle_vector is created by this extension's shell-type `extension_sql!`,
+    // so the SQL generator must emit that CREATE TYPE before any function that
+    // takes or returns it. `ThisExtension` plus the resolved Rust-type ident are
+    // what the dependency graph matches on (the shape pgrx's own derives emit);
+    // `External` makes the generator skip that ordering and emit a function
+    // referencing the type before it exists.
+    const TYPE_IDENT: &'static str = pgrx::pgrx_resolved_type!(BrindleVector);
+    const TYPE_ORIGIN: TypeOrigin = TypeOrigin::ThisExtension;
     const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = Ok(SqlMappingRef::literal(SQL_NAME));
     const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
         Ok(ReturnsRef::One(SqlMappingRef::literal(SQL_NAME)));
