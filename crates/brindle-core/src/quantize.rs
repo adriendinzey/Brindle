@@ -109,8 +109,10 @@ pub trait Quantizer {
 
     /// Fit a quantizer for `dim`-dimensional vectors under `metric` to a
     /// sample representative of the data. Errs on `dim == 0`, an empty sample,
-    /// or a sample vector of the wrong length, with a non-finite component, or
-    /// with a norm above 1e16 (which every other entry point refuses too).
+    /// or a sample vector of the wrong length, with a non-finite component, or —
+    /// under L2 and inner product — with a norm above 1e16. Encoding and query
+    /// preparation refuse the same vectors. Cosine has no norm limit, since only
+    /// the direction is encoded.
     fn fit<'a, I>(metric: Metric, dim: usize, sample: I) -> Result<Self, QuantizeError>
     where
         Self: Sized,
@@ -474,6 +476,9 @@ impl Rotation {
 /// into `u64` words. The rotation runs in `dim` rounded up to a multiple of 64,
 /// so the bits are exactly 1/32 of the `f32` vector's size when `dim` is a
 /// multiple of 64; the factors add 12 bytes on top.
+///
+/// Fit on a sample without extreme outliers: the centroid is a plain mean, so a
+/// single enormous vector drags it away from the rest and costs recall.
 ///
 /// The persisted state is `(metric, centroid, seed)` — the rotation is
 /// regenerated from the seed — and [`Rabitq::new`] rebuilds an identical
@@ -1406,8 +1411,9 @@ mod tests {
 
     #[test]
     fn rabitq_with_rerank_keeps_95_percent_of_exact_recall() {
-        // Neither fixture lets a shortlist win by swallowing a whole cluster
-        // unnoticed: the first is a single blob, 50× the 200-long shortlist.
+        // The low-rank blob is the demanding one, 50× the 200-long shortlist. A
+        // cluster of the other fixture (~156 vectors) fits inside the shortlist,
+        // which large_clusters_need_a_deeper_rerank covers.
         let mut rng = Rng(7);
         for (name, all) in [
             ("low rank", low_rank(&mut rng, 10_050, 128, 16, 0.1)),
@@ -1687,6 +1693,11 @@ mod tests {
             let q = Q::fit(metric, 64, [ok.as_slice()]).unwrap();
             let mut code = vec![0u8; q.code_len()];
             assert_eq!(q.encode(&huge, &mut code), Err(QuantizeError::OutOfRange));
+            // Norm 1.6e16, just past the limit.
+            assert_eq!(
+                q.encode(&[2e15; 64], &mut code),
+                Err(QuantizeError::OutOfRange)
+            );
             assert!(matches!(
                 q.prepare_query(&huge),
                 Err(QuantizeError::OutOfRange)
