@@ -20,8 +20,10 @@
 //! cargo bench -p brindle-core --bench distance
 //! ```
 
+use std::hint::black_box;
+
 use brindle_core::distance::{cosine_distance, inner_product, l2_squared};
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
 /// Embedding dimensions representative of common models.
 const DIMS: [usize; 3] = [128, 768, 1536];

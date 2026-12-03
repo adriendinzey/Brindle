@@ -15,8 +15,10 @@
 //! GRAPH_ROWS=100000 GRAPH_DIMS=128 cargo bench -p brindle-core --bench graph_decode
 //! ```
 
+use std::hint::black_box;
+
 use brindle_core::hnsw::{Hnsw, HnswParams};
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 
 fn env_usize(key: &str, default: usize) -> usize {
     std::env::var(key)
