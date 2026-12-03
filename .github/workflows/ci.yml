@@ -26,7 +26,11 @@ jobs:
 
   test:
     name: clippy + test (pg${{ matrix.pg }})
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: from 26.04 on, `apt install libclang-dev` brings
+    # libclang 21, and the bindgen that pgrx 0.12.9 pins (0.70) then generates
+    # Postgres structs with no fields, so pgrx-pg-sys itself fails to compile.
+    # Unpin together with a pgrx upgrade whose bindgen supports that libclang.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

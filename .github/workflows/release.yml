@@ -35,7 +35,10 @@ jobs:
   package:
     name: Package pg${{ matrix.pg }}
     needs: check-version
-    runs-on: ubuntu-latest
+    # Pinned for the same reason as CI's pgrx jobs: on ubuntu-latest (26.04+)
+    # libclang 21 breaks the bindgen pgrx 0.12.9 pins. Also keeps the shipped
+    # .so built against 24.04's older glibc, so it loads on more hosts.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
