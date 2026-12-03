@@ -33,9 +33,9 @@
 
 use std::collections::HashMap;
 
+use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::spi::{SpiClient, SpiError};
-use pgrx::{IntoDatum, PgOid};
 
 use brindle_core::fusion;
 
@@ -263,11 +263,11 @@ fn run(
     let query_text = query_text.filter(|t| !t.trim().is_empty());
 
     Spi::connect(|client| {
-        let resolved = resolve(&client, relation, id_column, vector_column, text_column)?;
+        let resolved = resolve(client, relation, id_column, vector_column, text_column)?;
 
-        let vector_ids = vector_ids(&client, &resolved, query_vec, depth)?;
+        let vector_ids = vector_ids(client, &resolved, query_vec, depth)?;
         let text_ids = match query_text {
-            Some(text) => text_ids(&client, &resolved, text, config, depth)?,
+            Some(text) => text_ids(client, &resolved, text, config, depth)?,
             None => Vec::new(),
         };
 
@@ -341,9 +341,7 @@ fn resolve(
         text_arg(Some(vector_column)),
         text_arg(Some(text_column)),
     ];
-    let table = client
-        .select(SQL, None, Some(args))
-        .map_err(HybridError::Spi)?;
+    let table = client.select(SQL, None, &args).map_err(HybridError::Spi)?;
     // The outer SELECT has no FROM, so it yields exactly one row whatever the
     // subqueries find.
     let row = table
@@ -485,7 +483,9 @@ fn vector_ids(
     // argument's own storage as a bind datum.
     let query = BrindleVector::from_slice(query_vec.as_slice()).map_err(HybridError::Vector)?;
     let args = vec![
-        (PgOid::from(pg_vector::type_oid()), query.into_datum()),
+        // SAFETY: the datum is a brindle_vector this call just built and owns,
+        // paired with the catalog OID of that same type.
+        unsafe { DatumWithOid::new(query, pg_vector::type_oid()) },
         int8_arg(depth as i64),
     ];
     fetch_ids(client, &sql, args)
@@ -546,11 +546,9 @@ fn text_ids(
 fn fetch_ids(
     client: &SpiClient<'_>,
     sql: &str,
-    args: Vec<(PgOid, Option<pg_sys::Datum>)>,
+    args: Vec<DatumWithOid<'_>>,
 ) -> Result<Vec<i64>, HybridError> {
-    let table = client
-        .select(sql, None, Some(args))
-        .map_err(HybridError::Spi)?;
+    let table = client.select(sql, None, &args).map_err(HybridError::Spi)?;
     let mut ids = Vec::new();
     for row in table {
         if let Some(id) = row.get::<i64>(1).map_err(HybridError::Spi)? {
@@ -599,16 +597,13 @@ fn fuse(
 }
 
 /// A text SPI argument, NULL when absent.
-fn text_arg(value: Option<&str>) -> (PgOid, Option<pg_sys::Datum>) {
-    (
-        PgOid::from(pg_sys::TEXTOID),
-        value.and_then(|v| v.into_datum()),
-    )
+fn text_arg(value: Option<&str>) -> DatumWithOid<'_> {
+    DatumWithOid::from(value)
 }
 
 /// A `bigint` SPI argument.
-fn int8_arg(value: i64) -> (PgOid, Option<pg_sys::Datum>) {
-    (PgOid::from(pg_sys::INT8OID), value.into_datum())
+fn int8_arg<'a>(value: i64) -> DatumWithOid<'a> {
+    DatumWithOid::from(value)
 }
 
 // The pgrx test harness looks every #[pg_test] up in a schema named `tests`.
@@ -671,7 +666,7 @@ mod tests {
     fn hybrid(call: &str) -> Vec<Row> {
         Spi::connect(|client| {
             client
-                .select(call, None, None)
+                .select(call, None, &[])
                 .expect("hybrid call")
                 .map(|row| Row {
                     id: row.get::<i64>(1).expect("id").expect("id not null") as i32,

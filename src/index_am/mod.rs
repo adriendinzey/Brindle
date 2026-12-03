@@ -17,7 +17,7 @@ pub mod storage;
 
 use core::ffi::c_void;
 
-use pgrx::itemptr::{item_pointer_get_both, item_pointer_set_all};
+use pgrx::itemptr::item_pointer_get_both;
 use pgrx::prelude::*;
 use pgrx::{pg_guard, pg_sys, Array, FromDatum, PgBox};
 
@@ -164,7 +164,7 @@ unsafe fn f32_vec_from_array_datum(datum: pg_sys::Datum) -> Vec<f32> {
 
 /// Per-tuple callback for `table_index_build_scan`.
 #[pg_guard]
-unsafe extern "C" fn build_callback(
+unsafe extern "C-unwind" fn build_callback(
     index: pg_sys::Relation,
     tid: pg_sys::ItemPointer,
     values: *mut pg_sys::Datum,
@@ -197,7 +197,7 @@ unsafe extern "C" fn build_callback(
 }
 
 #[pg_guard]
-unsafe extern "C" fn ambuild(
+unsafe extern "C-unwind" fn ambuild(
     heap: pg_sys::Relation,
     index: pg_sys::Relation,
     index_info: *mut pg_sys::IndexInfo,
@@ -254,7 +254,7 @@ unsafe extern "C" fn ambuild(
 }
 
 #[pg_guard]
-unsafe extern "C" fn ambuildempty(index: pg_sys::Relation) {
+unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     // As in `ambuild`: whatever was staged is superseded by the empty image.
     storage::forget_pending(index);
 
@@ -298,7 +298,7 @@ unsafe extern "C" fn ambuildempty(index: pg_sys::Relation) {
 // Signature fixed by the index AM ABI.
 #[allow(clippy::too_many_arguments)]
 #[pg_guard]
-unsafe extern "C" fn aminsert(
+unsafe extern "C-unwind" fn aminsert(
     index: pg_sys::Relation,
     values: *mut pg_sys::Datum,
     isnull: *mut bool,
@@ -350,7 +350,7 @@ unsafe extern "C" fn aminsert(
 /// index without bound. Compaction has to renumber node ids and the pointer
 /// table with them.
 #[pg_guard]
-unsafe extern "C" fn ambulkdelete(
+unsafe extern "C-unwind" fn ambulkdelete(
     info: *mut pg_sys::IndexVacuumInfo,
     stats: *mut pg_sys::IndexBulkDeleteResult,
     callback: pg_sys::IndexBulkDeleteCallback,
@@ -373,7 +373,7 @@ unsafe extern "C" fn ambulkdelete(
     let unrankable_before = unrankable.len();
     for (id, &(block, offset)) in tids.iter().enumerate() {
         let mut tid = pg_sys::ItemPointerData::default();
-        item_pointer_set_all(&mut tid, block, offset);
+        pg_sys::ItemPointerSet(&mut tid, block, offset);
         // SAFETY: VACUUM's own callback, given its own state and a tuple id
         // that lives for the call.
         if is_dead(&mut tid, callback_state) {
@@ -388,7 +388,7 @@ unsafe extern "C" fn ambulkdelete(
     // by position.
     unrankable.retain(|&((block, offset), _)| {
         let mut tid = pg_sys::ItemPointerData::default();
-        item_pointer_set_all(&mut tid, block, offset);
+        pg_sys::ItemPointerSet(&mut tid, block, offset);
         // SAFETY: as above — VACUUM's own callback and state, and a tuple id
         // that lives for the call.
         !is_dead(&mut tid, callback_state)
@@ -422,7 +422,7 @@ unsafe extern "C" fn ambulkdelete(
 }
 
 #[pg_guard]
-unsafe extern "C" fn amvacuumcleanup(
+unsafe extern "C-unwind" fn amvacuumcleanup(
     info: *mut pg_sys::IndexVacuumInfo,
     stats: *mut pg_sys::IndexBulkDeleteResult,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
@@ -499,7 +499,7 @@ unsafe extern "C" fn amvacuumcleanup(
 // Signature fixed by the index AM ABI.
 #[allow(clippy::too_many_arguments)]
 #[pg_guard]
-unsafe extern "C" fn amcostestimate(
+unsafe extern "C-unwind" fn amcostestimate(
     root: *mut pg_sys::PlannerInfo,
     path: *mut pg_sys::IndexPath,
     loop_count: f64,
@@ -562,7 +562,7 @@ unsafe extern "C" fn amcostestimate(
 }
 
 #[pg_guard]
-unsafe extern "C" fn amvalidate(_opclass_oid: pg_sys::Oid) -> bool {
+unsafe extern "C-unwind" fn amvalidate(_opclass_oid: pg_sys::Oid) -> bool {
     // TODO: check the support functions an operator class must supply — proc 1's
     // signature, and that procs 2 and 3 return codes this build understands — so
     // a malformed class is rejected here rather than at the first build.
@@ -619,7 +619,7 @@ mod tests {
     fn plan_of(sql: &str) -> String {
         Spi::connect(|client| {
             client
-                .select(&format!("EXPLAIN (COSTS OFF) {sql}"), None, None)
+                .select(&format!("EXPLAIN (COSTS OFF) {sql}"), None, &[])
                 .expect("explain")
                 .filter_map(|row| row.get::<String>(1).expect("plan line"))
                 .collect::<Vec<String>>()
@@ -1172,7 +1172,10 @@ mod tests {
     /// # Safety
     /// `state` must point at the `Vec<TidPair>` of doomed tuples.
     #[pg_guard]
-    unsafe extern "C" fn tid_is_doomed(tid: pg_sys::ItemPointer, state: *mut c_void) -> bool {
+    unsafe extern "C-unwind" fn tid_is_doomed(
+        tid: pg_sys::ItemPointer,
+        state: *mut c_void,
+    ) -> bool {
         let doomed = &*state.cast::<Vec<TidPair>>();
         doomed.contains(&item_pointer_get_both(*tid))
     }

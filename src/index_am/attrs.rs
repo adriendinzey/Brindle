@@ -120,7 +120,7 @@ pub unsafe fn row_from_datums(
             None => error!(
                 "brindle: column {} of the index has type {}, which cannot be filtered on",
                 col + 2,
-                typoid.as_u32()
+                typoid.to_u32()
             ),
         }
     }

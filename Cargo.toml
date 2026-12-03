@@ -27,11 +27,6 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pgrx_embed)'] }
 [lib]
 crate-type = ["cdylib", "lib"]
 
-# Required by pgrx for SQL generation (`cargo pgrx schema`/`install`/`test`).
-[[bin]]
-name = "pgrx_embed_brindle"
-path = "./src/bin/pgrx_embed.rs"
-
 [features]
 default = ["pg17"]
 # Supported majors in pgrx 0.20 are pg15-pg18; the CI matrix covers pg16/pg17.

@@ -26,7 +26,7 @@ pub mod pg_vector;
 /// function or index callback in this extension can run, which is the only
 /// point at which custom GUCs and reloptions may be registered.
 #[pg_guard]
-pub extern "C" fn _PG_init() {
+pub extern "C-unwind" fn _PG_init() {
     guc::init();
     index_am::options::init();
     index_am::storage::init_executor_hook();

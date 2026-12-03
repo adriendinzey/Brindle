@@ -35,7 +35,6 @@
 
 use core::ffi::{c_int, c_void};
 
-use pgrx::itemptr::item_pointer_set_all;
 use pgrx::prelude::*;
 use pgrx::{pg_guard, pg_sys};
 
@@ -239,7 +238,7 @@ struct ScanState {
 ///
 /// # Safety
 /// `arg` must point at a live [`ScanState`].
-unsafe extern "C" fn free_scan_state(arg: *mut c_void) {
+unsafe extern "C-unwind" fn free_scan_state(arg: *mut c_void) {
     let state = arg.cast::<ScanState>();
     if !(*state).search.is_null() {
         drop(Box::from_raw((*state).search));
@@ -278,7 +277,7 @@ unsafe fn scan_search<'a>(scan: pg_sys::IndexScanDesc) -> &'a mut ScanSearch {
 }
 
 #[pg_guard]
-pub(super) unsafe extern "C" fn ambeginscan(
+pub(super) unsafe extern "C-unwind" fn ambeginscan(
     index: pg_sys::Relation,
     nkeys: c_int,
     norderbys: c_int,
@@ -295,7 +294,7 @@ pub(super) unsafe extern "C" fn ambeginscan(
 }
 
 #[pg_guard]
-pub(super) unsafe extern "C" fn amrescan(
+pub(super) unsafe extern "C-unwind" fn amrescan(
     scan: pg_sys::IndexScanDesc,
     keys: pg_sys::ScanKey,
     _nkeys: c_int,
@@ -373,7 +372,7 @@ pub(super) unsafe extern "C" fn amrescan(
 }
 
 #[pg_guard]
-pub(super) unsafe extern "C" fn amgettuple(
+pub(super) unsafe extern "C-unwind" fn amgettuple(
     scan: pg_sys::IndexScanDesc,
     direction: pg_sys::ScanDirection::Type,
 ) -> bool {
@@ -389,7 +388,7 @@ pub(super) unsafe extern "C" fn amgettuple(
     let recheck = search.recheck;
     match search.next() {
         Ok(Some((block, offset))) => {
-            item_pointer_set_all(&mut (*scan).xs_heaptid, block, offset);
+            pg_sys::ItemPointerSet(&mut (*scan).xs_heaptid, block, offset);
             // Only the rows this scan could not filter for itself need
             // re-testing. Writing `false` here unconditionally — which is what
             // this did while nothing ever set it — silently discards the
@@ -407,7 +406,7 @@ pub(super) unsafe extern "C" fn amgettuple(
 }
 
 #[pg_guard]
-pub(super) unsafe extern "C" fn amendscan(scan: pg_sys::IndexScanDesc) {
+pub(super) unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     let state = (*scan).opaque.cast::<ScanState>();
     if !state.is_null() {
         // The state itself stays allocated: its reset callback is still
@@ -471,7 +470,7 @@ mod tests {
         let explain = format!("EXPLAIN (COSTS OFF) {sql}");
         Spi::connect(|client| {
             client
-                .select(explain.as_str(), None, None)
+                .select(explain.as_str(), None, &[])
                 .expect("explain")
                 .filter_map(|row| row.get::<String>(1).expect("plan line"))
                 .collect::<Vec<String>>()
@@ -1089,7 +1088,7 @@ mod tests {
 
         let rows = Spi::connect(|client| {
             client
-                .select("EXECUTE nearest(NULL)", None, None)
+                .select("EXECUTE nearest(NULL)", None, &[])
                 .expect("execute")
                 .count()
         });

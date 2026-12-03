@@ -20,10 +20,10 @@ use std::ffi::CString;
 
 use pgrx::callconv::{Arg, ArgAbi, BoxRet, FcInfo};
 use pgrx::pgrx_sql_entity_graph::metadata::{
-    ArgumentError, Returns, ReturnsError, SqlMapping, SqlTranslatable,
+    ArgumentError, ReturnsError, ReturnsRef, SqlMappingRef, SqlTranslatable, TypeOrigin,
 };
 use pgrx::prelude::*;
-use pgrx::{varlena, Array, FromDatum, IntoDatum};
+use pgrx::{Array, FromDatum, IntoDatum};
 
 use brindle_core::distance;
 
@@ -177,7 +177,9 @@ impl BrindleVector {
         // copied from a slice that cannot overlap a fresh allocation.
         unsafe {
             let header = pg_sys::palloc0(size).cast::<VectorHeader>();
-            varlena::set_varsize_4b(header.cast(), size as i32);
+            // Stamp the 4-byte varlena header (SET_VARSIZE_4B): the total length
+            // lives in the high 30 bits, the low 2 are the uncompressed-4B flag (0).
+            *header.cast::<u32>() = (size as u32) << 2;
             (*header).dim = values.len() as u16;
             core::ptr::copy_nonoverlapping(
                 values.as_ptr(),
@@ -217,7 +219,7 @@ impl BrindleVector {
     unsafe fn from_detoasted(header: NonNull<VectorHeader>) -> Self {
         let dim = (*header.as_ptr()).dim as usize;
         let expected = DATA_OFFSET + dim * size_of::<f32>();
-        if varlena::varsize(header.as_ptr().cast()) != expected {
+        if pg_sys::varsize_any(header.as_ptr().cast()) != expected {
             error!("brindle: corrupt brindle_vector value");
         }
         Self(header)
@@ -319,13 +321,11 @@ unsafe impl BoxRet for BrindleVector {
 }
 
 unsafe impl SqlTranslatable for BrindleVector {
-    fn argument_sql() -> Result<SqlMapping, ArgumentError> {
-        Ok(SqlMapping::As(SQL_NAME.into()))
-    }
-
-    fn return_sql() -> Result<Returns, ReturnsError> {
-        Ok(Returns::One(SqlMapping::As(SQL_NAME.into())))
-    }
+    const TYPE_IDENT: &'static str = SQL_NAME;
+    const TYPE_ORIGIN: TypeOrigin = TypeOrigin::External;
+    const ARGUMENT_SQL: Result<SqlMappingRef, ArgumentError> = Ok(SqlMappingRef::literal(SQL_NAME));
+    const RETURN_SQL: Result<ReturnsRef, ReturnsError> =
+        Ok(ReturnsRef::One(SqlMappingRef::literal(SQL_NAME)));
 }
 
 extension_sql!(

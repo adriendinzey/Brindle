@@ -268,10 +268,8 @@ fn decode_meta(bytes: &[u8; META_SIZE]) -> (u32, u32, u64, u64) {
 /// First usable byte in a page: right after the (maxaligned) standard header,
 /// where the line-pointer array would normally start. We store no line
 /// pointers; `pd_lower` marks the end of the chunk instead.
-// SAFETY: MAXALIGN is a pure const computation (unsafe only by inheritance
-// from its cfg-dependent constant).
 const PAGE_CONTENTS_OFFSET: usize =
-    unsafe { pg_sys::MAXALIGN(core::mem::size_of::<pg_sys::PageHeaderData>()) };
+    pg_sys::maxalign(core::mem::size_of::<pg_sys::PageHeaderData>());
 
 /// Usable bytes per data page.
 const PAGE_CHUNK_CAPACITY: usize = pg_sys::BLCKSZ as usize - PAGE_CONTENTS_OFFSET;
@@ -1257,7 +1255,7 @@ pub fn init_executor_hook() {
 
 /// Flush staged rows, then hand on to the rest of the hook chain.
 #[pg_guard]
-unsafe extern "C" fn executor_start(query_desc: *mut pg_sys::QueryDesc, eflags: i32) {
+unsafe extern "C-unwind" fn executor_start(query_desc: *mut pg_sys::QueryDesc, eflags: i32) {
     // Before delegating, not after: `standard_ExecutorStart` is what builds the
     // plan state, and the flush wants to happen while this is still plainly the
     // leader's own transaction doing an ordinary write.
@@ -1465,7 +1463,10 @@ pub fn flush_pending() {
 /// server enters crash recovery — a whole-cluster restart in place of one failed
 /// transaction.
 #[pg_guard]
-unsafe extern "C" fn xact_callback(event: pg_sys::XactEvent::Type, _arg: *mut core::ffi::c_void) {
+unsafe extern "C-unwind" fn xact_callback(
+    event: pg_sys::XactEvent::Type,
+    _arg: *mut core::ffi::c_void,
+) {
     match event {
         // PRE_PREPARE matters as much as PRE_COMMIT: a two-phase transaction
         // that only reached PREPARE would otherwise have its rows dropped here
@@ -1531,7 +1532,7 @@ unsafe extern "C" fn xact_callback(event: pg_sys::XactEvent::Type, _arg: *mut co
 ///
 /// `#[pg_guard]` for the reason given on [`xact_callback`].
 #[pg_guard]
-unsafe extern "C" fn subxact_callback(
+unsafe extern "C-unwind" fn subxact_callback(
     event: pg_sys::SubXactEvent::Type,
     my: pg_sys::SubTransactionId,
     parent: pg_sys::SubTransactionId,

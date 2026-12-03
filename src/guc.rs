@@ -50,9 +50,9 @@ const MAX_EF_SEARCH: i32 = 10_000;
 /// Register brindle's GUCs. Call once from `_PG_init`.
 pub fn init() {
     GucRegistry::define_int_guc(
-        "brindle.ef_search",
-        "Candidate pool size for brindle index scans.",
-        "Larger values raise recall and cost. This is also the ceiling on how \
+        c"brindle.ef_search",
+        c"Candidate pool size for brindle index scans.",
+        c"Larger values raise recall and cost. This is also the ceiling on how \
          many rows a scan can return: a LIMIT above it comes back short, so \
          raise this to see further. Applies per query, and needs no rebuild.",
         &EF_SEARCH,
@@ -62,9 +62,9 @@ pub fn init() {
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
-        "brindle.cache_max_mb",
-        "Largest decoded index a backend will keep in memory.",
-        "A scan decodes the whole index before it can walk it, so the first \
+        c"brindle.cache_max_mb",
+        c"Largest decoded index a backend will keep in memory.",
+        c"A scan decodes the whole index before it can walk it, so the first \
          query in a backend pays for that and later ones reuse it. This bounds \
          all of a backend's copies together, not each one, and the copies are \
          per backend rather than shared — so the server-wide cost is this times \
