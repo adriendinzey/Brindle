@@ -22,6 +22,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::f32::consts::FRAC_1_SQRT_2;
 use std::fmt;
 
 use crate::distance::DistanceError;
@@ -39,6 +40,8 @@ pub enum QuantizeError {
     /// A component was NaN or infinite. Rejected rather than encoded because a
     /// single one would poison the fitted range or centroid for every code.
     NonFinite { index: usize },
+    /// A vector was too long for estimates to stay finite in `f32`.
+    OutOfRange,
     /// A code buffer was not [`Quantizer::code_len`] bytes long.
     CodeLength { expected: usize, got: usize },
     /// A re-rank candidate had no vector to re-score against.
@@ -61,6 +64,12 @@ impl fmt::Display for QuantizeError {
             QuantizeError::EmptySample => write!(f, "cannot fit a quantizer to no vectors"),
             QuantizeError::NonFinite { index } => {
                 write!(f, "vector component {index} is not finite")
+            }
+            QuantizeError::OutOfRange => {
+                write!(
+                    f,
+                    "vector norm exceeds the quantizable limit of {MAX_NORM:e}"
+                )
             }
             QuantizeError::CodeLength { expected, got } => {
                 write!(f, "code is {got} bytes, expected {expected}")
@@ -100,7 +109,8 @@ pub trait Quantizer {
 
     /// Fit a quantizer for `dim`-dimensional vectors under `metric` to a
     /// sample representative of the data. Errs on `dim == 0`, an empty sample,
-    /// or a sample vector of the wrong length or with a non-finite component.
+    /// or a sample vector of the wrong length, with a non-finite component, or
+    /// with a norm above 1e16 (which every other entry point refuses too).
     fn fit<'a, I>(metric: Metric, dim: usize, sample: I) -> Result<Self, QuantizeError>
     where
         Self: Sized,
@@ -132,10 +142,18 @@ pub trait Quantizer {
     fn estimate_distance(&self, query: &Self::Query, code: &[u8]) -> Result<f32, QuantizeError>;
 }
 
-/// Validate `v` against `dim` and return the factor that maps it into the
-/// space the metric compares in: unit length for cosine (a zero vector stays
-/// zero), unchanged otherwise. `f64`, because a subnormal norm's reciprocal
-/// overflows `f32`.
+/// Longest vector a quantizer accepts (after normalization, for cosine).
+///
+/// Squared norms are stored as `f32`, so past ~1e19 they overflow and the
+/// estimates turn into infinities and NaNs — which rank last, hiding exactly
+/// the true neighbours. The margin below that keeps every product in the
+/// estimators finite too.
+const MAX_NORM: f64 = 1e16;
+
+/// Validate `v` against `dim` and [`MAX_NORM`], and return the factor that maps
+/// it into the space the metric compares in: unit length for cosine (a zero
+/// vector stays zero), unchanged otherwise. `f64`, because a subnormal norm's
+/// reciprocal overflows `f32`.
 fn metric_scale(metric: Metric, v: &[f32], dim: usize) -> Result<f64, QuantizeError> {
     if v.len() != dim {
         return Err(QuantizeError::DimensionMismatch {
@@ -146,15 +164,37 @@ fn metric_scale(metric: Metric, v: &[f32], dim: usize) -> Result<f64, QuantizeEr
     if let Some(index) = v.iter().position(|x| !x.is_finite()) {
         return Err(QuantizeError::NonFinite { index });
     }
-    if metric != Metric::Cosine {
-        return Ok(1.0);
+    let norm = norm_sq(v).sqrt();
+    if metric == Metric::Cosine {
+        return Ok(if norm > 0.0 { 1.0 / norm } else { 0.0 });
     }
-    let norm = v
-        .iter()
-        .map(|&x| f64::from(x) * f64::from(x))
-        .sum::<f64>()
-        .sqrt();
-    Ok(if norm > 0.0 { 1.0 / norm } else { 0.0 })
+    if norm > MAX_NORM {
+        return Err(QuantizeError::OutOfRange);
+    }
+    Ok(1.0)
+}
+
+fn norm_sq(v: &[f32]) -> f64 {
+    v.iter().map(|&x| f64::from(x) * f64::from(x)).sum()
+}
+
+/// The sample's first vector must exist and match `dim` before anything is
+/// allocated from `dim`, which is otherwise an unchecked caller's number.
+fn check_fit<'a, I>(dim: usize, sample: &mut std::iter::Peekable<I>) -> Result<(), QuantizeError>
+where
+    I: Iterator<Item = &'a [f32]>,
+{
+    if dim == 0 {
+        return Err(QuantizeError::EmptyVector);
+    }
+    match sample.peek() {
+        None => Err(QuantizeError::EmptySample),
+        Some(v) if v.len() != dim => Err(QuantizeError::DimensionMismatch {
+            expected: dim,
+            got: v.len(),
+        }),
+        Some(_) => Ok(()),
+    }
 }
 
 fn check_code_len(code: &[u8], expected: usize) -> Result<(), QuantizeError> {
@@ -202,12 +242,10 @@ impl Quantizer for ScalarQuantizer {
     where
         I: IntoIterator<Item = &'a [f32]>,
     {
-        if dim == 0 {
-            return Err(QuantizeError::EmptyVector);
-        }
+        let mut sample = sample.into_iter().peekable();
+        check_fit(dim, &mut sample)?;
         let mut lower = vec![f32::INFINITY; dim];
         let mut upper = vec![f32::NEG_INFINITY; dim];
-        let mut fitted = 0usize;
         for v in sample {
             let scale = metric_scale(metric, v, dim)?;
             for ((lo, hi), &x) in lower.iter_mut().zip(upper.iter_mut()).zip(v) {
@@ -215,10 +253,6 @@ impl Quantizer for ScalarQuantizer {
                 *lo = lo.min(x);
                 *hi = hi.max(x);
             }
-            fitted += 1;
-        }
-        if fitted == 0 {
-            return Err(QuantizeError::EmptySample);
         }
         let step = lower
             .iter()
@@ -345,19 +379,17 @@ fn walsh_hadamard(x: &mut [f32]) {
 ///
 /// RaBitQ's analysis assumes a uniformly random rotation; storing one as a
 /// dense matrix costs `len²` floats per index (9 MB at 1 536 dimensions) and
-/// `len²` multiplies per vector. This is a structured stand-in of the kind
-/// RaBitQ implementations use: each round flips signs at random, then applies
-/// a normalized Hadamard transform to the largest power-of-two block — the
-/// leading one on even rounds, the trailing one on odd. Both steps are
-/// orthogonal, so the whole is too.
+/// `len²` multiplies per vector. This is the structured stand-in RaBitQ
+/// implementations use: each round flips signs at random, applies a normalized
+/// Hadamard transform to the largest power-of-two block — the leading one on
+/// even rounds, the trailing one on odd — and, when the block is short of
+/// `len`, mixes the two halves with a 45° butterfly. Every step is orthogonal,
+/// so the whole is too.
 ///
-/// When `len` is not a power of two the two blocks overlap (by at least 64
-/// components, since the block is more than half of `len`), and the overlap is
-/// what mixes them: whatever one round spreads into it, the next spreads across
-/// the other block. A butterfly between the halves, as some implementations
-/// add, measured worse here — it hands half of a component's weight to a
-/// partner the next round's block does not cover, so a basis vector came out
-/// with a component near 10/√len instead of 5/√len.
+/// The butterfly is load-bearing. The two blocks overlap by only
+/// `2·block − len` components — 64 of 960 — and without it that overlap is the
+/// only way energy crosses between the halves, so vectors concentrated in one
+/// half stay partly concentrated and the error bound stops holding.
 #[derive(Debug, Clone)]
 struct Rotation {
     len: usize,
@@ -368,11 +400,9 @@ struct Rotation {
 }
 
 impl Rotation {
-    /// Dense data hides a weak rotation; sparse data does not. Over 90 000
-    /// estimates on 768-d vectors with four non-zero components, two rounds
-    /// leave ±3σ covering 98.8% with the worst estimate 22σ out, three 99.65%
-    /// and 9.8σ, four 99.65% and 4.6σ — what a Gaussian predicts (99.73%, and
-    /// ~4.4σ for the largest of that many draws).
+    /// Enough for input concentrated on a few axes, or in one half, to come out
+    /// looking like any other direction; the estimator's error statistics on
+    /// such input are what show it when there are too few.
     const ROUNDS: usize = 4;
 
     fn new(len: usize, seed: u64) -> Self {
@@ -390,7 +420,7 @@ impl Rotation {
         let block = self.block.min(n);
         let scale = (block as f32).sqrt().recip();
         for (round, signs) in self.signs.chunks_exact((n / 64).max(1)).enumerate() {
-            for (chunk, &word) in x.chunks_exact_mut(64).zip(signs) {
+            for (chunk, &word) in x.as_chunks_mut::<64>().0.iter_mut().zip(signs) {
                 for (j, v) in chunk.iter_mut().enumerate() {
                     let flip = ((word >> j) & 1) as u32;
                     *v = f32::from_bits(v.to_bits() ^ (flip << 31));
@@ -404,6 +434,14 @@ impl Rotation {
             walsh_hadamard(part);
             for v in part.iter_mut() {
                 *v *= scale;
+            }
+            if block < n {
+                let (a, b) = x.split_at_mut(n / 2);
+                for (u, v) in a.iter_mut().zip(b.iter_mut()) {
+                    let (s, d) = ((*u + *v) * FRAC_1_SQRT_2, (*u - *v) * FRAC_1_SQRT_2);
+                    *u = s;
+                    *v = d;
+                }
             }
         }
     }
@@ -501,7 +539,7 @@ impl Factors {
 
 impl Rabitq {
     /// Bits per component of a prepared query, the paper's choice. Measured,
-    /// the rounding moves an estimate by 0.13–0.16σ on average, against the
+    /// the rounding moves an estimate by 0.13–0.18σ on average, against the
     /// ~0.8σ the 1-bit code itself contributes.
     const QUERY_BITS: usize = 4;
 
@@ -514,7 +552,7 @@ impl Rabitq {
 
     /// A quantizer with the given centroid and rotation seed — what a stored
     /// index rebuilds its quantizer from. `dim` is the centroid's length. Errs
-    /// on an empty or non-finite centroid.
+    /// on an empty, non-finite, or out-of-range centroid.
     pub fn new(metric: Metric, centroid: Vec<f32>, seed: u64) -> Result<Self, QuantizeError> {
         if centroid.is_empty() {
             return Err(QuantizeError::EmptyVector);
@@ -522,14 +560,14 @@ impl Rabitq {
         if let Some(index) = centroid.iter().position(|x| !x.is_finite()) {
             return Err(QuantizeError::NonFinite { index });
         }
-        let centroid_norm_sq = centroid
-            .iter()
-            .map(|&c| f64::from(c) * f64::from(c))
-            .sum::<f64>() as f32;
+        let centroid_norm_sq = norm_sq(&centroid);
+        if centroid_norm_sq.sqrt() > MAX_NORM {
+            return Err(QuantizeError::OutOfRange);
+        }
         let padded = centroid.len().div_ceil(64) * 64;
         Ok(Self {
             metric,
-            centroid_norm_sq,
+            centroid_norm_sq: centroid_norm_sq as f32,
             seed,
             rotation: Rotation::new(padded, seed),
             centroid,
@@ -561,12 +599,12 @@ impl Rabitq {
     /// The bound is probabilistic over the random rotation: the paper proves
     /// it holds with probability at least `1 − 2·exp(−c₀·ε₀²)`. In practice the
     /// error is close to Gaussian, so ±1.9σ covers ~94% of pairs and ±3σ
-    /// (scale this by `3.0 / BOUND_SIGMAS`) ~99.7% — measured at 93.8–94.2%
-    /// and 99.7% across the test fixtures, query rounding included. σ itself
+    /// (scale this by `3.0 / BOUND_SIGMAS`) ~99.7% — measured at 93.4–94.2%
+    /// and 99.6–99.7% across the test fixtures, query rounding included. σ itself
     /// models only the 1-bit code; the query's 4-bit rounding adds a further
-    /// 0.13–0.16σ on average.
+    /// 0.13–0.18σ on average.
     pub fn error_bound(&self, query: &RabitqQuery, code: &[u8]) -> Result<f32, QuantizeError> {
-        let (factors, _) = self.split_code(code)?;
+        let (factors, _) = self.split_code(query, code)?;
         Ok(Self::BOUND_SIGMAS * factors.sigma * query.norm)
     }
 
@@ -627,9 +665,13 @@ impl Rabitq {
         }
     }
 
-    /// Validate a code's length and split it into its factors and its sign
-    /// words.
-    fn split_code<'c>(&self, code: &'c [u8]) -> Result<(Factors, &'c [[u8; 8]]), QuantizeError> {
+    /// Validate a query–code pair and split the code into its factors and its
+    /// sign words.
+    fn split_code<'c>(
+        &self,
+        query: &RabitqQuery,
+        code: &'c [u8],
+    ) -> Result<(Factors, &'c [[u8; 8]]), QuantizeError> {
         check_code_len(code, self.code_len())?;
         let Some((head, bits)) = code.split_first_chunk::<{ Factors::BYTES }>() else {
             return Err(QuantizeError::CodeLength {
@@ -637,7 +679,11 @@ impl Rabitq {
                 got: code.len(),
             });
         };
-        Ok((Factors::from_bytes(*head), bits.as_chunks::<8>().0))
+        let (words, _) = bits.as_chunks::<8>();
+        if query.planes.len() != words.len() {
+            return Err(QuantizeError::QueryMismatch);
+        }
+        Ok((Factors::from_bytes(*head), words))
     }
 }
 
@@ -650,9 +696,8 @@ impl Quantizer for Rabitq {
     where
         I: IntoIterator<Item = &'a [f32]>,
     {
-        if dim == 0 {
-            return Err(QuantizeError::EmptyVector);
-        }
+        let mut sample = sample.into_iter().peekable();
+        check_fit(dim, &mut sample)?;
         let mut sum = vec![0.0f64; dim];
         let mut fitted = 0usize;
         for v in sample {
@@ -661,9 +706,6 @@ impl Quantizer for Rabitq {
                 *s += f64::from(x) * scale;
             }
             fitted += 1;
-        }
-        if fitted == 0 {
-            return Err(QuantizeError::EmptySample);
         }
         let centroid = sum.iter().map(|&s| (s / fitted as f64) as f32).collect();
         Self::new(metric, centroid, Self::DEFAULT_SEED)
@@ -697,7 +739,7 @@ impl Quantizer for Rabitq {
         };
         *head = factors.to_bytes();
         let (words, _) = bits.as_chunks_mut::<8>();
-        for (word, chunk) in words.iter_mut().zip(rotated.chunks_exact(64)) {
+        for (word, chunk) in words.iter_mut().zip(rotated.as_chunks::<64>().0) {
             let signs = chunk
                 .iter()
                 .enumerate()
@@ -720,7 +762,7 @@ impl Quantizer for Rabitq {
 
         let mut planes = vec![[0u64; Self::QUERY_BITS]; rotated.len() / 64];
         let mut level_sum = 0u64;
-        for (word_planes, chunk) in planes.iter_mut().zip(rotated.chunks_exact(64)) {
+        for (word_planes, chunk) in planes.iter_mut().zip(rotated.as_chunks::<64>().0) {
             for (j, &x) in chunk.iter().enumerate() {
                 let level = if step > 0.0 {
                     ((x - lower) / step).round().clamp(0.0, max_level) as u64
@@ -750,10 +792,7 @@ impl Quantizer for Rabitq {
     }
 
     fn estimate_distance(&self, query: &RabitqQuery, code: &[u8]) -> Result<f32, QuantizeError> {
-        let (factors, words) = self.split_code(code)?;
-        if query.planes.len() != words.len() {
-            return Err(QuantizeError::QueryMismatch);
-        }
+        let (factors, words) = self.split_code(query, code)?;
         let mut ones = 0u64;
         let mut weighted = 0u64;
         for (word, planes) in words.iter().zip(&query.planes) {
@@ -806,18 +845,25 @@ impl Eq for Scored {}
 /// How many candidates per requested result [`QuantizedVectors::search`]
 /// re-ranks when the caller has no better figure: the `r` in `r·k`.
 ///
-/// Measured with RaBitQ over 10 000 vectors, recall@10 against an exact scan:
+/// How deep it has to be depends on the data far more than on the code. RaBitQ,
+/// 10 000 vectors, 128-d, L2, recall@10 against an exact scan:
 ///
-/// | data (128-d)                 | r = 1 | 5    | 10   | 20   | 50   |
-/// |------------------------------|-------|------|------|------|------|
-/// | 64 Gaussian clusters, L2     | 0.26  | 0.73 | 0.94 | 1.00 | 1.00 |
-/// | rank-16 subspace + noise, L2 | 0.60  | 0.98 | 1.00 | 1.00 | 1.00 |
-/// | isotropic Gaussian, L2       | 0.28  | 0.60 | 0.77 | 0.88 | 0.98 |
+/// | data                             | r = 1 | 10   | 20   | 50   | 100  |
+/// |----------------------------------|-------|------|------|------|------|
+/// | rank-16 subspace + noise         | 0.60  | 1.00 | 1.00 | 1.00 | 1.00 |
+/// | 64 clusters of ~156              | 0.26  | 0.94 | 1.00 | 1.00 | 1.00 |
+/// | isotropic Gaussian               | 0.28  | 0.77 | 0.88 | 0.98 | 1.00 |
+/// | 8 clusters of ~1 250             | 0.10  | 0.49 | 0.66 | 0.94 | 1.00 |
+/// | 2 clusters of ~5 000, very tight | 0.01  | 0.04 | 0.09 | 0.18 | 0.30 |
 ///
-/// 20 is the smallest factor that recovers the structured fixtures. The
-/// isotropic row is the worst case, not a typical one: every distance there is
-/// nearly the same, which is also the data graph search itself does worst on
-/// (`docs/BENCHMARKS.md`).
+/// 20 suits data of low intrinsic dimension, or clusters smaller than the
+/// shortlist. It is too shallow for a few large clusters: codes are centred on
+/// one global centroid, so when clusters are tight and far apart the bits mostly
+/// record *which* cluster a vector is in. Raise the factor there, or use
+/// [`ScalarQuantizer`] (recall 1.00 at `r = 2` on every row).
+///
+/// Reproduce with `cargo test --release -p brindle-core recall_table --
+/// --ignored --nocapture`.
 pub const DEFAULT_RERANK_FACTOR: usize = 20;
 
 /// Re-score `candidates` exactly under `metric` and return the `k` nearest as
@@ -840,7 +886,9 @@ where
     F: Fn(usize) -> Option<&'v [f32]>,
 {
     let candidates = candidates.into_iter();
-    let mut scored = Vec::with_capacity(candidates.size_hint().0);
+    // Capped: the hint is the caller's claim, and a range or repeat iterator can
+    // claim more than memory holds.
+    let mut scored = Vec::with_capacity(candidates.size_hint().0.min(4096));
     for id in candidates {
         let v = vector(id).ok_or(QuantizeError::UnknownId { id })?;
         scored.push(Scored {
@@ -956,9 +1004,9 @@ impl<Q: Quantizer> QuantizedVectors<Q> {
     /// pairs, nearest first, with exact distances.
     ///
     /// `rerank_factor` is the recall/cost knob — see
-    /// [`DEFAULT_RERANK_FACTOR`]; `1` re-ranks only the `k` codes the
-    /// estimates already chose, which fixes their order but not their
-    /// membership. `vector` supplies the full-precision vector for an id.
+    /// [`DEFAULT_RERANK_FACTOR`]; `1` (or `0`, treated as `1`) re-ranks only
+    /// the `k` codes the estimates already chose, which fixes their order but
+    /// not their membership. `vector` supplies the full-precision vector for an id.
     pub fn search<'v, F>(
         &self,
         query: &[f32],
@@ -1039,6 +1087,35 @@ mod tests {
             .collect()
     }
 
+    /// Gaussian in components `lo..hi`, zero elsewhere: input a rotation whose
+    /// halves do not mix leaves concentrated.
+    fn banded(rng: &mut Rng, n: usize, dim: usize, lo: usize, hi: usize) -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|_| {
+                let mut v = vec![0.0f32; dim];
+                v[lo..hi].fill_with(|| rng.gaussian());
+                v
+            })
+            .collect()
+    }
+
+    /// Points `A·z + noise` with `z` of `latent` dimensions: one blob, with the
+    /// low intrinsic dimension embeddings have and isotropic Gaussians do not.
+    fn low_rank(rng: &mut Rng, n: usize, dim: usize, latent: usize, noise: f32) -> Vec<Vec<f32>> {
+        let basis: Vec<Vec<f32>> = (0..latent).map(|_| rng.gaussian_vec(dim)).collect();
+        (0..n)
+            .map(|_| {
+                let z = rng.gaussian_vec(latent);
+                (0..dim)
+                    .map(|d| {
+                        basis.iter().zip(&z).map(|(b, &zi)| b[d] * zi).sum::<f32>()
+                            + noise * rng.gaussian()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     fn fit<Q: Quantizer>(metric: Metric, data: &[Vec<f32>]) -> Q {
         Q::fit(metric, data[0].len(), data.iter().map(Vec::as_slice)).unwrap()
     }
@@ -1113,21 +1190,22 @@ mod tests {
     }
 
     #[test]
-    fn rotation_spreads_every_axis() {
-        // A basis vector is the least spread input there is. A random rotation
-        // leaves its largest component near 3.5/√len; a block some round never
-        // reaches, or weight stranded outside the next round's block, shows up
-        // as one far larger.
-        for len in [64, 192, 768, 960] {
+    fn rotation_spreads_every_axis_over_both_halves() {
+        // A basis vector is the least spread input there is. Each half should
+        // end up with half its energy; a half the rotation cannot reach gets a
+        // fraction of that. 448, 960 and 1984 sit just under a power of two,
+        // where the two Hadamard blocks barely overlap.
+        for len in [64, 192, 448, 768, 960, 1984] {
             let rotation = Rotation::new(len, 42);
             for axis in 0..len {
                 let mut e = vec![0.0f32; len];
                 e[axis] = 1.0;
                 rotation.apply(&mut e);
-                let largest = e.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                let (head, tail) = e.split_at(len / 2);
+                let least = dot(head, head).min(dot(tail, tail));
                 assert!(
-                    largest <= 6.0 / (len as f32).sqrt(),
-                    "len {len}, axis {axis}: a component kept {largest}"
+                    least >= 0.2,
+                    "len {len}, axis {axis}: one half got {least:.3} of the energy"
                 );
             }
         }
@@ -1160,6 +1238,10 @@ mod tests {
 
     fn error_stats(metric: Metric, data: &[Vec<f32>], queries: &[Vec<f32>]) -> ErrorStats {
         let set = encode_all(fit::<Rabitq>(metric, data), data);
+        assert!(
+            data.len() * queries.len() >= 10_000,
+            "too few pairs to judge"
+        );
         let rq = set.quantizer();
         let (mut z_sum, mut bound_hits, mut sigma3_hits, mut max_z, mut rounding) =
             (0.0, 0usize, 0usize, 0.0f64, 0.0);
@@ -1181,10 +1263,10 @@ mod tests {
                 max_z = max_z.max(z.abs());
 
                 // The same estimate from the unrounded query.
-                let (factors, words) = rq.split_code(code).unwrap();
+                let (factors, words) = rq.split_code(&prepared, code).unwrap();
                 let signed: f64 = words
                     .iter()
-                    .zip(rotated_q.chunks_exact(64))
+                    .zip(rotated_q.as_chunks::<64>().0)
                     .map(|(w, chunk)| {
                         let w = u64::from_le_bytes(*w);
                         chunk
@@ -1221,6 +1303,12 @@ mod tests {
             ("clustered, 100-d", clustered(&mut rng, 2_020, 100, 32, 0.5)),
             // Not a power of two: the two Hadamard blocks overlap, not coincide.
             ("sparse, 768-d", sparse(&mut rng, 2_020, 768, 4)),
+            // Just under a power of two, all energy in one half.
+            ("tail half, 960-d", banded(&mut rng, 2_020, 960, 512, 960)),
+            (
+                "tail half, 1984-d",
+                banded(&mut rng, 2_020, 1984, 1024, 1984),
+            ),
         ];
         for (name, all) in &fixtures {
             let (data, queries) = all.split_at(2_000);
@@ -1318,24 +1406,70 @@ mod tests {
 
     #[test]
     fn rabitq_with_rerank_keeps_95_percent_of_exact_recall() {
-        // The fixture behind DEFAULT_RERANK_FACTOR's clustered row.
+        // Neither fixture lets a shortlist win by swallowing a whole cluster
+        // unnoticed: the first is a single blob, 50× the 200-long shortlist.
         let mut rng = Rng(7);
-        let all = clustered(&mut rng, 10_050, 128, 64, 0.5);
+        for (name, all) in [
+            ("low rank", low_rank(&mut rng, 10_050, 128, 16, 0.1)),
+            ("64 clusters", clustered(&mut rng, 10_050, 128, 64, 0.5)),
+        ] {
+            let (data, queries) = all.split_at(10_000);
+            for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+                let set = encode_all(fit::<Rabitq>(metric, data), data);
+                let reranked = recall(&set, data, queries, 10, DEFAULT_RERANK_FACTOR);
+                assert!(reranked >= 0.95, "{name}, {metric:?}: recall {reranked:.3}");
+                // Re-rank is what makes the codes usable: the estimates alone
+                // pick a fraction of the true top 10.
+                let estimates_only = recall(&set, data, queries, 10, 1);
+                assert!(
+                    estimates_only < reranked - 0.2,
+                    "{name}, {metric:?}: {estimates_only:.3} without re-rank"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn large_clusters_need_a_deeper_rerank() {
+        // 1 250 vectors per cluster against a shortlist of 200: the default is
+        // not enough, and the remedy its documentation gives has to work.
+        let mut rng = Rng(7);
+        let all = clustered(&mut rng, 10_050, 128, 8, 0.5);
         let (data, queries) = all.split_at(10_000);
-        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-            let set = encode_all(fit::<Rabitq>(metric, data), data);
-            let reranked = recall(&set, data, queries, 10, DEFAULT_RERANK_FACTOR);
-            assert!(
-                reranked >= 0.95,
-                "{metric:?}: recall@10 {reranked:.3} with re-rank"
-            );
-            // Re-rank is what makes the codes usable: the estimates alone pick
-            // a fraction of the true top 10.
-            let estimates_only = recall(&set, data, queries, 10, 1);
-            assert!(
-                estimates_only < reranked,
-                "{metric:?}: {estimates_only:.3} without re-rank vs {reranked:.3} with"
-            );
+        let set = encode_all(fit::<Rabitq>(Metric::L2, data), data);
+        let shallow = recall(&set, data, queries, 10, DEFAULT_RERANK_FACTOR);
+        assert!(shallow >= 0.55, "recall {shallow:.3} at the default depth");
+        let deep = recall(&set, data, queries, 10, 100);
+        assert!(deep >= 0.95, "recall {deep:.3} at r = 100");
+        let scalar = encode_all(fit::<ScalarQuantizer>(Metric::L2, data), data);
+        let scalar = recall(&scalar, data, queries, 10, 2);
+        assert!(scalar >= 0.99, "scalar recall {scalar:.3}");
+    }
+
+    /// Regenerates the table on [`DEFAULT_RERANK_FACTOR`].
+    #[test]
+    #[ignore]
+    fn recall_table() {
+        type Fixture = fn(&mut Rng) -> Vec<Vec<f32>>;
+        let fixtures: [(&str, Fixture); 5] = [
+            ("rank 16", |r| low_rank(r, 10_050, 128, 16, 0.1)),
+            ("64 clusters", |r| clustered(r, 10_050, 128, 64, 0.5)),
+            ("isotropic", |r| {
+                (0..10_050).map(|_| r.gaussian_vec(128)).collect()
+            }),
+            ("8 clusters", |r| clustered(r, 10_050, 128, 8, 0.5)),
+            ("2 tight clusters", |r| clustered(r, 10_050, 128, 2, 0.1)),
+        ];
+        for (name, make) in fixtures {
+            let all = make(&mut Rng(7));
+            let (data, queries) = all.split_at(10_000);
+            let set = encode_all(fit::<Rabitq>(Metric::L2, data), data);
+            let scalar = encode_all(fit::<ScalarQuantizer>(Metric::L2, data), data);
+            print!("{name:>16}:");
+            for r in [1, 10, 20, 50, 100] {
+                print!(" r={r} {:.2}", recall(&set, data, queries, 10, r));
+            }
+            println!(" | scalar r=2 {:.2}", recall(&scalar, data, queries, 10, 2));
         }
     }
 
@@ -1360,6 +1494,37 @@ mod tests {
             let set = encode_all(fit::<ScalarQuantizer>(metric, data), data);
             let r = recall(&set, data, queries, 10, 2);
             assert!(r >= 0.99, "{metric:?}: recall@10 {r:.3}");
+        }
+    }
+
+    #[test]
+    fn scalar_estimates_match_the_true_distance() {
+        // Absolute, not just in rank: a dropped constant ranks identically.
+        let mut rng = Rng(15);
+        let mut data = clustered(&mut rng, 500, 64, 4, 0.5);
+        for v in &mut data {
+            v[7] = 2.5; // constant in the sample, so its step is zero
+        }
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let set = encode_all(fit::<ScalarQuantizer>(metric, &data), &data);
+            let sq = set.quantizer();
+            let query = sq.prepare_query(&data[3]).unwrap();
+            // Rounding is uniform over one step: variance step²/12.
+            let rounding = (norm_sq(&sq.step) / 12.0 / sq.dim() as f64).sqrt();
+            for (id, v) in data.iter().enumerate() {
+                let code = set.code(id).unwrap();
+                let estimate = f64::from(sq.estimate_distance(&query, code).unwrap());
+                let truth = f64::from(metric.distance(&data[3], v).unwrap());
+                let sigma = match metric {
+                    Metric::L2 => 2.0 * truth.sqrt() * rounding,
+                    Metric::Cosine => rounding,
+                    Metric::InnerProduct => norm_sq(&data[3]).sqrt() * rounding,
+                };
+                assert!(
+                    (estimate - truth).abs() <= 5.0 * sigma + 0.01,
+                    "{metric:?}, {id}: estimated {estimate}, true {truth}"
+                );
+            }
         }
     }
 
@@ -1397,7 +1562,7 @@ mod tests {
     /// seed rather than stored, so any change to the rotation, the seed
     /// expansion, or the code layout silently invalidates them. A deliberate
     /// change must update this constant and say so.
-    const REFERENCE_CODES: u64 = 0x72E2_C2F9_894A_224D;
+    const REFERENCE_CODES: u64 = 0x584F_AF68_629D_7AF9;
 
     #[test]
     fn code_format_is_stable() {
@@ -1514,13 +1679,101 @@ mod tests {
         );
     }
 
+    fn rejects_oversized<Q: Quantizer + std::fmt::Debug>() {
+        let (ok, huge) = (vec![1.0f32; 64], vec![1e19f32; 64]);
+        for metric in [Metric::L2, Metric::InnerProduct] {
+            let err = Q::fit(metric, 64, [huge.as_slice()]).unwrap_err();
+            assert_eq!(err, QuantizeError::OutOfRange);
+            let q = Q::fit(metric, 64, [ok.as_slice()]).unwrap();
+            let mut code = vec![0u8; q.code_len()];
+            assert_eq!(q.encode(&huge, &mut code), Err(QuantizeError::OutOfRange));
+            assert!(matches!(
+                q.prepare_query(&huge),
+                Err(QuantizeError::OutOfRange)
+            ));
+        }
+        // Cosine only ever sees the direction.
+        let q = Q::fit(Metric::Cosine, 64, [huge.as_slice()]).unwrap();
+        assert!(q.prepare_query(&huge).is_ok());
+    }
+
+    #[test]
+    fn vectors_too_long_to_estimate_are_refused() {
+        rejects_oversized::<Rabitq>();
+        rejects_oversized::<ScalarQuantizer>();
+        assert_eq!(
+            Rabitq::new(Metric::L2, vec![1e19; 64], 1).unwrap_err(),
+            QuantizeError::OutOfRange
+        );
+        // Just inside the limit, opposite ends: every estimate stays finite.
+        let data = [vec![1e15f32; 64], vec![-1e15f32; 64]];
+        let set = encode_all(fit::<Rabitq>(Metric::L2, &data), &data);
+        let got = set.candidates(&data[0], 2).unwrap();
+        assert!(got.iter().all(|(d, _)| d.is_finite()));
+        assert_eq!(got[0].1, 0);
+    }
+
+    #[test]
+    fn absurd_sizes_are_errors_not_allocations() {
+        let none = std::iter::empty::<&[f32]>;
+        let huge = usize::MAX;
+        assert_eq!(
+            Rabitq::fit(Metric::L2, huge, none()).unwrap_err(),
+            QuantizeError::EmptySample
+        );
+        assert_eq!(
+            ScalarQuantizer::fit(Metric::L2, huge, none()).unwrap_err(),
+            QuantizeError::EmptySample
+        );
+        let short = [1.0f32, 2.0];
+        let mismatch = QuantizeError::DimensionMismatch {
+            expected: huge,
+            got: 2,
+        };
+        assert_eq!(
+            Rabitq::fit(Metric::L2, huge, [short.as_slice()]).unwrap_err(),
+            mismatch
+        );
+        assert_eq!(
+            ScalarQuantizer::fit(Metric::L2, huge, [short.as_slice()]).unwrap_err(),
+            mismatch
+        );
+        let data = vec![vec![0.0f32, 1.0]];
+        assert_eq!(
+            rerank(Metric::L2, &[0.0, 0.0], 0..huge, 1, lookup(&data)).unwrap_err(),
+            QuantizeError::UnknownId { id: 1 }
+        );
+    }
+
+    #[test]
+    fn rerank_factor_and_k_saturate_and_ties_break_by_id() {
+        let tied = |id| Scored { dist: 1.0, id };
+        assert!(tied(1) < tied(2));
+        let data = vec![vec![1.0f32; 64]; 6];
+        let set = encode_all(fit::<Rabitq>(Metric::L2, &data), &data);
+        let ids = |k, factor| -> Vec<usize> {
+            let got = set.search(&data[0], k, factor, lookup(&data)).unwrap();
+            got.into_iter().map(|(_, id)| id).collect()
+        };
+        assert_eq!(ids(3, 0), [0, 1, 2]);
+        assert_eq!(ids(3, usize::MAX), [0, 1, 2]);
+        assert_eq!(ids(usize::MAX / 2 + 1, 2), [0, 1, 2, 3, 4, 5]);
+    }
+
     #[test]
     fn a_query_prepared_for_another_dimensionality_is_refused() {
         // 64 against 256 dimensions: a mismatch the code-length check alone
         // cannot see, since it never looks at the query.
         let narrow = clustered(&mut Rng(13), 10, 64, 2, 0.5);
         let wide = clustered(&mut Rng(14), 10, 256, 2, 0.5);
-        rejects_foreign_queries::<Rabitq>(&fit(Metric::L2, &narrow), &fit(Metric::L2, &wide));
+        let (a, b): (Rabitq, Rabitq) = (fit(Metric::L2, &narrow), fit(Metric::L2, &wide));
+        rejects_foreign_queries(&a, &b);
+        let foreign = b.prepare_query(&wide[0]).unwrap();
+        assert_eq!(
+            a.error_bound(&foreign, &vec![0u8; a.code_len()])
+                .unwrap_err(),
+            QuantizeError::QueryMismatch
+        );
         rejects_foreign_queries::<ScalarQuantizer>(
             &fit(Metric::L2, &narrow),
             &fit(Metric::L2, &wide),

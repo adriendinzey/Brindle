@@ -74,8 +74,9 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 
 - ✅ **RaBitQ** (1-bit) quantizer core with exact re-rank: sign bits 32× smaller
   than `f32` (28× at 768-d once each code's 12 bytes of correction factors are
-  counted), and recall@10 ≥ 0.95 of an exact scan on clustered test data at
-  the default re-rank depth — isotropic Gaussian data needs a deeper re-rank
+  counted). Recall@10 at the default re-rank depth is ≥ 0.95 of an exact scan on
+  low-rank data and on small clusters; a few large clusters need a much deeper
+  re-rank, because codes are centred on a single global centroid
 - ⬜ Codes stored in the index and used during graph traversal
 - ⬜ Extended B-bit RaBitQ
 - ⬜ `ann-benchmarks`-style harness: recall@k vs QPS on SIFT/GIST + a filtered set
