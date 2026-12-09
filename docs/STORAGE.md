@@ -7,8 +7,9 @@ This document is the **contract** for the storage implementation. Everything the
 implementation needs to decide about *bytes on pages* is decided here; what is
 left open is listed in [§ 12](#12-left-to-the-implementation).
 
-Status: **specification** (format version 4). The shipping code still uses the
-interim blob format described in [§ 2](#2-what-this-replaces).
+Status: **specification** (format version 4, and version 5 for quantized indexes
+in [§ 13](#13-quantized-indexes-format-version-5)). The shipping code still uses
+the interim blob format described in [§ 2](#2-what-this-replaces).
 
 ---
 
@@ -32,8 +33,9 @@ interim blob format described in [§ 2](#2-what-this-replaces).
 - Beating pgvector on raw build throughput or index size.
 - Concurrent writers. Writers are serialized against each other from the start;
   making them concurrent is a later, isolated change ([§ 8.4](#84-why-writers-are-serialized)).
-- Storing quantized codes. The element tuple has room reserved for a later
-  quantization payload, but nothing is specified here.
+- Quantized codes in version 4. They need a different element tuple — there is
+  no room for one in this layout — so they get their own format version,
+  specified in [§ 13](#13-quantized-indexes-format-version-5).
 
 ---
 
@@ -115,7 +117,8 @@ Every page, including the metapage, ends with:
 ```
 offset size field
   0     4   next_free   BlockNumber — free-list link, InvalidBlockNumber if not free
-  4     2   kind        1 = meta, 2 = element, 3 = neighbor (never 0)
+  4     2   kind        1 = meta, 2 = element, 3 = neighbor,
+                        4 = vector (version 5 only, § 13) — never 0
   6     2   page_id     0x4252 ('BR') — identifies the page as Brindle's
 ```
 
@@ -838,6 +841,8 @@ storage tests should be written against.
   implementation for the same graph — the layout changes where bytes live, never
   which node is nearest.
 
+A quantized index restates I10 and adds I11–I13 ([§ 13.9](#139-invariants)).
+
 ---
 
 ## 11. Migration from the interim format
@@ -898,6 +903,278 @@ Deliberately not decided here, because they are code-shaped, not format-shaped:
   a measurable question, not a design one.
 - The compaction trigger and the free-page reclamation policy (a later task
   owns them; the layout supports both).
+
+---
+
+## 13. Quantized indexes (format version 5)
+
+An index built with `quantization = 'rabitq'` stores a 1-bit RaBitQ code for
+every vector (`crates/brindle-core/src/quantize.rs`) and searches on the codes.
+Everything in §§ 3–12 still holds unless this section says otherwise. Indexes
+built without the option keep format version 4, byte for byte.
+
+### 13.1 Why the layout has to change
+
+Search spends its time scoring neighbors: for each hop it reads one neighbor
+chunk, then one element tuple per neighbor ([§ 6.2](#62-index-scan)). The pages
+it touches are the neighbor pages and the element pages, and at 768 dimensions
+an element tuple is almost all vector — two of them fill a page.
+
+A code is meant to replace that vector during search. That only saves
+anything if the code sits on a page *without* the vector: a code stored beside
+its vector still makes search read the vector's page. So in version 5 the full
+vector moves out of the element tuple to a page of its own, and the code takes
+its place. Search then reads small element tuples (code, attributes, pointers);
+the full vector is read only to re-rank the final candidates.
+
+What this changes, per row, at `m = 16`, level 0, no attributes. "Search reads"
+is element pages plus layer-0 neighbor pages — the pages a search can touch.
+Page counts include line pointers and page fill:
+
+| dim | element tuple, v4 → v5 | search reads per row, v4 → v5 | whole index, v4 → v5 |
+|---|---|---|---|
+| 128 | 536 B → 64 B | 751 B → 273 B (2.8× less) | 751 B → 819 B (+9%) |
+| 768 | 3096 B → 144 B | 4301 B → 354 B (12× less) | 4301 B → 4450 B (+3.5%) |
+| 1536 | 6168 B → 240 B | 8397 B → 453 B (19× less) | 8397 B → 8645 B (+3%) |
+
+At a million 768-d rows, these pages come to 4.0 GiB in version 4 and 0.33 GiB
+in version 5, so the graph walk can run from memory at sizes where version 4
+reads from disk. The index on disk grows slightly: the vectors are all still
+there, and the codes are extra.
+
+Two things quantization does **not** do:
+
+- It does not reduce how many tuples one search scores. A random neighbor is on
+  a random page either way; the win is that those pages are small and dense, so
+  far more of them stay in the buffer cache.
+- It does not avoid the vectors entirely. Every query re-scores its final beam
+  from vector pages ([§ 13.5](#135-search)) — `ef_search × rerank_factor`
+  random reads, 192 at an `ef_search` of 64 and a factor of 3 — and those pages
+  are as large as version 4's.
+
+Layouts considered and rejected:
+
+- *Code beside the vector in the element tuple.* Reading the code still reads
+  the vector's page, so search touches as many bytes as before.
+- *Codes on their own pages, each neighbor entry pointing at its code.* Neighbor
+  entries double to 12 bytes, every back-edge write copies a second address, and
+  a filtered search still reads the element tuple for its attributes, so each
+  neighbor costs two tuples.
+- *Each neighbor's code copied into the neighbor chunk.* One page would score a
+  whole hop, but every code is stored about 2·m times, so the index grows instead
+  of shrinking, and at 2000 dimensions a default layer-0 chunk (32 × 274 bytes)
+  no longer fits on a page.
+
+### 13.2 Turning it on
+
+A per-index option, `quantization`, with values `none` (default) and `rabitq`.
+Like `m` and `gamma` ([§ 3.2](#32-metapage-block-0-page-contents)), it is read
+when the index is built and never again: `ALTER INDEX ... SET (quantization = ...)`
+takes effect at the next `REINDEX`. It works with every metric.
+
+### 13.3 Layout
+
+**Metapage.** The version-4 struct, then a quantizer section, still in the
+page's content area ([§ 3.2](#32-metapage-block-0-page-contents)):
+
+```
+offset size field                notes
+  0    80   (version-4 struct)   version = 5
+ 80     1   quant_kind          1 = RaBitQ (0 never appears in version 5)
+ 81     1   quant_bits          1; room for B-bit codes
+ 82     2   reserved
+ 84     4   code_len            bytes per code, checked against the length
+                                quant_kind, quant_bits and dim imply
+ 88     4   vector_insert_page  block to try first for a new vector item
+ 92     4   reserved
+ 96     8   quant_seed          rotation seed (`Rabitq::DEFAULT_SEED` at build)
+104   4·dim centroid            f32, written once dim is known (§ 13.4)
+```
+
+This is the tightest fit in version 5, so the build's size check
+([§ 5](#5-sizing-and-limits), I7) includes it: `104 + 4·dim` must fit the
+metapage's content area — 8160 bytes on the 8 kB build, which allows up to 2014
+dimensions, above the 2000 that § 5 already allows. `Rabitq::new(metric, centroid, seed)` rebuilds
+the quantizer from these fields exactly; nothing else about it is stored. The
+rotation is regenerated from the seed, so a change to how
+`quantize.rs` rotates or packs bits changes stored codes and needs a new format
+version — its `code_format_is_stable` test exists to catch that.
+
+Code that reads version 5 also reads version 4. Code that only knows version 4
+refuses a version-5 index at the version check, before any other byte is read.
+The error must say which way round it is: today's message assumes the index is
+*older* and says `REINDEX`, which is wrong for an index written by a newer
+brindle — that one needs the extension upgraded.
+
+**Element tuple.** Same header, neighbor pointers and attributes as version 4;
+the vector is replaced by a pointer and the code:
+
+```
+offset size field
+  0    16   header              as version 4; `dim` is still the vector's
+ 16  6·(level+1) neighbor_ptr[]  as version 4
+  ·     ·   padding to an 8-byte boundary
+  ·  16·attr_count attrs[]       as version 4
+  ·     4   vector_block        ┐ the vector item for this element
+  ·     2   vector_offset       ┘
+  ·     2   reserved            zero; room for a per-element centroid id
+  ·  code_len  code             `Quantizer::encode` output, little-endian
+```
+
+Attributes still come first, so a filtered search can reject a node from the
+same small tuple it scores.
+
+**Vector item**, on a new page kind (`kind = 4`, vector), item `kind = 3`:
+
+```
+offset size field
+  0     1   kind                3 = vector
+  1     1   flags               reserved, zero
+  2     2   dim
+  4     4   reserved            keeps the vector 8-byte aligned
+  8   4·dim  vector              f32 components, as version 4 stored them
+```
+
+Vector pages are filled like the other two kinds
+([§ 7.4](#74-allocation-and-free-space)), through `vector_insert_page`. Node
+identity, neighbor chunks and their 6-byte entries are unchanged.
+
+### 13.4 Fitting the quantizer
+
+- **At build**, from every vector the build sees: the centroid is their mean,
+  in the metric's space (unit vectors for cosine). Build already holds every
+  vector in memory ([§ 7.1](#71-build)), so this is one extra pass.
+- **A build on an empty table** has nothing to fit. Its metapage holds
+  `dim = 0`, `code_len = 0` and no centroid. The first insert writes `dim`,
+  `code_len` and a zero centroid to the metapage, in a WAL record of their own,
+  **before** it writes anything else — its code was computed against that
+  centroid, so the centroid must be durable first. RaBitQ stays correct with any
+  centroid; a poor one only costs recall.
+- **An index with `dim = 0` has no quantizer.** A scan of it returns no rows
+  without building one.
+- **A build on few rows** fits on those rows and raises a `NOTICE` suggesting a
+  `REINDEX` once the table is loaded, as pgvector's IVFFlat does.
+- **The quantizer never changes afterwards.** Moving the centroid would make
+  every stored code wrong. Data that drifts far from what the index was built on
+  costs recall until a `REINDEX` refits it.
+
+### 13.5 Search
+
+1. The scan reads the metapage, rebuilds the quantizer, and prepares the query
+   once ([§ 6.2](#62-index-scan) step 1).
+2. The layered search runs exactly as in version 4, but scores each node from
+   its code. Predicates and tombstones work as before: they never depended on
+   the vector. The core search is given the beam width from step 3 as its `ef`,
+   so the filtered-search allowances — which are fixed multiples of `ef` — grow
+   with it. A filtered version-5 scan may therefore do up to
+   `brindle.rerank_factor` times the work of a version-4 one, on much smaller
+   tuples; that cost still does not grow with the size of the graph, which is
+   the property those allowances protect.
+3. The layer-0 beam is `ef_search × brindle.rerank_factor` wide, capped at the
+   same 10,000 that caps `ef_search` itself, so a session cannot make one scan's
+   memory unbounded. `brindle.rerank_factor` is a new session setting, an integer
+   from 1 to 100. Every row in the beam is re-scored exactly from its vector
+   item, then sorted.
+4. The scan returns the nearest `ef_search` of those, in exact distance order,
+   and ends — the same "at most `ef_search` rows" rule as version 4.
+
+Step 3 is what keeps the ordering promise [§ 6.2](#62-index-scan) is built
+around: rows reach the executor in exact distance order, and the distance
+behind that order is never an estimate. The scan does not know the query's
+`LIMIT`, so it cannot re-rank fewer rows than it might return. What is
+approximate is only *which* rows make the beam, exactly as with version 4.
+
+The default for `brindle.rerank_factor` is measured, not set here. The
+flat-scan figures from the quantizer (`DEFAULT_RERANK_FACTOR`'s table) suggest
+a beam near 200 for recall@10 — a factor of about 3 at the default
+`ef_search` of 64 — and show that data with a few large clusters needs more.
+
+Unordered scans (a filter with no `ORDER BY`) read only attributes and TIDs, and
+are unaffected.
+
+### 13.6 Writes, vacuum and WAL
+
+- **Build** ([§ 7.1](#71-build)): the layout pass also assigns each node a
+  vector-item address, filling vector pages in id order; the write pass writes
+  vector items and the code-carrying elements.
+- **Insert** ([§ 7.2](#72-insert)): encode the vector first — a vector that
+  cannot be encoded fails the insert before anything is written
+  ([§ 13.7](#137-vectors-that-cannot-be-encoded)). Candidate search runs on
+  codes, with the index's stored `ef_construction` as its width — never a
+  session setting, so the graph does not depend on who inserted a row. The pool
+  is then re-scored exactly before neighbor selection, so the graph is built
+  from exact distances, as in version 4. Back-edge pruning
+  reads candidate vectors from their vector items. Step 3 writes the vector item
+  together with the empty chunks, before the element that points at it.
+- **Vacuum**: unchanged. The tombstone is still one flag bit in the element. A
+  vector item stays as long as its element does; reclaiming both is compaction's
+  job ([§ 7.3](#73-delete-and-vacuum)).
+- **WAL** ([§ 9.2](#92-what-each-record-covers)): a new node's record covers its
+  chunks, its vector page and its element page — split by page, in that order,
+  when that is more than 4 buffers. Writing the centroid after an empty-table
+  build is one metapage record.
+
+### 13.7 Vectors that cannot be encoded
+
+The quantizer refuses two kinds of vector: one with a NaN or infinite component
+(`QuantizeError::NonFinite`), and, under L2 and inner product, one whose norm is
+above 1e16 (`QuantizeError::OutOfRange`), because its estimates would overflow
+`f32`. A `real[]` column can hold either; `brindle_vector` already refuses
+non-finite values.
+
+- **A row** like that is refused with an error at build or insert, the same way
+  an over-wide vector is ([§ 5](#5-sizing-and-limits)). One such row fails the
+  whole build, under every metric, because the centroid is fitted over every row.
+  Version 4 accepts these rows, so the error message has to name the row's
+  problem and say that `quantization = 'none'` indexes it.
+- **A query** like that is not an error. The scan skips the codes and scores
+  every node exactly — slower, and the same answer version 4 would give.
+
+### 13.8 The core-side interface
+
+[§ 6.1](#61-the-core-side-accessor)'s `GraphStore::distance` stays the exact
+distance: re-ranking and neighbor selection use it. Search gains a second way
+to score — from a query prepared once — that a quantized store implements on
+codes and the in-memory store implements as the exact distance, so every core
+test and benchmark runs unchanged:
+
+```rust
+// shape, not signature: names and error plumbing are the implementation's
+pub trait GraphStore {
+    type Query;                                         // prepared once per search
+    fn prepare(&self, query: &[f32]) -> Result<Self::Query, Self::Error>;
+    fn score(&self, query: &Self::Query, node: NodeRef) -> Result<f32, Self::Error>;
+    fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, Self::Error>;
+    // … the rest of § 6.1 unchanged
+}
+```
+
+`score` must not allocate, for the same reason `distance` must not.
+
+### 13.9 Invariants
+
+I1–I9 hold unchanged. I10 holds against an in-memory search that scores with
+the same quantizer and re-ranks the same beam; it cannot hold against the exact
+in-memory search, because estimates change which nodes a search visits.
+In addition, in a version-5 index:
+
+- **I11** Every element's `vector_block`/`vector_offset` names a vector item
+  (`kind = 3`) on a vector page (`kind = 4`) whose `dim` equals the metapage's,
+  and that item is durable before the element naming it.
+- **I12** Every element's code is `code_len` bytes, and `code_len` is the length
+  the metapage's quantizer implies for `dim`. `quant_kind`, `quant_bits`,
+  `quant_seed` and a written centroid never change; only a `REINDEX` replaces
+  them.
+- **I13** A scan orders the rows it returns by exact distance. An estimate may
+  decide which rows enter the beam, never the order they leave in.
+
+### 13.10 Left to the implementation
+
+- The exact trait signatures of [§ 13.8](#138-the-core-side-interface), and
+  whether re-ranking lives in the core's search or in the scan.
+- The default `brindle.rerank_factor`, from measurements on more than one kind
+  of data.
+- The `NOTICE` threshold for a build on few rows.
 
 ---
 
