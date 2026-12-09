@@ -1,0 +1,3874 @@
+//! In-memory HNSW (Hierarchical Navigable Small World) graph — Brindle's ANN
+//! index core. Pure Rust over `&[f32]`; no Postgres dependencies, so it's
+//! unit-testable and benchmarkable on its own.
+//!
+//! Node ids are dense `usize` assigned in insertion order. Neighbor lists live in
+//! `links[node][layer]`. Distances come from [`Metric`] (smaller = nearer).
+//!
+//! Build follows Malkov & Yashunin (<https://arxiv.org/abs/1603.09320>): random
+//! level assignment, greedy descent, per-layer beam search, and the diversity
+//! heuristic for neighbor selection. Pruning maintains a per-layer degree cap, so
+//! edges are bidirectional *at insertion* but a later prune may drop one side —
+//! the maintained invariant is the degree cap, not strict symmetry.
+//!
+//! Search is optionally *predicate-aware* ([`Hnsw::search_filtered`]): a node
+//! that fails the predicate is never returned, but is still traversed as a
+//! bridge to its own neighbors, so a selective filter cannot strand the matching
+//! nodes behind non-matching ones.
+//!
+//! The degree caps scale with an edge-density multiplier `gamma` (γ) following
+//! ACORN (<https://arxiv.org/abs/2403.04871>): a graph built with γ > 1 keeps
+//! ~`m·γ` neighbors per node, so the subgraph of nodes surviving a selective
+//! predicate stays navigable. γ = 1 is a standard HNSW.
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashSet};
+
+use crate::distance::DistanceError;
+use crate::filter::{AttrValue, Predicate};
+use crate::vector::Metric;
+
+/// Errors from index operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HnswError {
+    /// A vector's length didn't match the index dimensionality.
+    DimensionMismatch { expected: usize, got: usize },
+    /// An empty vector was supplied.
+    EmptyVector,
+    /// An operation referenced a node id that doesn't exist.
+    UnknownNode { id: usize },
+    /// The graph is full: node ids are 32-bit, so it cannot grow further.
+    NodeLimitReached { limit: usize },
+    /// A vector had more components than a graph can carry.
+    DimensionTooLarge { got: usize, max: usize },
+}
+
+impl std::fmt::Display for HnswError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HnswError::DimensionMismatch { expected, got } => {
+                write!(
+                    f,
+                    "vector dimension mismatch: expected {expected}, got {got}"
+                )
+            }
+            HnswError::EmptyVector => write!(f, "vector must not be empty"),
+            HnswError::UnknownNode { id } => write!(f, "unknown node id: {id}"),
+            HnswError::NodeLimitReached { limit } => {
+                write!(
+                    f,
+                    "graph is full: {limit} nodes is the ceiling for 32-bit ids"
+                )
+            }
+            HnswError::DimensionTooLarge { got, max } => {
+                write!(f, "vector has {got} dimensions, the maximum is {max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HnswError {}
+
+impl From<DistanceError> for HnswError {
+    fn from(e: DistanceError) -> Self {
+        match e {
+            DistanceError::DimensionMismatch { left, right } => HnswError::DimensionMismatch {
+                expected: left,
+                got: right,
+            },
+        }
+    }
+}
+
+/// Build/query parameters.
+#[derive(Debug, Clone, Copy)]
+pub struct HnswParams {
+    /// Neighbors per node on upper layers before γ scaling (layer 0 uses `2*m`;
+    /// [`HnswParams::gamma`] multiplies both caps).
+    pub m: usize,
+    /// Candidate-pool size during build (larger = better graph, slower build).
+    pub ef_construction: usize,
+    /// Edge-density multiplier (ACORN's γ): degree caps scale to `m·γ` (layer 0
+    /// to `2m·γ`) so the graph stays navigable for predicates down to selectivity
+    /// ~`1/γ`. `1.0` builds a standard HNSW; non-finite values are treated as 1,
+    /// finite values clamp to `[1, MAX_GAMMA]`. Density costs ~γ× link memory
+    /// and superlinearly more build time (neighbor selection compares a γ-sized
+    /// candidate pool against γ-sized neighbor lists).
+    pub gamma: f32,
+    /// Distance metric.
+    pub metric: Metric,
+    /// PRNG seed for reproducible level assignment.
+    pub seed: u64,
+}
+
+impl HnswParams {
+    /// Upper bound for [`HnswParams::gamma`]. Selectivity down to 0.1% needs
+    /// γ ≈ 1000, so 1024 covers the documented use cases while keeping the
+    /// γ-scaled degree caps (and the allocations sized from them) bounded.
+    pub const MAX_GAMMA: f32 = 1024.0;
+
+    /// Largest `m` a graph may declare. Matches the ceiling enforced when an
+    /// index is created, so no index that exists can fail to decode.
+    pub const MAX_M: usize = 128;
+
+    /// Ceiling on the layer-0 degree cap `2·m·γ`.
+    ///
+    /// `m` and `γ` are each bounded, but it is their *product* that sizes link
+    /// storage, and on the decode path both arrive inside the payload. Fixed
+    /// stride means a node reserves its full cap whether or not it uses it, so
+    /// this is the number that turns a small blob into a large allocation. The
+    /// same ceiling is enforced when an index is created.
+    pub const MAX_LAYER0_DEGREE: usize = 2048;
+
+    /// Largest dimensionality a graph may declare.
+    ///
+    /// The decode reads each node's vector through a scratch buffer sized from
+    /// this field, before anything relates it to how many bytes the payload
+    /// actually holds — so without a ceiling an 85-byte blob can ask the
+    /// allocator for gigabytes, and a failed allocation aborts the process
+    /// rather than raising an error a session can catch. Matches the limit the
+    /// SQL vector type enforces on input, so no vector that can be stored can
+    /// fail to decode.
+    pub const MAX_DIM: usize = 16_000;
+
+    /// Ceiling on a graph's top layer. Levels are drawn geometrically, so even
+    /// at the smallest permitted `m` the chance of reaching this is ~2⁻⁶⁴: a
+    /// payload claiming more is corrupt, and each extra layer a node claims
+    /// reserves another stride of link slots.
+    pub const MAX_LAYER: usize = 64;
+}
+
+impl Default for HnswParams {
+    fn default() -> Self {
+        Self {
+            m: 16,
+            ef_construction: 64,
+            gamma: 1.0,
+            metric: Metric::L2,
+            seed: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+}
+
+/// A scored candidate `(distance, node id)`. Ordered by distance then id (total
+/// order over `f32` via `total_cmp`) for deterministic tie-breaking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cand {
+    dist: f32,
+    id: NodeRef,
+}
+
+impl Eq for Cand {}
+impl Ord for Cand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dist
+            .total_cmp(&other.dist)
+            .then(self.id.cmp(&other.id))
+    }
+}
+impl PartialOrd for Cand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// What one search spent.
+///
+/// Search under a predicate is bounded deliberately — it may walk through nodes
+/// it can never return, and something has to stop that — so the bounds are part
+/// of the contract, not an implementation detail. These are the counters they
+/// are stated in, so a test can assert the cost of a query and not only its
+/// answer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SearchCost {
+    /// Vector distances computed: the dominant per-node cost, and the one that
+    /// scales with dimensionality.
+    pub distances: usize,
+    /// Nodes popped from a frontier and expanded.
+    pub expansions: usize,
+    /// Non-matching nodes enqueued purely to route through them.
+    pub detours: usize,
+}
+
+/// The budgets one filtered search threads through its layers, and what it has
+/// spent so far.
+///
+/// The expansion allowance is a total for the whole search, and the detour
+/// allowance is one per phase — the descent gets one, the bottom layer another
+/// (see [`Traversal::refill_detours`]). Neither is *per layer*: a per-layer
+/// allowance would multiply by a layer count that grows with the graph. Both are
+/// sized from the caller's `ef_search`, so one knob still governs the
+/// recall/latency trade — but as separate multiples of it, because the width of
+/// the result beam and the distance a search must cover to *find* results
+/// answer different questions.
+/// Tying them together is what left a matching region a few dozen hops away
+/// unreachable at any sane `ef_search`.
+struct Traversal {
+    /// Remaining allowance for enqueueing non-matching nodes when a filtered
+    /// expansion turns up no matching neighbor at all. Bounds the fallback, so
+    /// a predicate nothing satisfies finishes promptly instead of sweeping the
+    /// graph.
+    detours: usize,
+    /// Remaining allowance for expanding nodes on the filtered path.
+    ///
+    /// The detour allowance alone does not bound the search: a node that
+    /// *matches* but is tombstoned never triggers a detour, yet can never fill
+    /// the result heap either, and a filtered search deliberately keeps going
+    /// while that heap is under-filled. A graph whose every match is deleted
+    /// would therefore be walked end to end. This is the bound that holds
+    /// whatever the predicate does.
+    ///
+    /// It bounds the predicate-aware layer searches, which is not the whole of a
+    /// query: the descent's navigation half runs unfiltered and is left exactly
+    /// as it was, and an unfiltered layer search has this same missing stop
+    /// condition when nothing is admissible. That is unreachable while any live
+    /// row exists — navigation admits every live node whatever the predicate
+    /// says — and shows up only with the whole table tombstoned, where plain
+    /// unfiltered search has always had it too.
+    expansions: usize,
+    cost: SearchCost,
+}
+
+impl Traversal {
+    /// Detour allowance, as a multiple of `ef`.
+    ///
+    /// Measured on a 10 000-node graph whose filter selects regions the query
+    /// is not in: 1× answers recall@10 of 0.93 at 5% selectivity and 0.67 at
+    /// 1%, 4× answers 1.00 and 0.90. It buys that for nothing on an
+    /// uncorrelated filter — recall and cost there are identical at 1× and 4×,
+    /// to the distance — because a detour is only ever charged where two hops
+    /// turn up no match at all, which there is almost nowhere. What it does
+    /// cost is ~3× on a predicate nothing satisfies (144 expansions per query
+    /// at 1×, 528 at 4×), a bill that stays flat in the size of the graph
+    /// either way.
+    const DETOURS_PER_EF: usize = 4;
+
+    /// Expansion allowance, as a multiple of `ef`.
+    ///
+    /// Loose enough to be slack in every case measured — a correlated 5% filter
+    /// expands ~335 nodes at the default `ef`, an uncorrelated one ~80 — and
+    /// tight enough to hold the one case the detour allowance cannot bound.
+    const EXPANSIONS_PER_EF: usize = 16;
+
+    fn for_ef(ef: usize) -> Self {
+        Self {
+            detours: ef.saturating_mul(Self::DETOURS_PER_EF),
+            expansions: ef.saturating_mul(Self::EXPANSIONS_PER_EF),
+            cost: SearchCost::default(),
+        }
+    }
+
+    /// State for a search that never filters: it draws on no allowance, so it
+    /// is given none.
+    fn unfiltered() -> Self {
+        Self {
+            detours: 0,
+            expansions: 0,
+            cost: SearchCost::default(),
+        }
+    }
+
+    /// Hand the bottom layer its own detour allowance, independent of whatever
+    /// the descent spent.
+    ///
+    /// The two spend detours on different jobs — finding a region that matches,
+    /// then searching inside it — and the descent's job is the one with no
+    /// natural limit, since a probe that finds nothing keeps looking. Sharing
+    /// one pot lets it arrive at layer 0 empty, which is exactly the query that
+    /// most needs a fallback there: measured on a 100 000-node graph with 18
+    /// matching rows, one pot returned no rows at all where two return some.
+    ///
+    /// Two allowances of the same size rather than one larger one, because it
+    /// is the *split* that matters, not the total — and the total stays two
+    /// fixed multiples of `ef`, so it is still flat in the size of the graph.
+    fn refill_detours(&mut self, ef: usize) {
+        self.detours = ef.saturating_mul(Self::DETOURS_PER_EF);
+    }
+}
+
+/// The mutable state of one layer's beam search: every node already considered,
+/// the frontier still to expand (nearest first), and the result set (farthest
+/// first, capped at `ef`).
+///
+/// Frontier membership and result membership are deliberately separate: a
+/// tombstoned or non-matching node may route the search without ever being
+/// eligible to come back as an answer.
+///
+/// It also carries the [`Traversal`] the whole search shares, since every step
+/// that touches the beam also draws on an allowance or moves a counter.
+struct Beam<'t> {
+    visited: HashSet<NodeRef>,
+    frontier: BinaryHeap<Reverse<Cand>>,
+    results: BinaryHeap<Cand>,
+    ef: usize,
+    /// Nodes expanded without spending a detour, with their distance.
+    ///
+    /// An expansion that found a matching neighbour has no reason to bridge out
+    /// of its own neighbourhood — until the walk ends with the result heap
+    /// unfilled, which means the matching subgraph it was walking was a
+    /// fragment. These are where it can try again.
+    ///
+    /// Kept scored rather than as bare ids because the rescue spends a bounded
+    /// allowance and should spend it nearest the query first: frontier pops are
+    /// not monotonic once anything has bridged, so the order they arrive in is
+    /// not distance order.
+    deferred: Vec<Cand>,
+    tr: &'t mut Traversal,
+}
+
+impl<'t> Beam<'t> {
+    fn new(ef: usize, tr: &'t mut Traversal) -> Self {
+        Self {
+            visited: HashSet::with_capacity(ef.max(1) * 8),
+            frontier: BinaryHeap::new(),
+            results: BinaryHeap::new(),
+            ef,
+            deferred: Vec::new(),
+            tr,
+        }
+    }
+
+    /// Distance of the farthest result held, or infinity while none are held.
+    #[inline]
+    fn farthest(&self) -> f32 {
+        self.results.peek().map(|x| x.dist).unwrap_or(f32::INFINITY)
+    }
+
+    /// Queue `cand` for expansion, recording it as a result only when
+    /// `admissible`.
+    #[inline]
+    fn push(&mut self, cand: Cand, admissible: bool) {
+        self.frontier.push(Reverse(cand));
+        if admissible {
+            self.results.push(cand);
+            if self.results.len() > self.ef {
+                self.results.pop();
+            }
+        }
+    }
+}
+
+#[inline]
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+/// Uniform `f64` in `[0, 1)` from the 53 high bits.
+#[inline]
+fn next_f64(state: &mut u64) -> f64 {
+    (xorshift64(state) >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+/// A node's identity as the storage layer hands it to the algorithm: an opaque
+/// handle the core never interprets. The in-memory graph passes its dense
+/// `usize` ids through it; a paged store packs a `(block, offset)` address into
+/// it. `u64` so either fits, and so a visited set can hash it directly.
+pub type NodeRef = u64;
+
+/// A ranked search result: `(distance, node)` pairs, nearest first.
+pub type Ranking = Vec<(f32, NodeRef)>;
+
+/// The build parameters and derived degree caps a [`GraphStore`] surfaces to the
+/// generic search and insert, so neither reaches into a concrete graph's fields.
+///
+/// The caps are recomputed from `m`/`gamma` by one function, so a stored graph
+/// and a fresh one can never disagree about them.
+#[derive(Debug, Clone, Copy)]
+pub struct GraphParams {
+    pub metric: Metric,
+    pub m: usize,
+    /// Degree cap above layer 0.
+    pub m_cap: usize,
+    /// Degree cap at layer 0.
+    pub m0_cap: usize,
+    pub ef_construction: usize,
+    /// Component count, fixed by the first indexed vector; 0 while empty.
+    pub dim: usize,
+}
+
+impl GraphParams {
+    /// The degree cap for `layer`: layer 0 is denser than the layers above it.
+    #[inline]
+    fn max_degree(&self, layer: usize) -> usize {
+        if layer == 0 {
+            self.m0_cap
+        } else {
+            self.m_cap
+        }
+    }
+}
+
+/// Read access to an HNSW graph, whatever stores it.
+///
+/// The generic search ([`search_generic`]) and insert ([`insert_into`]) are
+/// written once over this trait and run over both the in-memory arrays (their
+/// unit tests and benchmarks) and buffer pages (the index in Postgres). Nothing
+/// here names a buffer, a page or a relation, so the core stays Postgres-free.
+///
+/// [`GraphStore::distance`] returns a number rather than lending out a `&[f32]`
+/// deliberately: a paged store pins a page, computes the distance against its
+/// bytes in place, and unpins before returning, so a buffer pin never outlives
+/// the call. Callers pass scratch buffers (`out`) in for the same reason — to
+/// keep the distance path allocation-free.
+pub trait GraphStore {
+    /// The store's own error type, bounded by `From<HnswError>` because the
+    /// generic algorithm rejects an empty vector or a dimension mismatch on its
+    /// own account, before it ever reaches the store.
+    type Error: From<HnswError>;
+
+    fn params(&self) -> GraphParams;
+
+    /// The entry point and its layer (the graph's top layer), or `None` when the
+    /// graph is empty.
+    fn entry(&self) -> Option<(NodeRef, usize)>;
+
+    fn is_deleted(&self, node: NodeRef) -> Result<bool, Self::Error>;
+
+    /// Replace `out` with `node`'s neighbors at `layer`.
+    fn neighbors(
+        &self,
+        node: NodeRef,
+        layer: usize,
+        out: &mut Vec<NodeRef>,
+    ) -> Result<(), Self::Error>;
+
+    /// Distance from `query` to `node`'s vector, in the metric's internal form.
+    fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, Self::Error>;
+
+    /// Copy `node`'s vector into `out`, for when it must outlive a page pin — the
+    /// neighbor-selection heuristic compares candidates to each other, so it
+    /// needs one node's vector held while distances to others are computed.
+    fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), Self::Error>;
+
+    /// Replace `out` with `node`'s attribute row (empty if it has none).
+    fn attrs(&self, node: NodeRef, out: &mut Vec<AttrValue>) -> Result<(), Self::Error>;
+}
+
+/// Write access, for building and inserting. Split from [`GraphStore`] so a
+/// read-only scan need not name a mutable store.
+pub trait GraphStoreMut: GraphStore {
+    /// What the boundary stores beside a node that the core never reads — a heap
+    /// TID for the paged store, `()` for the in-memory one.
+    type Payload;
+
+    /// Draw the next node's level from the index's persistent PRNG, advancing it.
+    fn next_level(&mut self) -> Result<usize, Self::Error>;
+
+    /// Reserve a node at `level` with its vector, attribute row and payload, plus
+    /// an empty neighbor list per layer. On return the node exists and nothing
+    /// references it yet.
+    fn add_node(
+        &mut self,
+        level: usize,
+        vector: &[f32],
+        attrs: &[AttrValue],
+        payload: Self::Payload,
+    ) -> Result<NodeRef, Self::Error>;
+
+    /// Replace `node`'s neighbor list at `layer`. The only edge-write primitive:
+    /// adding a back-edge and pruning a full list are both this call.
+    fn set_neighbors(
+        &mut self,
+        node: NodeRef,
+        layer: usize,
+        neighbors: &[NodeRef],
+    ) -> Result<(), Self::Error>;
+
+    /// Make `node` the entry point at `level`. Only ever raises the top layer.
+    fn set_entry(&mut self, node: NodeRef, level: usize) -> Result<(), Self::Error>;
+
+    /// Set or clear a node's tombstone.
+    fn set_deleted(&mut self, node: NodeRef, deleted: bool) -> Result<(), Self::Error>;
+}
+
+/// In-memory HNSW graph.
+pub struct Hnsw {
+    metric: Metric,
+    m: usize,
+    gamma: f32,
+    /// γ-scaled degree cap for upper layers (γ = 1 ⇒ `m`).
+    m_cap: usize,
+    /// γ-scaled degree cap for layer 0 (γ = 1 ⇒ `2m`).
+    m0_cap: usize,
+    ef_construction: usize,
+    ml: f64,
+    dim: usize,
+    seed: u64,
+    /// Node count. Kept explicitly because `vectors` is now flat, so its length
+    /// no longer identifies the node count when `dim` is 0.
+    n: usize,
+    // Invariant: node ids index `vectors`, `layer_base`, `attrs` and `deleted` in
+    // parallel, and nodes are never removed (delete only tombstones), so every id
+    // stored in `links` or `entry_point` stays valid for all of them. This is what
+    // makes the raw indexing on the search/insert paths panic-free.
+    //
+    // Storage is flat: `vectors` holds every node's components end to end, strided
+    // by `dim`, and neighbor lists live in fixed-width slots rather than in a
+    // `Vec` per node per layer. Rebuilding a nested shape cost one allocation per
+    // node per layer on every load, which dominated the decode.
+    vectors: Vec<f32>,
+    /// Prefix sum of per-node layer counts, `n + 1` entries: node `id` owns
+    /// layers `layer_base[id] .. layer_base[id + 1]`. Both a node's layer count
+    /// and its slot offset derive from this, so neither needs its own array.
+    layer_base: Vec<u32>,
+    /// Live neighbor count per (node, layer), indexed by `layer_base[id] + layer`.
+    link_counts: Vec<u32>,
+    /// Neighbor ids in fixed-width slots. A layer's width is its degree cap plus
+    /// one: `insert` appends before pruning, so a list is transiently one over.
+    ///
+    /// Slots past a layer's live count hold **unspecified** bytes — pruning
+    /// shortens a list without clearing what it left behind, and a decoded graph
+    /// zero-fills instead. Only `neighbors` defines the graph's value; comparing
+    /// this array raw would see differences that carry no meaning.
+    links: Vec<u32>,
+    /// Filterable attribute rows parallel to `vectors`, keyed by node id and set
+    /// at insert time. Empty for nodes inserted without attributes; consulted by
+    /// predicate-aware traversal, never by graph construction.
+    attrs: Vec<Vec<AttrValue>>,
+    /// Tombstone flags parallel to `vectors`; deleted nodes route but never return.
+    deleted: Vec<bool>,
+    entry_point: Option<usize>,
+    max_layer: usize,
+    rng: u64,
+}
+
+/// Summarizes the graph instead of dumping vectors and adjacency lists — a
+/// derived `Debug` would materialize gigabytes for a production-sized index.
+impl std::fmt::Debug for Hnsw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hnsw")
+            .field("len", &self.len())
+            .field("dim", &self.dim)
+            .field("metric", &self.metric)
+            .field("m", &self.m)
+            .field("max_layer", &self.max_layer)
+            .field("entry_point", &self.entry_point)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Hnsw {
+    /// γ-scaled degree caps, the level normalizer, and the ef floor, derived
+    /// from `m` and a raw `gamma`. `gamma` is clamped to `[1, MAX_GAMMA]`
+    /// (non-finite ⇒ 1). One definition shared by construction and decoding so
+    /// the two can't drift. Returns `(gamma, m_cap, m0_cap, ml, ef_floor)`.
+    fn derived_params(m: usize, gamma: f32) -> (f32, usize, usize, f64, usize) {
+        // γ below 1 would only thin the graph (defeating its purpose) and an
+        // unbounded γ would blow the degree caps up into absurd allocation
+        // sizes, so non-finite values mean "no densification" and finite ones
+        // clamp.
+        let gamma = if gamma.is_finite() {
+            gamma.clamp(1.0, HnswParams::MAX_GAMMA)
+        } else {
+            1.0
+        };
+        let m_cap = (m as f32 * gamma).round() as usize;
+        let m0_cap = ((m * 2) as f32 * gamma).round() as usize;
+        // Level assignment stays tied to the base `m`: γ densifies within layers
+        // without reshaping the hierarchy.
+        let ml = 1.0 / (m as f64).ln();
+        // A γ-dense layer-0 list only fills if the build pool supplies that many
+        // candidates; without densification keep the historical `m` floor so
+        // existing builds reproduce exactly.
+        let ef_floor = if gamma > 1.0 { m0_cap } else { m };
+        (gamma, m_cap, m0_cap, ml, ef_floor)
+    }
+
+    /// Create an empty index. `m` is clamped to ≥ 2 and `gamma` to ≥ 1;
+    /// dimensionality is fixed by the first inserted vector.
+    pub fn new(params: HnswParams) -> Self {
+        let m = params.m.max(2);
+        let (gamma, m_cap, m0_cap, ml, ef_floor) = Self::derived_params(m, params.gamma);
+        let seed = if params.seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            params.seed
+        };
+        Self {
+            metric: params.metric,
+            m,
+            gamma,
+            m_cap,
+            m0_cap,
+            ef_construction: params.ef_construction.max(ef_floor),
+            ml,
+            dim: 0,
+            seed,
+            n: 0,
+            vectors: Vec::new(),
+            layer_base: vec![0],
+            link_counts: Vec::new(),
+            links: Vec::new(),
+            attrs: Vec::new(),
+            deleted: Vec::new(),
+            entry_point: None,
+            max_layer: 0,
+            rng: seed,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn metric(&self) -> Metric {
+        self.metric
+    }
+
+    /// Neighbors per node on upper layers, after the `>= 2` clamp
+    /// [`Hnsw::new`] applies. Layer 0 and γ scaling are derived from it.
+    pub fn m(&self) -> usize {
+        self.m
+    }
+
+    /// Build-time candidate pool, after [`Hnsw::new`] raised it to the graph's
+    /// degree-cap floor — so it can exceed the requested value.
+    pub fn ef_construction(&self) -> usize {
+        self.ef_construction
+    }
+
+    /// Edge-density multiplier in effect, after clamping to
+    /// `[1, HnswParams::MAX_GAMMA]`.
+    pub fn gamma(&self) -> f32 {
+        self.gamma
+    }
+
+    /// Filterable attribute row stored for `id`, in the order it was inserted.
+    /// An unknown id or an attribute-free node yields an empty slice (so a
+    /// predicate over a missing column simply doesn't match — never panics).
+    #[inline]
+    pub fn attrs(&self, id: usize) -> &[AttrValue] {
+        self.attrs.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    #[inline]
+    fn max_degree(&self, layer: usize) -> usize {
+        if layer == 0 {
+            self.m0_cap
+        } else {
+            self.m_cap
+        }
+    }
+
+    /// Width of one neighbor slot run. One over the degree cap, because `insert`
+    /// appends a neighbor and only then prunes back to the cap.
+    /// Largest node count the `u32` ids and layer offsets can address.
+    pub const MAX_NODES: usize = u32::MAX as usize;
+
+    #[inline]
+    fn slot_width(&self, layer: usize) -> usize {
+        self.max_degree(layer) + 1
+    }
+
+    /// Layers node `id` participates in.
+    #[inline]
+    fn levels(&self, id: usize) -> usize {
+        (self.layer_base[id + 1] - self.layer_base[id]) as usize
+    }
+
+    /// Start of node `id`'s slot run in `links`. Every earlier node contributed
+    /// one layer-0 run plus one upper-layer run per level above 0, and
+    /// `layer_base[id] - id` is exactly that count of upper layers.
+    #[inline]
+    fn link_base(&self, id: usize) -> usize {
+        let upper = self.layer_base[id] as usize - id;
+        id * self.slot_width(0) + upper * self.slot_width(1)
+    }
+
+    /// Start of node `id`'s slots for `layer`.
+    #[inline]
+    fn layer_slot(&self, id: usize, layer: usize) -> usize {
+        let within = if layer == 0 {
+            0
+        } else {
+            self.slot_width(0) + (layer - 1) * self.slot_width(1)
+        };
+        self.link_base(id) + within
+    }
+
+    /// The stored vector for `id`, borrowed from the flat backing store.
+    ///
+    /// Panics on an out-of-range id, unlike [`Hnsw::attrs`]: every caller here
+    /// has one from the graph itself, and silently returning an empty slice
+    /// would turn a bookkeeping bug into a wrong distance.
+    #[inline]
+    pub fn vector(&self, id: usize) -> &[f32] {
+        let start = id * self.dim;
+        &self.vectors[start..start + self.dim]
+    }
+
+    #[inline]
+    fn neighbors(&self, id: usize, layer: usize) -> &[u32] {
+        if id >= self.n || layer >= self.levels(id) {
+            return &[];
+        }
+        let start = self.layer_slot(id, layer);
+        let count = self.link_counts[self.layer_base[id] as usize + layer] as usize;
+        &self.links[start..start + count]
+    }
+
+    /// Replace node `id`'s neighbor list at `layer`. `ids` must fit the slot
+    /// width, which holds because callers pass a list the degree cap bounded.
+    fn set_neighbors(&mut self, id: usize, layer: usize, ids: &[u32]) {
+        let start = self.layer_slot(id, layer);
+        self.links[start..start + ids.len()].copy_from_slice(ids);
+        self.link_counts[self.layer_base[id] as usize + layer] = ids.len() as u32;
+    }
+
+    /// Append a node's storage across the flat arrays and return its id.
+    ///
+    /// Node ids and layer offsets are stored as `u32`, which caps a graph at
+    /// [`Hnsw::MAX_NODES`] nodes. That is far beyond what the interim
+    /// whole-image format can hold — every insert rewrites the entire index —
+    /// but the ceiling is the representation's, not the format's, so it is
+    /// checked here rather than assumed.
+    fn push_node(
+        &mut self,
+        vector: &[f32],
+        attrs: Vec<AttrValue>,
+        levels: usize,
+    ) -> Result<usize, HnswError> {
+        if self.n >= Self::MAX_NODES {
+            return Err(HnswError::NodeLimitReached {
+                limit: Self::MAX_NODES,
+            });
+        }
+        let id = self.n;
+        self.vectors.extend_from_slice(vector);
+        self.attrs.push(attrs);
+        self.deleted.push(false);
+        let end = self.layer_base[id] + levels as u32;
+        self.layer_base.push(end);
+        self.link_counts.resize(self.link_counts.len() + levels, 0);
+        let slots = self.slot_width(0) + (levels - 1) * self.slot_width(1);
+        self.links.resize(self.links.len() + slots, 0);
+        self.n += 1;
+        Ok(id)
+    }
+
+    fn random_level(&mut self) -> usize {
+        let mut r = next_f64(&mut self.rng);
+        if r <= 0.0 {
+            r = f64::MIN_POSITIVE;
+        }
+        (-r.ln() * self.ml).floor() as usize
+    }
+
+    /// Whether node `id` satisfies `predicate` — vacuously true without one.
+    #[inline]
+    fn node_matches(&self, id: usize, predicate: Option<&Predicate>) -> bool {
+        match predicate {
+            None => true,
+            Some(p) => p.matches(self.attrs(id)),
+        }
+    }
+
+    /// Whether `id` may be *returned*: live, and satisfying the predicate.
+    /// Routing through a node is a separate, laxer question.
+    #[inline]
+    fn admissible(&self, id: usize, predicate: Option<&Predicate>) -> bool {
+        !self.deleted[id] && self.node_matches(id, predicate)
+    }
+
+    /// Every live node satisfying `predicate`, in insertion order.
+    ///
+    /// The whole-graph scan an index scan with no `ORDER BY` needs: with no
+    /// query vector there is nothing to rank against, so the answer is a set
+    /// rather than a ranking, and the graph's edges are beside the point. Linear
+    /// in the number of nodes — which is why [`Hnsw::search_filtered`] exists
+    /// and why the cost estimate should keep the planner away from this unless
+    /// it really wants every match.
+    pub fn matching(&self, predicate: &Predicate) -> Vec<usize> {
+        (0..self.n)
+            .filter(|&id| self.admissible(id, Some(predicate)))
+            .collect()
+    }
+
+    /// Insert a vector with no filterable attributes, returning its node id.
+    /// Equivalent to [`Hnsw::insert_with_attrs`] with an empty row.
+    pub fn insert(&mut self, vector: Vec<f32>) -> Result<usize, HnswError> {
+        self.insert_with_attrs(vector, Vec::new())
+    }
+
+    /// Insert a vector and its filterable attribute row, returning its node id.
+    /// The row is stored verbatim, keyed by the id, for predicate-aware
+    /// traversal; it does not influence graph construction, so a graph built with
+    /// or without attributes is byte-identical. Dimensionality is fixed by the
+    /// first insert; later mismatches error rather than panic.
+    pub fn insert_with_attrs(
+        &mut self,
+        vector: Vec<f32>,
+        attrs: Vec<AttrValue>,
+    ) -> Result<usize, HnswError> {
+        let node = insert_into(self, &vector, &attrs, ())?;
+        Ok(node as usize)
+    }
+
+    /// Approximate k-nearest-neighbor search. Returns up to `k` `(distance, id)`
+    /// pairs, nearest first. `ef_search` is the layer-0 candidate budget (raised to
+    /// at least `k`); larger means higher recall and more work. Distances are in
+    /// the metric's internal form (squared, for `Metric::L2`).
+    pub fn search(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef_search: usize,
+    ) -> Result<Vec<(f32, usize)>, HnswError> {
+        Ok(self.search_inner(query, k, ef_search, None)?.0)
+    }
+
+    /// Approximate k-nearest-neighbor search restricted to nodes whose stored
+    /// attributes satisfy `predicate`. Same contract as [`Hnsw::search`], with
+    /// one guarantee added: a node that fails the predicate is never returned.
+    ///
+    /// The `ef_search` budget is spent on matching nodes alone, and traversal
+    /// bridges over non-matching ones to reach them, which is what holds recall
+    /// up where post-filtering — searching blind, then discarding — collapses.
+    /// [`Predicate::All`] takes the unfiltered fast path.
+    ///
+    /// Where the matching nodes are not near the query at all — a predicate
+    /// correlated with position — bridging is not enough on its own, because it
+    /// only reconnects a neighborhood the search has already reached. The
+    /// descent handles that: each layer above 0 is probed for a node that
+    /// matches, so the bottom layer starts inside the matching region. See
+    /// `docs/FILTERING.md` § 2.
+    ///
+    /// Recall under a *very* selective predicate is also what the graph's
+    /// `gamma` is for: bridging can reconnect a thinned graph, but building
+    /// dense enough to not need it is cheaper at query time.
+    pub fn search_filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef_search: usize,
+        predicate: &Predicate,
+    ) -> Result<Vec<(f32, usize)>, HnswError> {
+        Ok(self
+            .search_filtered_with_cost(query, k, ef_search, predicate)?
+            .0)
+    }
+
+    /// [`Hnsw::search_filtered`], reporting what the search spent alongside its
+    /// answer.
+    ///
+    /// Filtered traversal walks through nodes it can never return, so its cost
+    /// is bounded by allowances rather than by the result heap alone. Those
+    /// bounds are part of the contract — a selective predicate must not become
+    /// a full scan — and this is how they are observed.
+    pub fn search_filtered_with_cost(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef_search: usize,
+        predicate: &Predicate,
+    ) -> Result<(Vec<(f32, usize)>, SearchCost), HnswError> {
+        self.search_inner(query, k, ef_search, Some(predicate))
+    }
+
+    fn search_inner(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef_search: usize,
+        predicate: Option<&Predicate>,
+    ) -> Result<(Vec<(f32, usize)>, SearchCost), HnswError> {
+        let (results, cost) = search_generic(self, query, k, ef_search, predicate)?;
+        Ok((
+            results.into_iter().map(|(d, r)| (d, r as usize)).collect(),
+            cost,
+        ))
+    }
+
+    /// Exact brute-force k-NN over all stored vectors. Used as the recall ceiling
+    /// in tests/benchmarks (and as a correctness oracle).
+    pub fn brute_force(&self, query: &[f32], k: usize) -> Result<Vec<(f32, usize)>, HnswError> {
+        if !self.is_empty() && query.len() != self.dim {
+            return Err(HnswError::DimensionMismatch {
+                expected: self.dim,
+                got: query.len(),
+            });
+        }
+        let mut all: Vec<Cand> = Vec::with_capacity(self.n);
+        for id in 0..self.n {
+            if self.deleted[id] {
+                continue;
+            }
+            all.push(Cand {
+                dist: self.metric.distance(query, self.vector(id))?,
+                id: id as NodeRef,
+            });
+        }
+        all.sort_unstable();
+        all.truncate(k);
+        Ok(all.into_iter().map(|c| (c.dist, c.id as usize)).collect())
+    }
+
+    /// Roughly how much memory this graph occupies.
+    ///
+    /// The flat arrays are the whole of it apart from attribute rows, which are
+    /// still a `Vec` per node and are counted by their capacity. Used to decide
+    /// whether a decoded copy is small enough to keep, so an under-estimate
+    /// would let the cache exceed its ceiling — hence capacity rather than
+    /// length throughout.
+    pub fn resident_bytes(&self) -> usize {
+        let attrs: usize = self
+            .attrs
+            .iter()
+            .map(|row| row.capacity() * core::mem::size_of::<AttrValue>())
+            .sum();
+        core::mem::size_of::<Self>()
+            + self.vectors.capacity() * core::mem::size_of::<f32>()
+            + self.layer_base.capacity() * core::mem::size_of::<u32>()
+            + self.link_counts.capacity() * core::mem::size_of::<u32>()
+            + self.links.capacity() * core::mem::size_of::<u32>()
+            + self.deleted.capacity()
+            + self.attrs.capacity() * core::mem::size_of::<Vec<AttrValue>>()
+            + attrs
+    }
+
+    /// Number of tombstoned (soft-deleted) nodes.
+    pub fn deleted_count(&self) -> usize {
+        self.deleted.iter().filter(|&&d| d).count()
+    }
+
+    /// Number of live (non-deleted) nodes.
+    pub fn live_len(&self) -> usize {
+        self.len() - self.deleted_count()
+    }
+
+    /// Soft-delete a node: it stays in the graph as a routing-only stepping stone
+    /// but is never returned by [`Hnsw::search`] / [`Hnsw::brute_force`].
+    /// Idempotent. Errors (never panics) on an unknown id. Reclaim space later
+    /// with [`Hnsw::compact`].
+    pub fn delete(&mut self, id: usize) -> Result<(), HnswError> {
+        if id >= self.deleted.len() {
+            return Err(HnswError::UnknownNode { id });
+        }
+        self.deleted[id] = true;
+        Ok(())
+    }
+
+    /// Rebuild the graph from the live nodes only, dropping all tombstones, and
+    /// return the new node count. Node ids are **not** stable across compaction
+    /// (they're reassigned densely); a caller holding an external id↔node mapping
+    /// must rebuild it afterwards. Each live node's attribute row moves with it.
+    pub fn compact(&mut self) -> Result<usize, HnswError> {
+        let mut live: Vec<(Vec<f32>, Vec<AttrValue>)> = Vec::with_capacity(self.live_len());
+        for (id, &deleted) in self.deleted.iter().enumerate() {
+            if !deleted {
+                live.push((self.vector(id).to_vec(), self.attrs[id].clone()));
+            }
+        }
+        let mut fresh = Hnsw::new(HnswParams {
+            m: self.m,
+            ef_construction: self.ef_construction,
+            gamma: self.gamma,
+            metric: self.metric,
+            seed: self.seed,
+        });
+        for (vector, attrs) in live {
+            fresh.insert_with_attrs(vector, attrs)?;
+        }
+        let n = fresh.len();
+        *self = fresh;
+        Ok(n)
+    }
+}
+
+impl GraphStore for Hnsw {
+    type Error = HnswError;
+
+    fn params(&self) -> GraphParams {
+        GraphParams {
+            metric: self.metric,
+            m: self.m,
+            m_cap: self.m_cap,
+            m0_cap: self.m0_cap,
+            ef_construction: self.ef_construction,
+            dim: self.dim,
+        }
+    }
+
+    fn entry(&self) -> Option<(NodeRef, usize)> {
+        // The entry point is by construction a node at the top layer, so its
+        // level is `max_layer`.
+        self.entry_point.map(|e| (e as NodeRef, self.max_layer))
+    }
+
+    fn is_deleted(&self, node: NodeRef) -> Result<bool, HnswError> {
+        Ok(self.deleted[node as usize])
+    }
+
+    fn neighbors(
+        &self,
+        node: NodeRef,
+        layer: usize,
+        out: &mut Vec<NodeRef>,
+    ) -> Result<(), HnswError> {
+        out.clear();
+        out.extend(
+            Hnsw::neighbors(self, node as usize, layer)
+                .iter()
+                .map(|&n| n as NodeRef),
+        );
+        Ok(())
+    }
+
+    fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, HnswError> {
+        Ok(self.metric.distance(query, self.vector(node as usize))?)
+    }
+
+    fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), HnswError> {
+        out.clear();
+        out.extend_from_slice(self.vector(node as usize));
+        Ok(())
+    }
+
+    fn attrs(&self, node: NodeRef, out: &mut Vec<AttrValue>) -> Result<(), HnswError> {
+        out.clear();
+        out.extend_from_slice(Hnsw::attrs(self, node as usize));
+        Ok(())
+    }
+}
+
+impl GraphStoreMut for Hnsw {
+    type Payload = ();
+
+    fn next_level(&mut self) -> Result<usize, HnswError> {
+        Ok(self.random_level())
+    }
+
+    fn add_node(
+        &mut self,
+        level: usize,
+        vector: &[f32],
+        attrs: &[AttrValue],
+        _payload: (),
+    ) -> Result<NodeRef, HnswError> {
+        if self.dim == 0 {
+            self.dim = vector.len();
+        }
+        let id = self.push_node(vector, attrs.to_vec(), level + 1)?;
+        Ok(id as NodeRef)
+    }
+
+    fn set_neighbors(
+        &mut self,
+        node: NodeRef,
+        layer: usize,
+        neighbors: &[NodeRef],
+    ) -> Result<(), HnswError> {
+        let ids: Vec<u32> = neighbors.iter().map(|&n| n as u32).collect();
+        Hnsw::set_neighbors(self, node as usize, layer, &ids);
+        Ok(())
+    }
+
+    fn set_entry(&mut self, node: NodeRef, level: usize) -> Result<(), HnswError> {
+        self.entry_point = Some(node as usize);
+        self.max_layer = level;
+        Ok(())
+    }
+
+    fn set_deleted(&mut self, node: NodeRef, deleted: bool) -> Result<(), HnswError> {
+        self.deleted[node as usize] = deleted;
+        Ok(())
+    }
+}
+
+/// Reusable buffers threaded through the generic search and insert so the hot
+/// loops allocate once per query/insert rather than once per hop. Each field is
+/// a distinct scratch slot, so a caller can hold two of them borrowed at once
+/// (a neighbor list while classifying its attributes, say) without aliasing.
+#[derive(Default)]
+struct Scratch {
+    /// The node currently being expanded — its neighbor list.
+    neighbors: Vec<NodeRef>,
+    /// A bridge node's neighbor list, read while `neighbors` still holds the
+    /// node being expanded.
+    bridge_neighbors: Vec<NodeRef>,
+    /// Non-matching neighbors collected to bridge over.
+    bridges: Vec<NodeRef>,
+    /// A node's attribute row, for a predicate test.
+    attrs: Vec<AttrValue>,
+    /// A base node's vector, held for the node-to-node distances neighbor
+    /// selection needs.
+    base: Vec<f32>,
+    /// A neighbor's current list while a back-edge is added and pruned.
+    cand_neighbors: Vec<NodeRef>,
+    /// Scored candidates handed to the selection heuristic during a prune.
+    pruning: Vec<Cand>,
+}
+
+/// Whether `predicate` requires the predicate-aware traversal path. Both `None`
+/// and the match-all predicate take the plain HNSW path, so filtering support
+/// leaves unfiltered search bit-for-bit unchanged.
+#[inline]
+fn predicate_is_filtered(predicate: Option<&Predicate>) -> bool {
+    !matches!(predicate, None | Some(Predicate::All))
+}
+
+/// Whether `node` satisfies `predicate` — vacuously true without one.
+#[inline]
+fn store_node_matches<S: GraphStore>(
+    store: &S,
+    node: NodeRef,
+    predicate: Option<&Predicate>,
+    attr_buf: &mut Vec<AttrValue>,
+) -> Result<bool, S::Error> {
+    match predicate {
+        None => Ok(true),
+        Some(p) => {
+            store.attrs(node, attr_buf)?;
+            Ok(p.matches(attr_buf.as_slice()))
+        }
+    }
+}
+
+/// Whether `node` may be *returned*: live, and satisfying the predicate. Routing
+/// through it is a separate, laxer question.
+#[inline]
+fn store_admissible<S: GraphStore>(
+    store: &S,
+    node: NodeRef,
+    predicate: Option<&Predicate>,
+    attr_buf: &mut Vec<AttrValue>,
+) -> Result<bool, S::Error> {
+    Ok(!store.is_deleted(node)? && store_node_matches(store, node, predicate, attr_buf)?)
+}
+
+/// Score `node` and fold it into `beam`, unless it was already considered or is
+/// too far to improve on the results already held. Reports whether it joined the
+/// frontier.
+fn visit<S: GraphStore>(
+    store: &S,
+    query: &[f32],
+    node: NodeRef,
+    predicate: Option<&Predicate>,
+    beam: &mut Beam,
+    attr_buf: &mut Vec<AttrValue>,
+) -> Result<bool, S::Error> {
+    if !beam.visited.insert(node) {
+        return Ok(false);
+    }
+    let d = store.distance(query, node)?;
+    beam.tr.cost.distances += 1;
+    if beam.results.len() < beam.ef || d < beam.farthest() {
+        let admissible = store_admissible(store, node, predicate, attr_buf)?;
+        beam.push(Cand { dist: d, id: node }, admissible);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Fold `node`'s neighbors into `beam`.
+///
+/// Unfiltered this is plain HNSW: every neighbor is a candidate. Under a
+/// predicate only matching neighbors can be answers, and a selective predicate
+/// can leave a node with none at all — the matching subgraph fragments and
+/// greedy search dead-ends. ACORN's fix, implemented here: when the neighbor
+/// list yields fewer than `m` matching nodes, hop *over* the non-matching
+/// neighbors and take *their* neighbors instead, so traversal crosses
+/// filtered-out regions rather than stopping at them.
+///
+/// Two bounds keep that from degenerating into a breadth-first sweep: one
+/// expansion reaches at most two hops, and at most `m` bridges are taken per
+/// node, stopping as soon as `m` matching neighbors have been produced. Two hops
+/// is not always far enough — under a very selective predicate a node can have no
+/// match anywhere in its two-hop neighborhood, so such a node routes on through
+/// its non-matching neighbors, limited by the search's detour allowance.
+///
+/// Node ids are read out of the scratch buffers by index rather than borrowed
+/// across the calls to [`visit`], so one scratch slot can be read while another
+/// is written without aliasing.
+#[allow(clippy::too_many_arguments)]
+fn expand<S: GraphStore>(
+    store: &S,
+    query: &[f32],
+    node: NodeRef,
+    layer: usize,
+    predicate: Option<&Predicate>,
+    m: usize,
+    beam: &mut Beam,
+    scratch: &mut Scratch,
+) -> Result<bool, S::Error> {
+    store.neighbors(node, layer, &mut scratch.neighbors)?;
+
+    if !predicate_is_filtered(predicate) {
+        for i in 0..scratch.neighbors.len() {
+            let n = scratch.neighbors[i];
+            visit(store, query, n, predicate, beam, &mut scratch.attrs)?;
+        }
+        return Ok(false);
+    }
+
+    // Both bounds scale with the graph's own base degree, so bridging costs a
+    // small multiple of the work an unfiltered expansion already does.
+    let target = m;
+    let max_bridges = m;
+
+    scratch.bridges.clear();
+    let mut matching = 0usize;
+    for i in 0..scratch.neighbors.len() {
+        let n = scratch.neighbors[i];
+        if store_node_matches(store, n, predicate, &mut scratch.attrs)? {
+            matching += 1;
+            visit(store, query, n, predicate, beam, &mut scratch.attrs)?;
+        } else if scratch.bridges.len() < max_bridges {
+            scratch.bridges.push(n);
+        }
+    }
+
+    let mut bi = 0;
+    while bi < scratch.bridges.len() && matching < target {
+        let bridge = scratch.bridges[bi];
+        bi += 1;
+        store.neighbors(bridge, layer, &mut scratch.bridge_neighbors)?;
+        let mut j = 0;
+        while j < scratch.bridge_neighbors.len() && matching < target {
+            let nn = scratch.bridge_neighbors[j];
+            j += 1;
+            if store_node_matches(store, nn, predicate, &mut scratch.attrs)? {
+                matching += 1;
+                visit(store, query, nn, predicate, beam, &mut scratch.attrs)?;
+            }
+        }
+    }
+
+    if matching == 0 {
+        // Stranded: nothing matches within two hops. Walk on through the
+        // non-matching nodes themselves (`scratch.neighbors` still holds them —
+        // only the bridge scan touched `bridge_neighbors`).
+        bridge_out(
+            store,
+            query,
+            predicate,
+            beam,
+            &scratch.neighbors,
+            &mut scratch.attrs,
+        )?;
+        return Ok(true);
+    }
+    // It found something, so it has no reason to leave its neighbourhood — unless
+    // the walk later ends short. The caller records it for that.
+    Ok(false)
+}
+
+/// Enqueue every one of `neighbors` regardless of the predicate, so the search
+/// can walk *through* a region it can never return. The allowance is charged per
+/// node *enqueued*, not per call. Reports whether anything was queued.
+fn bridge_out<S: GraphStore>(
+    store: &S,
+    query: &[f32],
+    predicate: Option<&Predicate>,
+    beam: &mut Beam,
+    neighbors: &[NodeRef],
+    attr_buf: &mut Vec<AttrValue>,
+) -> Result<bool, S::Error> {
+    let mut queued = false;
+    for &n in neighbors {
+        if beam.tr.detours == 0 {
+            break;
+        }
+        if visit(store, query, n, predicate, beam, attr_buf)? {
+            beam.tr.detours -= 1;
+            beam.tr.cost.detours += 1;
+            queued = true;
+        }
+    }
+    Ok(queued)
+}
+
+/// Greedy beam search within one layer (HNSW SEARCH-LAYER). Returns up to `ef`
+/// nearest candidates to `query`, ascending by distance. With a predicate, only
+/// matching nodes are returned and the `ef` budget is spent on those alone;
+/// [`expand`] covers how traversal still reaches them across non-matching
+/// regions.
+#[allow(clippy::too_many_arguments)]
+fn search_layer<S: GraphStore>(
+    store: &S,
+    query: &[f32],
+    entry_points: &[NodeRef],
+    ef: usize,
+    layer: usize,
+    predicate: Option<&Predicate>,
+    tr: &mut Traversal,
+    scratch: &mut Scratch,
+    m: usize,
+) -> Result<Vec<Cand>, S::Error> {
+    let filtered = predicate_is_filtered(predicate);
+    let mut beam = Beam::new(ef, tr);
+
+    for &ep in entry_points {
+        if beam.visited.insert(ep) {
+            let d = store.distance(query, ep)?;
+            beam.tr.cost.distances += 1;
+            // A seed routes even when tombstoned or non-matching: it may be the
+            // only way into the region that does match.
+            let admissible = store_admissible(store, ep, predicate, &mut scratch.attrs)?;
+            beam.push(Cand { dist: d, id: ep }, admissible);
+        }
+    }
+
+    loop {
+        while let Some(Reverse(c)) = beam.frontier.pop() {
+            // A filtered search admits only matching nodes, so a result set that
+            // is not yet full means the budget is still unspent and its farthest
+            // entry is no cutoff. Unfiltered, the original rule stands.
+            if c.dist > beam.farthest() && (!filtered || beam.results.len() >= ef) {
+                break;
+            }
+            if filtered {
+                if beam.tr.expansions == 0 {
+                    break;
+                }
+                beam.tr.expansions -= 1;
+            }
+            beam.tr.cost.expansions += 1;
+            let bridged = expand(store, query, c.id, layer, predicate, m, &mut beam, scratch)?;
+            if filtered && !bridged {
+                beam.deferred.push(c);
+            }
+        }
+
+        // The walk ended with the heap unfilled. Under a selective predicate that
+        // means the matching subgraph fragmented; go back to the expansions that
+        // found a match without bridging and bridge out of them, nearest first.
+        // Layer 0 only — the layers above are navigation, whose unfilled heap
+        // means nothing, and they share a detour allowance a rescue could drain.
+        if layer != 0 || !filtered || beam.results.len() >= ef || beam.tr.detours == 0 {
+            break;
+        }
+        let mut deferred = core::mem::take(&mut beam.deferred);
+        if deferred.is_empty() {
+            break;
+        }
+        deferred.sort_unstable();
+        let mut progressed = false;
+        for cand in deferred {
+            if beam.tr.detours == 0 {
+                break;
+            }
+            store.neighbors(cand.id, layer, &mut scratch.neighbors)?;
+            progressed |= bridge_out(
+                store,
+                query,
+                predicate,
+                &mut beam,
+                &scratch.neighbors,
+                &mut scratch.attrs,
+            )?;
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut out = beam.results.into_vec();
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// Malkov's neighbor-selection heuristic (Alg. 4): prefer candidates closer to
+/// the base than to any already-selected neighbor (keeps the graph diverse and
+/// navigable), backfilling with the nearest leftovers up to `m`.
+///
+/// `base_buf` holds one candidate's vector while it is compared to the selected
+/// set — the reason [`GraphStore::load_vector`] exists.
+fn select_neighbors_heuristic<S: GraphStore>(
+    store: &S,
+    candidates: &[Cand],
+    m: usize,
+    base_buf: &mut Vec<f32>,
+) -> Result<Vec<NodeRef>, S::Error> {
+    let mut sorted = candidates.to_vec();
+    sorted.sort_unstable(); // ascending by distance to the base
+    let mut selected: Vec<NodeRef> = Vec::with_capacity(m);
+
+    for cand in &sorted {
+        if selected.len() >= m {
+            break;
+        }
+        let mut keep = true;
+        // A candidate with nothing yet selected is kept without a comparison, so
+        // its vector is only loaded once the selected set is non-empty.
+        if !selected.is_empty() {
+            store.load_vector(cand.id, base_buf)?;
+            for &r in &selected {
+                let d = store.distance(base_buf, r)?;
+                if d < cand.dist {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if keep {
+            selected.push(cand.id);
+        }
+    }
+
+    if selected.len() < m {
+        for cand in &sorted {
+            if selected.len() >= m {
+                break;
+            }
+            if !selected.contains(&cand.id) {
+                selected.push(cand.id);
+            }
+        }
+    }
+
+    Ok(selected)
+}
+
+/// Add `new_neighbor` to `node`'s list at `layer`, pruning back to the degree cap
+/// if the list overflows — the back-edge half of an insert. Reads the current
+/// list, appends, and either writes it back or prunes the overflowed set with the
+/// same heuristic the forward edges use, so the resulting graph is identical to
+/// building the list nested.
+fn add_back_edge<S: GraphStoreMut>(
+    store: &mut S,
+    node: NodeRef,
+    layer: usize,
+    new_neighbor: NodeRef,
+    max_deg: usize,
+    scratch: &mut Scratch,
+) -> Result<(), S::Error> {
+    store.neighbors(node, layer, &mut scratch.cand_neighbors)?;
+    scratch.cand_neighbors.push(new_neighbor);
+    if scratch.cand_neighbors.len() > max_deg {
+        store.load_vector(node, &mut scratch.base)?;
+        scratch.pruning.clear();
+        for i in 0..scratch.cand_neighbors.len() {
+            let nn = scratch.cand_neighbors[i];
+            let d = store.distance(&scratch.base, nn)?;
+            scratch.pruning.push(Cand { dist: d, id: nn });
+        }
+        let kept = select_neighbors_heuristic(store, &scratch.pruning, max_deg, &mut scratch.base)?;
+        store.set_neighbors(node, layer, &kept)?;
+    } else {
+        store.set_neighbors(node, layer, &scratch.cand_neighbors)?;
+    }
+    Ok(())
+}
+
+/// Approximate k-NN search over any [`GraphStore`]. Returns up to `k`
+/// `(distance, node)` pairs, nearest first; `predicate` restricts results to
+/// matching nodes while still routing through non-matching ones. This is the one
+/// implementation of the search, run over both the in-memory graph and the paged
+/// one.
+pub fn search_generic<S: GraphStore>(
+    store: &S,
+    query: &[f32],
+    k: usize,
+    ef_search: usize,
+    predicate: Option<&Predicate>,
+) -> Result<(Ranking, SearchCost), S::Error> {
+    let (entry, entry_level) = match store.entry() {
+        Some(e) => e,
+        None => return Ok((Vec::new(), SearchCost::default())),
+    };
+    if k == 0 {
+        return Ok((Vec::new(), SearchCost::default()));
+    }
+    let params = store.params();
+    if query.len() != params.dim {
+        return Err(HnswError::DimensionMismatch {
+            expected: params.dim,
+            got: query.len(),
+        }
+        .into());
+    }
+
+    let filtered = predicate_is_filtered(predicate);
+    let ef = ef_search.max(k);
+    let mut tr = if filtered {
+        Traversal::for_ef(ef)
+    } else {
+        Traversal::unfiltered()
+    };
+    let mut scratch = Scratch::default();
+    let m = params.m;
+    let mut ep_ids = vec![entry];
+    let mut seeds: Vec<NodeRef> = Vec::new();
+    let mut probe: Vec<NodeRef> = Vec::new();
+
+    for lc in (1..=entry_level).rev() {
+        // Navigation is the same greedy, unfiltered walk with or without a
+        // predicate: the answer to "which node is nearest" does not depend on the
+        // filter.
+        let w = search_layer(store, query, &ep_ids, 1, lc, None, &mut tr, &mut scratch, m)?;
+        if let Some(nearest) = w.first() {
+            ep_ids.clear();
+            ep_ids.push(nearest.id);
+        }
+        if filtered {
+            // ...but *where to start looking* does: each upper layer is probed for
+            // a node that matches, so layer 0 starts inside the matching region
+            // rather than tens of hops from it. See `docs/FILTERING.md` § 2.
+            probe.clear();
+            probe.extend_from_slice(&ep_ids);
+            probe.extend_from_slice(&seeds);
+            let found = search_layer(
+                store,
+                query,
+                &probe,
+                1,
+                lc,
+                predicate,
+                &mut tr,
+                &mut scratch,
+                m,
+            )?;
+            seeds.clear();
+            seeds.extend(found.iter().map(|c| c.id));
+        }
+    }
+    ep_ids.extend_from_slice(&seeds);
+    if filtered {
+        tr.refill_detours(ef);
+    }
+
+    let mut w = search_layer(
+        store,
+        query,
+        &ep_ids,
+        ef,
+        0,
+        predicate,
+        &mut tr,
+        &mut scratch,
+        m,
+    )?;
+    w.truncate(k);
+    Ok((w.into_iter().map(|c| (c.dist, c.id)).collect(), tr.cost))
+}
+
+/// Insert a vector, its attribute row and the store's payload into any
+/// [`GraphStoreMut`], returning the new node. The one implementation of HNSW
+/// insertion, run over both the in-memory graph and the paged one: level
+/// assignment, descent, per-layer beam search, neighbor selection and back-edge
+/// pruning. `Hnsw::insert` is a thin wrapper over it.
+pub fn insert_into<S: GraphStoreMut>(
+    store: &mut S,
+    vector: &[f32],
+    attrs: &[AttrValue],
+    payload: S::Payload,
+) -> Result<NodeRef, S::Error> {
+    if vector.is_empty() {
+        return Err(HnswError::EmptyVector.into());
+    }
+    // Refused on the way in, not only on the way back: a graph that accepted a
+    // wider vector could serialize to something it could never read back.
+    if vector.len() > HnswParams::MAX_DIM {
+        return Err(HnswError::DimensionTooLarge {
+            got: vector.len(),
+            max: HnswParams::MAX_DIM,
+        }
+        .into());
+    }
+    let params = store.params();
+    if params.dim != 0 && vector.len() != params.dim {
+        return Err(HnswError::DimensionMismatch {
+            expected: params.dim,
+            got: vector.len(),
+        }
+        .into());
+    }
+
+    let level = store.next_level()?;
+    let id = store.add_node(level, vector, attrs, payload)?;
+
+    let (entry, entry_level) = match store.entry() {
+        None => {
+            store.set_entry(id, level)?;
+            return Ok(id);
+        }
+        Some(e) => e,
+    };
+
+    let m = params.m;
+    let ef_construction = params.ef_construction;
+    let mut scratch = Scratch::default();
+    // Build never filters, so no allowance is ever drawn on; the counters ride
+    // along because one layer search serves both paths.
+    let mut build = Traversal::unfiltered();
+    let mut ep_ids = vec![entry];
+
+    // Greedy descent from the top down to just above the new node's level.
+    if entry_level > level {
+        for lc in ((level + 1)..=entry_level).rev() {
+            let w = search_layer(
+                store,
+                vector,
+                &ep_ids,
+                1,
+                lc,
+                None,
+                &mut build,
+                &mut scratch,
+                m,
+            )?;
+            if let Some(nearest) = w.first() {
+                ep_ids = vec![nearest.id];
+            }
+        }
+    }
+
+    // Connect at each layer from min(level, entry_level) down to 0.
+    let start = level.min(entry_level);
+    for lc in (0..=start).rev() {
+        let w = search_layer(
+            store,
+            vector,
+            &ep_ids,
+            ef_construction,
+            lc,
+            None,
+            &mut build,
+            &mut scratch,
+            m,
+        )?;
+        let max_deg = params.max_degree(lc);
+        let selected = select_neighbors_heuristic(store, &w, max_deg, &mut scratch.base)?;
+        store.set_neighbors(id, lc, &selected)?;
+        for &n in &selected {
+            add_back_edge(store, n, lc, id, max_deg, &mut scratch)?;
+        }
+
+        ep_ids = w.iter().map(|c| c.id).collect();
+        if ep_ids.is_empty() {
+            ep_ids = vec![entry];
+        }
+    }
+
+    if level > entry_level {
+        store.set_entry(id, level)?;
+    }
+
+    Ok(id)
+}
+
+/// Errors from decoding a graph serialized by [`Hnsw::to_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HnswDecodeError {
+    /// The input ended before the encoding said it would.
+    Truncated,
+    /// The input doesn't start with the serialized-graph magic.
+    BadMagic,
+    /// The format version is one this build doesn't understand.
+    UnsupportedVersion { got: u16 },
+    /// A structurally impossible value (bad metric code, id out of range, …).
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for HnswDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HnswDecodeError::Truncated => write!(f, "serialized graph is truncated"),
+            HnswDecodeError::BadMagic => write!(f, "not a serialized graph (bad magic)"),
+            HnswDecodeError::UnsupportedVersion { got } => {
+                write!(f, "unsupported graph format version {got}")
+            }
+            HnswDecodeError::Invalid(what) => write!(f, "invalid serialized graph: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for HnswDecodeError {}
+
+const CODEC_MAGIC: u32 = 0x4248_4E57; // "BHNW"
+/// Bumped to 2 when attribute rows joined the payload. Version 1 blobs are
+/// rejected rather than read as attribute-free: a filtered scan over silently
+/// missing attributes returns *zero rows* instead of failing, so a loud
+/// `UnsupportedVersion` (rebuild the index) is the safer incompatibility. No
+/// release ever wrote a v1 blob.
+const CODEC_VERSION: u16 = 2;
+
+// Attribute value tags. `Null` carries no payload; the numeric variants carry
+// 8 little-endian bytes, floats as raw bits so a `NaN` survives the round trip.
+const ATTR_TAG_NULL: u8 = 0;
+const ATTR_TAG_INT: u8 = 1;
+const ATTR_TAG_FLOAT: u8 = 2;
+
+/// Append one attribute row, length-prefixed.
+///
+/// Shared with the extension's index layer, which keeps a side table of rows
+/// that have attributes but no vector (`brindle::index_am::storage`). Two
+/// copies of this would let the graph's encoding and the side table's drift
+/// apart, and they are read back by the same decoder.
+pub fn write_attr_row(out: &mut Vec<u8>, row: &[AttrValue]) {
+    out.extend_from_slice(&(row.len() as u64).to_le_bytes());
+    for value in row {
+        match value {
+            AttrValue::Null => out.push(ATTR_TAG_NULL),
+            AttrValue::Int(v) => {
+                out.push(ATTR_TAG_INT);
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            AttrValue::Float(v) => {
+                out.push(ATTR_TAG_FLOAT);
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Read one length-prefixed attribute row written by [`write_attr_row`].
+pub fn read_attr_row<S: GraphBytes + ?Sized>(r: &mut S) -> Result<Vec<AttrValue>, HnswDecodeError> {
+    let count = r.read_len()?;
+    // Every value costs at least a tag byte, so a count exceeding what is left
+    // is corrupt -- checked before reserving, like every other count in this
+    // format.
+    if count > r.remaining() {
+        return Err(HnswDecodeError::Truncated);
+    }
+    // The reservation is clamped separately, because that check alone is weaker
+    // here than for the fixed-width counts: an all-`Null` row is 1 byte per
+    // value but 16 bytes per value in memory, so the count on its own would let
+    // a crafted blob reserve 16x the bytes it supplies. A `Null`-heavy row
+    // simply grows the vector instead.
+    let mut row = Vec::with_capacity(count.min(r.remaining() / 9));
+    for _ in 0..count {
+        row.push(match r.u8()? {
+            ATTR_TAG_NULL => AttrValue::Null,
+            ATTR_TAG_INT => AttrValue::Int(r.u64()? as i64),
+            ATTR_TAG_FLOAT => AttrValue::Float(f64::from_bits(r.u64()?)),
+            _ => return Err(HnswDecodeError::Invalid("bad attribute tag")),
+        });
+    }
+    Ok(row)
+}
+
+/// Bounds-checked little-endian reader over untrusted bytes. Every accessor
+/// errors (never panics) past the end of the buffer.
+struct ByteReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], HnswDecodeError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&end| end <= self.buf.len())
+            .ok_or(HnswDecodeError::Truncated)?;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+}
+
+impl GraphBytes for ByteReader<'_> {
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), HnswDecodeError> {
+        out.copy_from_slice(self.take(out.len())?);
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+}
+
+/// Reads from a slice, so callers already holding the bytes — and the framing
+/// tests — drive exactly the same code as a page walk.
+impl GraphBytes for &[u8] {
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), HnswDecodeError> {
+        if out.len() > self.len() {
+            return Err(HnswDecodeError::Truncated);
+        }
+        let (head, tail) = self.split_at(out.len());
+        out.copy_from_slice(head);
+        *self = tail;
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        self.len()
+    }
+}
+
+/// The serialized bytes of a graph, consumed strictly front to back.
+///
+/// A decoder cannot simply take a slice over the stored form: the storage layer
+/// keeps the blob across index pages, and a graph large enough to matter spans
+/// more pages than a backend may pin at once — so the bytes are delivered a
+/// buffer at a time rather than borrowed whole. Reading through this trait lets
+/// the same decoder serve a plain slice and a page walk, and lets the page walk
+/// avoid materializing the entire blob first.
+pub trait GraphBytes {
+    /// Fill `out` completely, or fail if fewer bytes remain.
+    fn read_exact(&mut self, out: &mut [u8]) -> Result<(), HnswDecodeError>;
+
+    /// Bytes not yet consumed. The decoder bounds its allocations by this, so an
+    /// implementation must never report more than it can actually supply.
+    fn remaining(&self) -> usize;
+
+    /// Read one little-endian value of the named width, advancing the source.
+    fn u8(&mut self) -> Result<u8, HnswDecodeError> {
+        let mut b = [0u8; 1];
+        self.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, HnswDecodeError> {
+        let mut b = [0u8; 2];
+        self.read_exact(&mut b)?;
+        Ok(u16::from_le_bytes(b))
+    }
+
+    fn u32(&mut self) -> Result<u32, HnswDecodeError> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn u64(&mut self) -> Result<u64, HnswDecodeError> {
+        let mut b = [0u8; 8];
+        self.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    /// A `u64` that must fit in `usize` (counts, ids, sizes).
+    fn read_len(&mut self) -> Result<usize, HnswDecodeError> {
+        usize::try_from(self.u64()?)
+            .map_err(|_| HnswDecodeError::Invalid("value exceeds address space"))
+    }
+
+    /// Whether every byte has been consumed.
+    fn done(&self) -> bool {
+        self.remaining() == 0
+    }
+}
+
+impl Hnsw {
+    /// Upper bound on the byte length of this graph's serialization, walking
+    /// the real per-node layer and attribute counts rather than assuming the
+    /// degree caps — a node above layer 0 carries one neighbor list per level,
+    /// which a per-node constant understates. Exact unless a row holds `Null`s,
+    /// which encode to 1 byte where this budgets 9. Use it to size a buffer
+    /// before [`Hnsw::to_bytes_into`].
+    pub fn serialized_len_hint(&self) -> usize {
+        // Header, then per node: tombstone flag, level count, vector, attribute
+        // count, each layer's own count, and the ids and values themselves.
+        let mut total = 76 + self.n * (17 + self.dim * 4);
+        for id in 0..self.n {
+            for layer in 0..self.levels(id) {
+                total += 8 + self.neighbors(id, layer).len() * 8;
+            }
+            total += self.attrs[id].len() * 9;
+        }
+        total
+    }
+
+    /// Serialize the graph to a self-contained, versioned little-endian blob.
+    /// The PRNG state is included, so a graph restored with [`Hnsw::from_bytes`]
+    /// continues inserting exactly as the original would have.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.serialized_len_hint());
+        self.to_bytes_into(&mut out);
+        out
+    }
+
+    /// Append this graph's serialization to `out`. Lets a caller frame the
+    /// graph into a larger buffer (e.g. a length-prefixed on-disk payload)
+    /// without allocating a standalone graph blob first.
+    pub fn to_bytes_into(&self, out: &mut Vec<u8>) {
+        out.reserve(self.serialized_len_hint());
+        out.extend_from_slice(&CODEC_MAGIC.to_le_bytes());
+        out.extend_from_slice(&CODEC_VERSION.to_le_bytes());
+        out.push(self.metric.code());
+        out.push(0); // reserved
+        out.extend_from_slice(&(self.m as u64).to_le_bytes());
+        out.extend_from_slice(&self.gamma.to_bits().to_le_bytes());
+        out.extend_from_slice(&(self.ef_construction as u64).to_le_bytes());
+        out.extend_from_slice(&(self.dim as u64).to_le_bytes());
+        out.extend_from_slice(&(self.max_layer as u64).to_le_bytes());
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.extend_from_slice(&self.rng.to_le_bytes());
+        let entry = self.entry_point.map_or(u64::MAX, |e| e as u64);
+        out.extend_from_slice(&entry.to_le_bytes());
+        out.extend_from_slice(&(self.n as u64).to_le_bytes());
+        for id in 0..self.n {
+            out.push(u8::from(self.deleted[id]));
+            out.extend_from_slice(&(self.levels(id) as u64).to_le_bytes());
+            for x in self.vector(id) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            for layer in 0..self.levels(id) {
+                let ids = self.neighbors(id, layer);
+                out.extend_from_slice(&(ids.len() as u64).to_le_bytes());
+                for &neighbor in ids {
+                    out.extend_from_slice(&(neighbor as u64).to_le_bytes());
+                }
+            }
+            write_attr_row(out, &self.attrs[id]);
+        }
+    }
+
+    /// Reconstruct a graph serialized by [`Hnsw::to_bytes`].
+    ///
+    /// Validates everything needed for memory safety (magic, version, id
+    /// ranges, flag values); the graph's *quality* invariants (degree caps,
+    /// neighbor choice) are trusted as-is, since a well-formed-but-worse graph
+    /// only degrades recall, never safety.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, HnswDecodeError> {
+        Self::from_graph_bytes(&mut ByteReader::new(bytes))
+    }
+
+    /// Decode from any [`GraphBytes`] source. The storage layer uses this to
+    /// decode straight out of index pages, which avoids assembling the whole
+    /// serialized blob in memory only to read it once and drop it.
+    pub fn from_graph_bytes<S: GraphBytes + ?Sized>(r: &mut S) -> Result<Self, HnswDecodeError> {
+        if r.u32()? != CODEC_MAGIC {
+            return Err(HnswDecodeError::BadMagic);
+        }
+        let version = r.u16()?;
+        if version != CODEC_VERSION {
+            return Err(HnswDecodeError::UnsupportedVersion { got: version });
+        }
+        let metric =
+            Metric::from_code(r.u8()?).ok_or(HnswDecodeError::Invalid("unknown metric code"))?;
+        let _reserved = r.u8()?;
+        let m = r.read_len()?;
+        // Bounded on both sides. The upper bound is not cosmetic: `m` and
+        // `gamma` below size the link storage, and that is the one allocation
+        // here the payload's own length does not constrain. A Rust allocation
+        // that fails aborts the process instead of raising an error a session
+        // can catch, so an unbounded one turns a corrupt index into a crash of
+        // every backend.
+        if !(2..=HnswParams::MAX_M).contains(&m) {
+            return Err(HnswDecodeError::Invalid("m out of range"));
+        }
+        let gamma = f32::from_bits(r.u32()?);
+        if !gamma.is_finite() || !(1.0..=HnswParams::MAX_GAMMA).contains(&gamma) {
+            return Err(HnswDecodeError::Invalid("gamma out of range"));
+        }
+        // Same derivation `new()` uses, so a decoded graph's degree caps and ef
+        // floor match a freshly built one's.
+        let (_, m_cap, m0_cap, ml, ef_floor) = Self::derived_params(m, gamma);
+        if m0_cap > HnswParams::MAX_LAYER0_DEGREE {
+            return Err(HnswDecodeError::Invalid("degree cap out of range"));
+        }
+        let ef_construction = r.read_len()?;
+        if ef_construction < ef_floor {
+            return Err(HnswDecodeError::Invalid("ef_construction below floor"));
+        }
+        let dim = r.read_len()?;
+        if dim > HnswParams::MAX_DIM {
+            return Err(HnswDecodeError::Invalid("dimension out of range"));
+        }
+        let max_layer = r.read_len()?;
+        if max_layer > HnswParams::MAX_LAYER {
+            return Err(HnswDecodeError::Invalid("top layer out of range"));
+        }
+        let seed = r.u64()?;
+        let rng = r.u64()?;
+        // Encoded graphs come from `new()`, which never produces a zero seed
+        // or zero PRNG state (xorshift preserves nonzero-ness).
+        if seed == 0 || rng == 0 {
+            return Err(HnswDecodeError::Invalid("PRNG state must be nonzero"));
+        }
+        let entry_raw = r.u64()?;
+        let n = r.read_len()?;
+        let entry_point = if entry_raw == u64::MAX {
+            None
+        } else {
+            let e = usize::try_from(entry_raw)
+                .ok()
+                .filter(|&e| e < n)
+                .ok_or(HnswDecodeError::Invalid("entry point out of range"))?;
+            Some(e)
+        };
+        if n > 0 && entry_point.is_none() {
+            return Err(HnswDecodeError::Invalid(
+                "nonempty graph without entry point",
+            ));
+        }
+        if n > 0 && dim == 0 {
+            return Err(HnswDecodeError::Invalid(
+                "nonempty graph with zero dimension",
+            ));
+        }
+
+        let vector_bytes = dim
+            .checked_mul(4)
+            .ok_or(HnswDecodeError::Invalid("dimension out of range"))?;
+        // Pre-size from `n` only up to what the remaining bytes could possibly
+        // hold, so a corrupt count can't trigger a huge allocation. Same
+        // pattern below for per-node level and link counts. `saturating_add`
+        // because `vector_bytes` can be near `usize::MAX` on a crafted blob.
+        let min_node_bytes = 25usize.saturating_add(vector_bytes);
+        let plausible_n = n.min(r.remaining() / min_node_bytes);
+        // Ceiling on the link slots the whole graph may reserve.
+        //
+        // The header bounds alone do not constrain this. Fixed stride reserves a
+        // node's full degree cap on every layer it claims, so one 8-byte layer
+        // count can reserve `cap * 4` bytes of padding the payload never has to
+        // fill — a node declaring the maximum layers with no neighbours at all
+        // costs a few hundred bytes and reserves a few hundred kilobytes. At the
+        // permitted extremes that is a thousandfold, and a Vec reservation that
+        // fails aborts the process rather than raising an error a session can
+        // catch, which for an extension means every backend dies.
+        //
+        // A graph a build actually produces reserves roughly one slot per
+        // neighbour it stores, and stores each neighbour as 8 payload bytes, so
+        // slots land near payload/8. Allowing one slot per payload byte leaves
+        // eight times that headroom — ample for a sparse graph, far under what
+        // the padding trick needs.
+        //
+        // The floor covers small graphs, where a node's full stride dwarfs a
+        // short payload. It has to clear what a *build* actually produces at the
+        // densest legal settings, not just what looks generous: at m = 2 with
+        // gamma = 512 the layer-0 cap lands exactly on its ceiling, half the
+        // nodes draw a second layer, and a few hundred nodes then reserve past
+        // 256K slots — rejecting one of those would make an index that exists
+        // permanently unreadable, which is worse than the allocation it guards
+        // against. Sized to clear the worst observed by a wide margin; at any
+        // size where an attacker gains from the padding, `remaining` dominates
+        // and the floor is irrelevant.
+        let max_slots = r.remaining().saturating_add(1 << 22);
+        // Sized from `plausible_n` so the decode does not reallocate, and flat so
+        // it does not allocate per node at all. `links` is sized for the common
+        // case of a single layer; nodes above layer 0 grow it, which is rare.
+        let slot0 = m0_cap + 1;
+        let slot_up = m_cap + 1;
+        let mut vectors: Vec<f32> = Vec::with_capacity(plausible_n * dim);
+        let mut layer_base: Vec<u32> = Vec::with_capacity(plausible_n + 1);
+        layer_base.push(0);
+        let mut link_counts: Vec<u32> = Vec::with_capacity(plausible_n);
+        // Clamped by the same ceiling as the per-node growth below: the
+        // reservation is itself an allocation, and sizing it from the header
+        // alone is how a small payload asks for gigabytes up front.
+        let mut links: Vec<u32> = Vec::with_capacity((plausible_n * slot0).min(max_slots));
+        let mut attrs: Vec<Vec<AttrValue>> = Vec::with_capacity(plausible_n);
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut deleted: Vec<bool> = Vec::with_capacity(plausible_n);
+        for _ in 0..n {
+            deleted.push(match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(HnswDecodeError::Invalid("bad tombstone flag")),
+            });
+            let levels = r.read_len()?;
+            if levels == 0 {
+                return Err(HnswDecodeError::Invalid("node with no layers"));
+            }
+            if levels - 1 > max_layer {
+                return Err(HnswDecodeError::Invalid("node above the top layer"));
+            }
+            // Read through a reusable scratch buffer rather than borrowing: a
+            // page source has no contiguous slice to lend. The buffer is one
+            // vector wide and stays hot in cache, so this costs far less than
+            // assembling the whole blob to borrow from.
+            scratch.resize(vector_bytes, 0);
+            r.read_exact(&mut scratch)?;
+            vectors.extend(
+                scratch
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c)),
+            );
+            if levels > r.remaining() / 8 {
+                return Err(HnswDecodeError::Truncated);
+            }
+            layer_base.push(
+                u32::try_from(link_counts.len() + levels)
+                    .map_err(|_| HnswDecodeError::Invalid("too many layers"))?,
+            );
+            let node_slots = slot0 + (levels - 1) * slot_up;
+            let node_start = links.len();
+            if node_start.saturating_add(node_slots) > max_slots {
+                return Err(HnswDecodeError::Invalid(
+                    "link storage exceeds what the payload could describe",
+                ));
+            }
+            links.resize(node_start + node_slots, 0);
+            for layer in 0..levels {
+                let count = r.read_len()?;
+                let cap = if layer == 0 { m0_cap } else { m_cap };
+                if count > cap {
+                    return Err(HnswDecodeError::Invalid("neighbor list over degree cap"));
+                }
+                if count > r.remaining() / 8 {
+                    return Err(HnswDecodeError::Truncated);
+                }
+                let within = if layer == 0 {
+                    0
+                } else {
+                    slot0 + (layer - 1) * slot_up
+                };
+                let start = node_start + within;
+                for slot in 0..count {
+                    let id = r.read_len()?;
+                    if id >= n {
+                        return Err(HnswDecodeError::Invalid("link target out of range"));
+                    }
+                    links[start + slot] = id as u32;
+                }
+                link_counts.push(count as u32);
+            }
+
+            attrs.push(read_attr_row(r)?);
+        }
+        if !r.done() {
+            return Err(HnswDecodeError::Invalid("trailing bytes"));
+        }
+
+        // `insert` maintains "the entry point owns the top layer"; a graph
+        // violating it would panic in a later insert's layer indexing, so
+        // reject it here. This also bounds max_layer by a real node's layer
+        // count, keeping search's top-down descent finite.
+        match entry_point {
+            Some(e) => {
+                // `- 1` cannot underflow: every node has ≥ 1 layer.
+                let entry_levels = (layer_base[e + 1] - layer_base[e]) as usize;
+                if entry_levels - 1 != max_layer {
+                    return Err(HnswDecodeError::Invalid(
+                        "entry point does not own the top layer",
+                    ));
+                }
+            }
+            None => {
+                if max_layer != 0 {
+                    return Err(HnswDecodeError::Invalid(
+                        "empty graph with nonzero top layer",
+                    ));
+                }
+            }
+        }
+
+        Ok(Self {
+            metric,
+            m,
+            gamma,
+            m_cap,
+            m0_cap,
+            ef_construction,
+            ml,
+            dim,
+            seed,
+            n,
+            vectors,
+            layer_base,
+            link_counts,
+            links,
+            attrs,
+            deleted,
+            entry_point,
+            max_layer,
+            rng,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filter::Atom;
+    use std::ops::Bound;
+
+    /// Build an index over `n` deterministic random vectors of dimension `dim`.
+    fn build(n: usize, dim: usize, seed: u64) -> (Hnsw, Vec<Vec<f32>>) {
+        build_gamma(n, dim, seed, 1.0)
+    }
+
+    /// Like [`build`], with an explicit edge-density multiplier.
+    fn build_gamma(n: usize, dim: usize, seed: u64, gamma: f32) -> (Hnsw, Vec<Vec<f32>>) {
+        let mut data_rng = seed ^ 0xABCD_EF01;
+        let mut h = Hnsw::new(HnswParams {
+            m: 8,
+            ef_construction: 50,
+            gamma,
+            metric: Metric::L2,
+            seed,
+        });
+        let mut data = Vec::with_capacity(n);
+        for _ in 0..n {
+            let v: Vec<f32> = (0..dim).map(|_| next_f64(&mut data_rng) as f32).collect();
+            h.insert(v.clone()).expect("insert");
+            data.push(v);
+        }
+        (h, data)
+    }
+
+    /// FNV-1a over the full graph structure (links, entry point, max layer).
+    /// Stable across platforms and std versions, unlike `DefaultHasher`.
+    fn graph_fingerprint(h: &Hnsw) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = FNV_OFFSET;
+        let mut mix = |x: u64| {
+            for b in x.to_le_bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        };
+        for id in 0..h.len() {
+            let levels = h.levels(id);
+            mix(levels as u64);
+            for lc in 0..levels {
+                let nbrs = h.neighbors(id, lc);
+                mix(nbrs.len() as u64);
+                for &n in nbrs {
+                    mix(n as u64);
+                }
+            }
+        }
+        mix(h.entry_point.map(|e| e as u64 + 1).unwrap_or(0));
+        mix(h.max_layer as u64);
+        hash
+    }
+
+    /// Fingerprint of `build(200, 16, 42)` captured from the build code as it was
+    /// before `gamma` existed. Guards the promise that γ = 1 reproduces that
+    /// graph byte-for-byte; a deliberate algorithm change must update the
+    /// constant and say so in the commit message.
+    const REFERENCE_FINGERPRINT: u64 = 0xD0A7_2FC5_93B4_C94B;
+
+    #[test]
+    fn gamma_one_reproduces_pre_gamma_graph() {
+        let (h, _) = build(200, 16, 42);
+        assert_eq!(
+            graph_fingerprint(&h),
+            REFERENCE_FINGERPRINT,
+            "graph structure drifted from the pre-gamma build"
+        );
+    }
+
+    #[test]
+    fn invalid_gamma_treated_as_one() {
+        for gamma in [0.5, 0.0, -3.0, f32::NAN, f32::INFINITY] {
+            let (h, _) = build_gamma(200, 16, 42, gamma);
+            assert_eq!(
+                graph_fingerprint(&h),
+                REFERENCE_FINGERPRINT,
+                "gamma = {gamma} did not clamp to 1"
+            );
+        }
+    }
+
+    #[test]
+    fn len_and_dim() {
+        let (h, _) = build(100, 8, 1);
+        assert_eq!(h.len(), 100);
+        assert_eq!(h.dim(), 8);
+        assert!(!h.is_empty());
+    }
+
+    /// Live neighbor lists, which is what the graph's value *is*. The backing
+    /// slot array cannot be compared directly: its padding is unspecified, so a
+    /// raw comparison both fails on meaningless differences and could pass on a
+    /// wrong count that happened to leave matching bytes behind.
+    fn adjacency(h: &Hnsw) -> Vec<Vec<Vec<u32>>> {
+        (0..h.len())
+            .map(|id| {
+                (0..h.levels(id))
+                    .map(|lc| h.neighbors(id, lc).to_vec())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A byte source that hands out at most `chunk` bytes per call, so every
+    /// multi-byte value in the encoding straddles a boundary at some chunk size.
+    /// The storage layer's page walk has exactly this shape; this exercises the
+    /// decoder's half of it without a running server.
+    struct ChokedSource<'a> {
+        buf: &'a [u8],
+        pos: usize,
+        chunk: usize,
+    }
+
+    impl GraphBytes for ChokedSource<'_> {
+        fn read_exact(&mut self, out: &mut [u8]) -> Result<(), HnswDecodeError> {
+            if out.len() > self.buf.len() - self.pos {
+                return Err(HnswDecodeError::Truncated);
+            }
+            let mut filled = 0;
+            while filled < out.len() {
+                let take = (out.len() - filled).min(self.chunk);
+                out[filled..filled + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                filled += take;
+            }
+            Ok(())
+        }
+
+        fn remaining(&self) -> usize {
+            self.buf.len() - self.pos
+        }
+    }
+
+    #[test]
+    fn decodes_identically_from_a_fragmented_source() {
+        let (h, _) = build(200, 12, 9);
+        let bytes = h.to_bytes();
+        let whole = Hnsw::from_bytes(&bytes).expect("decode");
+
+        // 1 and 3 split every scalar; 7 lands mid-vector; a prime near the
+        // vector width keeps the seams from lining up with node boundaries.
+        for chunk in [1usize, 3, 7, 53] {
+            let mut src = ChokedSource {
+                buf: &bytes,
+                pos: 0,
+                chunk,
+            };
+            let piecewise = Hnsw::from_graph_bytes(&mut src).expect("decode");
+            assert_eq!(
+                adjacency(&piecewise),
+                adjacency(&whole),
+                "chunk size {chunk} changed the graph"
+            );
+            assert_eq!(piecewise.vectors, whole.vectors, "chunk size {chunk}");
+            assert_eq!(piecewise.entry_point, whole.entry_point);
+            assert_eq!(src.remaining(), 0, "chunk size {chunk} left bytes unread");
+        }
+    }
+
+    /// Header for a blob that is well-formed up to the fields under test, so a
+    /// case fails on the bound it targets rather than on framing.
+    fn header(m: u64, gamma: f32, max_layer: u64, n: u64) -> Vec<u8> {
+        header_ef(m, gamma, max_layer, n, 64)
+    }
+
+    /// As [`header`], with an explicit `ef_construction`. A densified graph
+    /// floors it at the layer-0 cap, so a fixture using a large gamma has to
+    /// supply one or it is rejected before reaching what it meant to test.
+    fn header_ef(m: u64, gamma: f32, max_layer: u64, n: u64, ef: u64) -> Vec<u8> {
+        header_dim(m, gamma, max_layer, n, ef, 2)
+    }
+
+    /// As [`header_ef`], with an explicit `dim`.
+    fn header_dim(m: u64, gamma: f32, max_layer: u64, n: u64, ef: u64, dim: u64) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&CODEC_MAGIC.to_le_bytes());
+        b.extend_from_slice(&CODEC_VERSION.to_le_bytes());
+        b.push(Metric::L2.code());
+        b.push(0);
+        b.extend_from_slice(&m.to_le_bytes());
+        b.extend_from_slice(&gamma.to_bits().to_le_bytes());
+        b.extend_from_slice(&ef.to_le_bytes()); // ef_construction
+        b.extend_from_slice(&dim.to_le_bytes()); // dim
+        b.extend_from_slice(&max_layer.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes()); // seed
+        b.extend_from_slice(&1u64.to_le_bytes()); // rng
+        b.extend_from_slice(&0u64.to_le_bytes()); // entry point
+        b.extend_from_slice(&n.to_le_bytes());
+        b
+    }
+
+    /// Reports what a decoded graph costs in memory, which is what the cache
+    /// ceiling is set against. Ignored by default.
+    ///
+    /// ```text
+    /// cargo test -p brindle-core --release --lib cached_graph_footprint -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore]
+    fn cached_graph_footprint() {
+        for &(n, dim) in &[(10_000usize, 128usize), (25_000, 128), (50_000, 128)] {
+            let mut h = Hnsw::new(HnswParams::default());
+            let mut st = 0x2545_F491_4F6C_DD1D_u64;
+            for _ in 0..n {
+                let v: Vec<f32> = (0..dim)
+                    .map(|_| {
+                        st ^= st << 13;
+                        st ^= st >> 7;
+                        st ^= st << 17;
+                        (st >> 11) as f32 / (1u64 << 53) as f32
+                    })
+                    .collect();
+                h.insert(v).expect("insert");
+            }
+            let bytes = h.resident_bytes();
+            println!(
+                "{n} x {dim}: {:.1} MB resident, {:.0} bytes/node, serialized {:.1} MB",
+                bytes as f64 / 1e6,
+                bytes as f64 / n as f64,
+                h.to_bytes().len() as f64 / 1e6
+            );
+        }
+    }
+
+    /// Reports how close a graph a build actually produces comes to the
+    /// decode's slot ceiling. Ignored by default — it is a margin probe rather
+    /// than an assertion, and it takes a couple of minutes.
+    ///
+    /// Run it after changing the floor, `MAX_LAYER0_DEGREE`, or the stride:
+    ///
+    /// ```text
+    /// cargo test -p brindle-core --release --lib slot_ceiling_margin -- --ignored --nocapture
+    /// ```
+    ///
+    /// The floor was raised to 1 << 22 because 1 << 18 refused real graphs. At
+    /// the time of writing the worst legitimate case uses 19.5% of the ceiling
+    /// (m = 2, gamma = 512, n = 300, dim = 1), against 105% before.
+    #[test]
+    #[ignore]
+    fn slot_ceiling_margin() {
+        let mut worst = 0.0f64;
+        let mut worst_desc = String::new();
+        for &(m, gamma) in &[
+            (2usize, 512.0f32),
+            (2, 256.0),
+            (3, 341.0),
+            (4, 256.0),
+            (16, 4.0),
+            (128, 8.0),
+        ] {
+            for seed in 1u64..=40 {
+                for n in [1usize, 2, 64, 130, 154, 200, 300] {
+                    for dim in [1usize, 8] {
+                        let mut h = Hnsw::new(HnswParams {
+                            m,
+                            ef_construction: 4,
+                            gamma,
+                            metric: Metric::L2,
+                            seed,
+                        });
+                        let mut st = seed | 1;
+                        for _ in 0..n {
+                            let v: Vec<f32> = (0..dim)
+                                .map(|_| {
+                                    st ^= st << 13;
+                                    st ^= st >> 7;
+                                    st ^= st << 17;
+                                    (st >> 11) as f32 / (1u64 << 53) as f32
+                                })
+                                .collect();
+                            if h.insert(v).is_err() {
+                                break;
+                            }
+                        }
+                        let bytes = h.to_bytes();
+                        let budget = (bytes.len() - 76) + (1 << 22);
+                        let slots: usize = (0..h.len())
+                            .map(|id| (h.m0_cap + 1) + (h.levels(id) - 1) * (h.m_cap + 1))
+                            .sum();
+                        let ratio = slots as f64 / budget as f64;
+                        if ratio > worst {
+                            worst = ratio;
+                            worst_desc = format!(
+                                "m={m} gamma={gamma} n={n} dim={dim} seed={seed} \
+                                 slots={slots} budget={budget}"
+                            );
+                        }
+                        assert!(
+                            Hnsw::from_bytes(&bytes).is_ok(),
+                            "the ceiling refused a graph this build produced: {worst_desc}"
+                        );
+                    }
+                }
+            }
+        }
+        println!(
+            "worst legitimate use of the slot ceiling: {:.1}% -- {worst_desc}",
+            worst * 100.0
+        );
+    }
+
+    #[test]
+    fn decodes_graphs_built_at_the_densest_legal_settings() {
+        // The slot ceiling guards against a payload reserving far more than it
+        // describes, and the cost of getting it wrong is asymmetric: too loose
+        // risks an allocation abort, too tight makes an index that already
+        // exists permanently unreadable. This walks the side the attack-shaped
+        // test cannot see.
+        //
+        // m = 2 with gamma = 512 is the worst legal case, not an arbitrary one:
+        // it puts the layer-0 cap exactly on its ceiling while ml = 1/ln 2 sends
+        // half the nodes to a second layer, so the wide upper stride is paid on
+        // a payload that stays short. Small n is where the per-node stride most
+        // outweighs the bytes, so the sizes sweep the region that matters rather
+        // than a large graph where `remaining` dominates.
+        // Sized to stay quick enough to run on every `cargo test`: the worst
+        // configuration is swept properly and the others are sampled, because
+        // it is m = 2 / gamma = 512 that puts the ceiling under pressure. The
+        // ignored `slot_ceiling_margin` probe beside this one sweeps widely.
+        for &(m, gamma) in &[(2usize, 512.0f32), (128, 8.0), (16, 1.0)] {
+            for &n in &[1usize, 2, 130, 154, 300] {
+                for &dim in &[1usize] {
+                    for &seed in &[27u64, 0x9E37_79B9_7F4A_7C15] {
+                        let mut h = Hnsw::new(HnswParams {
+                            m,
+                            ef_construction: 4,
+                            gamma,
+                            metric: Metric::L2,
+                            seed,
+                        });
+                        let mut state = seed | 1;
+                        for _ in 0..n {
+                            let v: Vec<f32> = (0..dim)
+                                .map(|_| {
+                                    state ^= state << 13;
+                                    state ^= state >> 7;
+                                    state ^= state << 17;
+                                    (state >> 11) as f32 / (1u64 << 53) as f32
+                                })
+                                .collect();
+                            h.insert(v).expect("insert");
+                        }
+                        let bytes = h.to_bytes();
+                        Hnsw::from_bytes(&bytes).unwrap_or_else(|e| {
+                            panic!(
+                                "a graph this build produced will not decode: \
+                                 m={m} gamma={gamma} n={n} dim={dim} seed={seed:#x} \
+                                 blob={} bytes: {e}",
+                                bytes.len()
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_a_payload_that_reserves_far_more_than_it_describes() {
+        // The header ceilings bound m, the degree cap and the top layer, and a
+        // payload sitting exactly *at* all three still gets through them. Fixed
+        // stride is what makes that dangerous: a node claiming the maximum
+        // layers with no neighbours on any of them costs a few hundred bytes and
+        // reserves a few hundred kilobytes, so a megabyte of payload asks for
+        // gigabytes. The reservation failing aborts the process rather than
+        // raising a catchable error, so this must be refused, not merely slow.
+        //
+        // m = 2 with gamma = 512 lands the layer-0 cap on its ceiling exactly.
+        let m0_cap = 2048usize;
+        let m_cap = 1024usize;
+        let max_layer = HnswParams::MAX_LAYER;
+        let levels = max_layer + 1;
+        let nodes = 2000usize;
+
+        // ef_construction is floored at the layer-0 cap for a densified graph,
+        // so it has to clear 2048 or the header is refused before the payload
+        // this case is actually about is ever read.
+        let mut blob = header_ef(2, 512.0, max_layer as u64, nodes as u64, m0_cap as u64);
+        for _ in 0..nodes {
+            blob.push(0); // not tombstoned
+            blob.extend_from_slice(&(levels as u64).to_le_bytes());
+            // The header helper declares dim = 2, so supply both components.
+            blob.extend_from_slice(&1.0f32.to_le_bytes());
+            blob.extend_from_slice(&2.0f32.to_le_bytes());
+            for _ in 0..levels {
+                blob.extend_from_slice(&0u64.to_le_bytes()); // no neighbours
+            }
+            blob.extend_from_slice(&0u64.to_le_bytes()); // no attributes
+        }
+
+        let reserved_slots = nodes * (m0_cap + 1 + max_layer * (m_cap + 1));
+        assert!(
+            reserved_slots * 4 > blob.len() * 100,
+            "fixture is not amplifying: {} bytes would reserve {} slots",
+            blob.len(),
+            reserved_slots
+        );
+
+        let err = Hnsw::from_bytes(&blob)
+            .expect_err("a payload reserving 100x what it describes must be refused");
+        assert!(
+            matches!(
+                err,
+                HnswDecodeError::Invalid("link storage exceeds what the payload could describe")
+            ),
+            "must be refused by the slot ceiling specifically, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_headers_that_would_size_a_huge_allocation() {
+        // Link storage is sized from `m` and `gamma`, which arrive in the blob,
+        // and fixed stride reserves a node's whole cap whether or not it uses
+        // it — so these fields, unlike the rest, are not bounded by how many
+        // bytes the payload actually supplies. A Rust allocation that fails
+        // aborts the process rather than raising a catchable error, which for
+        // an extension means every backend dies and the server enters crash
+        // recovery. A handful of bytes must not be able to ask for terabytes.
+        for (label, blob) in [
+            ("m beyond the ceiling", header(1 << 40, 1024.0, 0, 1)),
+            (
+                "m times gamma beyond the degree cap",
+                header(128, 1024.0, 0, 1),
+            ),
+            ("top layer beyond the ceiling", header(16, 1.0, 1 << 40, 1)),
+            // The vector read reserves a scratch buffer from `dim` before
+            // anything compares it to the payload's length, so an 85-byte blob
+            // could ask the allocator for gigabytes — and a failed reservation
+            // aborts the process rather than raising a catchable error.
+            (
+                "dimension beyond the ceiling",
+                header_dim(16, 1.0, 0, 1, 64, 1 << 30),
+            ),
+        ] {
+            let err = Hnsw::from_bytes(&blob)
+                .expect_err(&format!("{label}: should be rejected, not decoded"));
+            assert!(
+                matches!(err, HnswDecodeError::Invalid(_)),
+                "{label}: expected a validation error, got {err:?}"
+            );
+        }
+    }
+
+    fn assert_degree_caps(h: &Hnsw) {
+        for id in 0..h.len() {
+            for lc in 0..h.levels(id) {
+                let nbrs = h.neighbors(id, lc);
+                assert!(
+                    nbrs.len() <= h.max_degree(lc),
+                    "node {id} layer {lc}: {} neighbors > cap {}",
+                    nbrs.len(),
+                    h.max_degree(lc)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn degree_cap_respected() {
+        let (h, _) = build(300, 12, 7);
+        assert_degree_caps(&h);
+    }
+
+    #[test]
+    fn deterministic_for_seed() {
+        for gamma in [1.0, 2.0] {
+            let (h1, _) = build_gamma(150, 10, 42, gamma);
+            let (h2, _) = build_gamma(150, 10, 42, gamma);
+            assert_eq!(h1.links, h2.links, "gamma = {gamma}");
+            assert_eq!(h1.entry_point, h2.entry_point);
+            assert_eq!(h1.max_layer, h2.max_layer);
+        }
+    }
+
+    #[test]
+    fn degree_scales_with_gamma() {
+        let avg_layer0_degree = |h: &Hnsw| {
+            let total: usize = (0..h.len()).map(|id| h.neighbors(id, 0).len()).sum();
+            total as f64 / h.len() as f64
+        };
+        let (h1, _) = build_gamma(400, 12, 21, 1.0);
+        let (h2, _) = build_gamma(400, 12, 21, 2.0);
+
+        // Doubling γ doubles the degree caps; realized average degree (and with it
+        // link memory) should grow by well over half that headroom.
+        let (d1, d2) = (avg_layer0_degree(&h1), avg_layer0_degree(&h2));
+        assert!(
+            d2 >= 1.5 * d1,
+            "γ=2 avg layer-0 degree {d2:.2} not ≥ 1.5× γ=1's {d1:.2}"
+        );
+
+        assert_degree_caps(&h2);
+    }
+
+    #[test]
+    fn empty_index_state() {
+        let h = Hnsw::new(HnswParams::default());
+        assert!(h.is_empty());
+        assert_eq!(h.len(), 0);
+    }
+
+    #[test]
+    fn dimension_mismatch_errors() {
+        let mut h = Hnsw::new(HnswParams::default());
+        h.insert(vec![1.0, 2.0, 3.0]).unwrap();
+        assert_eq!(
+            h.insert(vec![1.0, 2.0]).unwrap_err(),
+            HnswError::DimensionMismatch {
+                expected: 3,
+                got: 2
+            }
+        );
+    }
+
+    #[test]
+    fn empty_vector_errors() {
+        let mut h = Hnsw::new(HnswParams::default());
+        assert_eq!(h.insert(vec![]).unwrap_err(), HnswError::EmptyVector);
+    }
+
+    #[test]
+    fn search_on_empty_index_is_empty() {
+        let h = Hnsw::new(HnswParams::default());
+        assert!(h.search(&[1.0, 2.0], 5, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_returns_self_at_rank_zero() {
+        let (h, data) = build(200, 16, 3);
+        for &probe in &[0usize, 50, 199] {
+            let res = h.search(&data[probe], 5, 50).unwrap();
+            assert_eq!(
+                res[0].1, probe,
+                "expected node {probe} at rank 0, got {res:?}"
+            );
+            assert!(res[0].0 < 1e-6, "self distance not ~0: {}", res[0].0);
+        }
+    }
+
+    /// Unfiltered recall@10 over 40 queries against an 800-vector build with the
+    /// given edge density.
+    fn recall_at_10(gamma: f32) -> f64 {
+        let (dim, n, k, queries) = (24usize, 800usize, 10usize, 40usize);
+        let mut rng = 0x1234_5678u64;
+        let mut h = Hnsw::new(HnswParams {
+            m: 16,
+            ef_construction: 100,
+            gamma,
+            metric: Metric::L2,
+            seed: 99,
+        });
+        for _ in 0..n {
+            let v: Vec<f32> = (0..dim).map(|_| next_f64(&mut rng) as f32).collect();
+            h.insert(v).unwrap();
+        }
+
+        let mut hits = 0usize;
+        for _ in 0..queries {
+            let q: Vec<f32> = (0..dim).map(|_| next_f64(&mut rng) as f32).collect();
+            let approx = h.search(&q, k, 64).unwrap();
+            let exact: HashSet<usize> = h.brute_force(&q, k).unwrap().iter().map(|x| x.1).collect();
+            hits += approx.iter().filter(|(_, id)| exact.contains(id)).count();
+        }
+        hits as f64 / (queries * k) as f64
+    }
+
+    #[test]
+    fn recall_at_10_beats_threshold() {
+        let recall = recall_at_10(1.0);
+        assert!(recall >= 0.9, "recall@10 too low: {recall:.3}");
+    }
+
+    #[test]
+    fn gamma_dense_recall_not_below_baseline() {
+        // Densification is for filtered search; it must not cost unfiltered
+        // recall. Same 0.9 bar the γ=1 build is held to above.
+        let recall = recall_at_10(2.0);
+        assert!(recall >= 0.9, "recall@10 at γ=2 too low: {recall:.3}");
+    }
+
+    #[test]
+    fn huge_gamma_clamps_to_bound() {
+        let mut h = Hnsw::new(HnswParams {
+            m: 2,
+            ef_construction: 4,
+            gamma: f32::MAX,
+            metric: Metric::L2,
+            seed: 1,
+        });
+        assert_eq!(h.m0_cap, (4.0 * HnswParams::MAX_GAMMA) as usize);
+        // Inserting must allocate from the clamped caps, not panic.
+        for i in 0..5 {
+            h.insert(vec![i as f32, 0.0]).expect("insert");
+        }
+    }
+
+    #[test]
+    fn delete_excludes_from_results() {
+        let (mut h, data) = build(200, 16, 5);
+        let target = 42usize;
+        h.delete(target).unwrap();
+        let res = h.search(&data[target], 5, 50).unwrap();
+        assert!(
+            res.iter().all(|(_, id)| *id != target),
+            "deleted node was returned: {res:?}"
+        );
+    }
+
+    #[test]
+    fn delete_unknown_id_errors() {
+        let (mut h, _) = build(10, 4, 1);
+        assert_eq!(
+            h.delete(999).unwrap_err(),
+            HnswError::UnknownNode { id: 999 }
+        );
+    }
+
+    #[test]
+    fn delete_all_but_one() {
+        let (mut h, data) = build(60, 8, 2);
+        for id in 0..h.len() {
+            if id != 7 {
+                h.delete(id).unwrap();
+            }
+        }
+        let res = h.search(&data[7], 3, 64).unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].1, 7);
+    }
+
+    #[test]
+    fn recall_holds_under_tombstones() {
+        let (dim, n, k, queries) = (24usize, 800usize, 10usize, 30usize);
+        let mut rng = 0xBEEF_0001u64;
+        let mut h = Hnsw::new(HnswParams {
+            m: 16,
+            ef_construction: 100,
+            gamma: 1.0,
+            metric: Metric::L2,
+            seed: 11,
+        });
+        for _ in 0..n {
+            let v: Vec<f32> = (0..dim).map(|_| next_f64(&mut rng) as f32).collect();
+            h.insert(v).unwrap();
+        }
+        let mut del_rng = 0x0BAD_F00Du64;
+        for id in 0..h.len() {
+            if next_f64(&mut del_rng) < 0.2 {
+                h.delete(id).unwrap();
+            }
+        }
+        assert!(h.deleted_count() > 0);
+
+        let mut hits = 0usize;
+        for _ in 0..queries {
+            let q: Vec<f32> = (0..dim).map(|_| next_f64(&mut rng) as f32).collect();
+            let approx = h.search(&q, k, 96).unwrap();
+            assert!(
+                approx.iter().all(|(_, id)| !h.deleted[*id]),
+                "search returned a tombstoned node"
+            );
+            let exact: HashSet<usize> = h.brute_force(&q, k).unwrap().iter().map(|x| x.1).collect();
+            hits += approx.iter().filter(|(_, id)| exact.contains(id)).count();
+        }
+        let recall = hits as f64 / (queries * k) as f64;
+        assert!(
+            recall >= 0.85,
+            "recall under ~20% tombstones too low: {recall:.3}"
+        );
+    }
+
+    #[test]
+    fn compact_removes_tombstones_preserving_recall() {
+        let (dim, n) = (20usize, 500usize);
+        let mut rng = 0x1111_2222u64;
+        let mut h = Hnsw::new(HnswParams {
+            m: 16,
+            ef_construction: 100,
+            gamma: 1.0,
+            metric: Metric::L2,
+            seed: 3,
+        });
+        let mut data = Vec::new();
+        for _ in 0..n {
+            let v: Vec<f32> = (0..dim).map(|_| next_f64(&mut rng) as f32).collect();
+            h.insert(v.clone()).unwrap();
+            data.push(v);
+        }
+        for id in (0..h.len()).step_by(3) {
+            h.delete(id).unwrap();
+        }
+        let live_before = h.live_len();
+        assert!(h.deleted_count() > 0);
+
+        let new_n = h.compact().unwrap();
+        assert_eq!(new_n, live_before);
+        assert_eq!(h.deleted_count(), 0);
+        assert_eq!(h.len(), live_before);
+
+        // data[1] survived (1 % 3 != 0); still findable at rank 0 after remap
+        let res = h.search(&data[1], 3, 64).unwrap();
+        assert!(
+            res[0].0 < 1e-6,
+            "survivor self-distance not ~0: {}",
+            res[0].0
+        );
+    }
+
+    #[test]
+    fn attributes_stored_and_survive_build() {
+        let mut h = Hnsw::new(HnswParams::default());
+        let a = h
+            .insert_with_attrs(
+                vec![1.0, 2.0],
+                vec![AttrValue::Int(42), AttrValue::Float(9.5)],
+            )
+            .unwrap();
+        let b = h
+            .insert_with_attrs(vec![3.0, 4.0], vec![AttrValue::Null])
+            .unwrap();
+        let c = h.insert(vec![5.0, 6.0]).unwrap(); // no attributes
+
+        assert_eq!(h.attrs(a), &[AttrValue::Int(42), AttrValue::Float(9.5)]);
+        assert_eq!(h.attrs(b), &[AttrValue::Null]);
+        assert!(h.attrs(c).is_empty());
+        // Unknown id is empty, not a panic.
+        assert!(h.attrs(999).is_empty());
+    }
+
+    #[test]
+    fn attributes_follow_nodes_through_compaction() {
+        // Each vector is tagged with an attribute encoding its identity, so we can
+        // confirm the row stayed paired with the right vector after the id remap.
+        let mut h = Hnsw::new(HnswParams::default());
+        let survivors = 0..40usize;
+        for i in survivors.clone() {
+            h.insert_with_attrs(vec![i as f32, 0.0], vec![AttrValue::Int(i as i64)])
+                .unwrap();
+        }
+        // Tombstone the even-numbered nodes.
+        for id in (0..h.len()).step_by(2) {
+            h.delete(id).unwrap();
+        }
+        h.compact().unwrap();
+
+        // For every odd marker that survived, find its new id and check the tag.
+        for i in survivors.filter(|i| i % 2 == 1) {
+            let res = h.search(&[i as f32, 0.0], 1, 32).unwrap();
+            assert_eq!(res.len(), 1);
+            let new_id = res[0].1;
+            assert_eq!(
+                h.attrs(new_id),
+                &[AttrValue::Int(i as i64)],
+                "vector {i} lost or mismatched its attribute after compaction"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_round_trip_preserves_graph() {
+        let (mut h, _) = build(250, 12, 21);
+        h.delete(17).unwrap();
+        h.delete(42).unwrap();
+        let restored = Hnsw::from_bytes(&h.to_bytes()).expect("decode");
+        assert_eq!(
+            adjacency(&restored),
+            adjacency(&h),
+            "neighbor lists must round-trip"
+        );
+        assert_eq!(restored.entry_point, h.entry_point);
+        assert_eq!(restored.vectors, h.vectors);
+        assert_eq!(restored.deleted, h.deleted);
+        assert_eq!(restored.max_layer, h.max_layer);
+        assert_eq!(restored.dim(), h.dim());
+        assert_eq!(restored.metric(), h.metric());
+        assert_eq!(
+            (
+                restored.m,
+                restored.m_cap,
+                restored.m0_cap,
+                restored.ef_construction
+            ),
+            (h.m, h.m_cap, h.m0_cap, h.ef_construction)
+        );
+        assert_eq!(restored.gamma, h.gamma);
+        assert_eq!((restored.seed, restored.rng), (h.seed, h.rng));
+    }
+
+    #[test]
+    fn bytes_round_trip_preserves_gamma() {
+        // A γ-dense graph must come back with the same density (caps derive from
+        // the persisted γ) and the same neighbor lists.
+        let (h, _) = build_gamma(200, 12, 7, 4.0);
+        let restored = Hnsw::from_bytes(&h.to_bytes()).expect("decode");
+        assert_eq!(restored.gamma, 4.0);
+        assert_eq!(
+            (restored.m_cap, restored.m0_cap),
+            (h.m_cap, h.m0_cap),
+            "degree caps must survive the round-trip"
+        );
+        assert_eq!(adjacency(&restored), adjacency(&h));
+    }
+
+    #[test]
+    fn serialized_len_hint_bounds_the_real_encoding() {
+        // It sizes the buffer callers reserve, so an under-estimate is a silent
+        // realloc; the multi-layer and attribute terms are the easy ones to get
+        // wrong, so cover graphs deep enough to have upper layers.
+        for &(n, dim, gamma) in &[(1usize, 4usize, 1.0f32), (200, 16, 1.0), (200, 12, 4.0)] {
+            let (h, _) = build_gamma(n, dim, 7, gamma);
+            assert!(
+                h.to_bytes().len() <= h.serialized_len_hint(),
+                "hint {} under-estimated {} bytes (n={n}, dim={dim}, gamma={gamma})",
+                h.serialized_len_hint(),
+                h.to_bytes().len()
+            );
+        }
+        let empty = Hnsw::new(HnswParams::default());
+        assert!(empty.to_bytes().len() <= empty.serialized_len_hint());
+
+        let mut attrs = Hnsw::new(HnswParams::default());
+        attrs
+            .insert_with_attrs(
+                vec![1.0, 2.0],
+                vec![AttrValue::Int(1), AttrValue::Null, AttrValue::Float(2.0)],
+            )
+            .expect("insert");
+        assert!(attrs.to_bytes().len() <= attrs.serialized_len_hint());
+    }
+
+    #[test]
+    fn bytes_round_trip_preserves_attributes() {
+        let mut h = Hnsw::new(HnswParams::default());
+        let rows = [
+            vec![AttrValue::Int(42), AttrValue::Float(9.5)],
+            vec![AttrValue::Null],
+            Vec::new(), // a node inserted without attributes
+            vec![
+                AttrValue::Int(i64::MIN),
+                AttrValue::Int(i64::MAX),
+                AttrValue::Float(f64::NAN),
+                AttrValue::Float(f64::NEG_INFINITY),
+            ],
+        ];
+
+        for (i, row) in rows.iter().enumerate() {
+            h.insert_with_attrs(vec![i as f32, 1.0], row.clone())
+                .expect("insert");
+        }
+
+        let restored = Hnsw::from_bytes(&h.to_bytes()).expect("decode");
+        for id in 0..rows.len() {
+            let (before, after) = (h.attrs(id), restored.attrs(id));
+            assert_eq!(before.len(), after.len(), "row {id} changed length");
+            for (b, a) in before.iter().zip(after) {
+                match (b, a) {
+                    // NaN is never equal to itself, so compare the bits the
+                    // codec actually promises to preserve.
+                    (AttrValue::Float(x), AttrValue::Float(y)) => {
+                        assert_eq!(x.to_bits(), y.to_bits(), "row {id} float changed")
+                    }
+                    _ => assert_eq!(b, a, "row {id} value changed"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_tripped_index_answers_filtered_search() {
+        // The failure this guards is silent: without persisted attributes every
+        // node decodes attribute-free, so a predicate matches nothing and a
+        // filtered scan returns zero rows rather than erroring.
+        let (h, mut rng) = build_labeled(400, 16, 1.0);
+        let restored = Hnsw::from_bytes(&h.to_bytes()).expect("decode");
+        let pred = selectivity(10);
+        for _ in 0..10 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            let after = restored
+                .search_filtered(&q, 10, 64, &pred)
+                .expect("filtered search");
+            assert!(!after.is_empty(), "round-tripped index matched nothing");
+            assert_eq!(
+                after,
+                h.search_filtered(&q, 10, 64, &pred)
+                    .expect("filtered search"),
+                "filtered results changed across a round-trip"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_rejects_bad_attribute_tag() {
+        let mut h = Hnsw::new(HnswParams::default());
+        h.insert_with_attrs(vec![1.0, 2.0], vec![AttrValue::Int(7)])
+            .expect("insert");
+        let mut bytes = h.to_bytes();
+        // The lone attribute's tag is the last 9 bytes' first byte.
+        let tag = bytes.len() - 9;
+        assert_eq!(bytes[tag], ATTR_TAG_INT);
+        bytes[tag] = 0xEE;
+        assert!(matches!(
+            Hnsw::from_bytes(&bytes),
+            Err(HnswDecodeError::Invalid("bad attribute tag"))
+        ));
+    }
+
+    #[test]
+    fn bytes_round_trip_empty_index() {
+        let h = Hnsw::new(HnswParams::default());
+        let restored = Hnsw::from_bytes(&h.to_bytes()).expect("decode");
+        assert!(restored.is_empty());
+        assert_eq!(restored.dim(), 0);
+        assert_eq!(restored.entry_point, None);
+        assert!(restored.search(&[1.0, 2.0], 5, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn restored_index_inserts_identically() {
+        let (mut original, _) = build(80, 8, 33);
+        let mut restored = Hnsw::from_bytes(&original.to_bytes()).unwrap();
+        let mut rng = 0xFEED_u64;
+        for _ in 0..40 {
+            let v: Vec<f32> = (0..8).map(|_| next_f64(&mut rng) as f32).collect();
+            original.insert(v.clone()).unwrap();
+            restored.insert(v).unwrap();
+        }
+        assert_eq!(original.links, restored.links);
+        assert_eq!(original.entry_point, restored.entry_point);
+    }
+
+    #[test]
+    fn decode_rejects_bad_magic() {
+        let (h, _) = build(10, 4, 1);
+        let mut bytes = h.to_bytes();
+        bytes[0] ^= 0xFF;
+        assert_eq!(
+            Hnsw::from_bytes(&bytes).unwrap_err(),
+            HnswDecodeError::BadMagic
+        );
+    }
+
+    #[test]
+    fn decode_rejects_newer_version() {
+        let (h, _) = build(10, 4, 1);
+        let mut bytes = h.to_bytes();
+        bytes[4] = 0xFF; // version lives right after the 4-byte magic
+        assert!(matches!(
+            Hnsw::from_bytes(&bytes),
+            Err(HnswDecodeError::UnsupportedVersion { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_inflated_max_layer() {
+        // Corrupting max_layer must fail the entry-point/top-layer check
+        // instead of decoding into a graph whose search loops over phantom
+        // layers (or whose next insert panics).
+        let (h, _) = build(10, 4, 1);
+        let mut bytes = h.to_bytes();
+        // Layout: magic(4) version(2) metric(1) reserved(1) m(8) gamma(4) ef(8)
+        // dim(8), then max_layer at offset 36.
+        bytes[36..44].copy_from_slice(&(h.max_layer as u64 + 1).to_le_bytes());
+        assert_eq!(
+            Hnsw::from_bytes(&bytes).unwrap_err(),
+            HnswDecodeError::Invalid("entry point does not own the top layer")
+        );
+    }
+
+    #[test]
+    fn decode_rejects_nonzero_max_layer_on_empty_graph() {
+        let h = Hnsw::new(HnswParams::default());
+        let mut bytes = h.to_bytes();
+        bytes[36..44].copy_from_slice(&1u64.to_le_bytes());
+        assert_eq!(
+            Hnsw::from_bytes(&bytes).unwrap_err(),
+            HnswDecodeError::Invalid("empty graph with nonzero top layer")
+        );
+    }
+
+    #[test]
+    fn decode_rejects_trailing_bytes() {
+        let (h, _) = build(10, 4, 1);
+        let mut bytes = h.to_bytes();
+        bytes.push(0);
+        assert_eq!(
+            Hnsw::from_bytes(&bytes).unwrap_err(),
+            HnswDecodeError::Invalid("trailing bytes")
+        );
+    }
+
+    #[test]
+    fn decode_of_any_prefix_errors_not_panics() {
+        let (h, _) = build(12, 4, 5);
+        let bytes = h.to_bytes();
+        for cut in 0..bytes.len() {
+            assert!(
+                Hnsw::from_bytes(&bytes[..cut]).is_err(),
+                "prefix of {cut} bytes decoded successfully"
+            );
+        }
+    }
+
+    #[test]
+    fn higher_ef_does_not_reduce_recall() {
+        let (dim, n) = (20usize, 500usize);
+        let mut rng = 0x0000_CAFEu64;
+        let mut h = Hnsw::new(HnswParams {
+            m: 12,
+            ef_construction: 80,
+            gamma: 1.0,
+            metric: Metric::L2,
+            seed: 7,
+        });
+        for _ in 0..n {
+            let v: Vec<f32> = (0..dim).map(|_| next_f64(&mut rng) as f32).collect();
+            h.insert(v).unwrap();
+        }
+        let q: Vec<f32> = (0..dim).map(|_| next_f64(&mut rng) as f32).collect();
+        let exact: HashSet<usize> = h.brute_force(&q, 10).unwrap().iter().map(|x| x.1).collect();
+        let recall = |ef: usize| {
+            h.search(&q, 10, ef)
+                .unwrap()
+                .iter()
+                .filter(|(_, id)| exact.contains(id))
+                .count()
+        };
+        assert!(
+            recall(100) >= recall(10),
+            "more ef_search should not reduce recall"
+        );
+    }
+
+    // ---- predicate-aware (filtered) search -------------------------------
+
+    /// A labelled index: `n` random vectors, node `i` tagged `Int(i % 100)` in
+    /// column 0, so `col0 < b` selects a `b%` share that is uncorrelated with
+    /// vector position. Returns the index and the PRNG state, so queries drawn
+    /// afterwards stay deterministic and disjoint from the data.
+    fn build_labeled(n: usize, dim: usize, gamma: f32) -> (Hnsw, u64) {
+        let mut rng = 0x51EC_71F1u64;
+        let mut h = Hnsw::new(HnswParams {
+            m: 16,
+            ef_construction: 100,
+            gamma,
+            metric: Metric::L2,
+            seed: 4242,
+        });
+        for i in 0..n {
+            let v: Vec<f32> = (0..dim).map(|_| next_f64(&mut rng) as f32).collect();
+            h.insert_with_attrs(v, vec![AttrValue::Int((i % 100) as i64)])
+                .expect("insert");
+        }
+        (h, rng)
+    }
+
+    /// `col0 < percent` — matches `percent`% of a [`build_labeled`] index.
+    fn selectivity(percent: i64) -> Predicate {
+        Predicate::And(vec![Atom::Range {
+            col: 0,
+            lo: Bound::Unbounded,
+            hi: Bound::Excluded(AttrValue::Int(percent)),
+        }])
+    }
+
+    /// Filtered recall@k for predicate-aware search vs naive post-filtering, both
+    /// given the same `ef`. The ceiling is the exact top-k *among matching nodes*.
+    fn filtered_recall(h: &Hnsw, rng: &mut u64, pred: &Predicate, ef: usize) -> (f64, f64) {
+        let (dim, k, queries) = (h.dim(), 10usize, 20usize);
+        let (mut aware_hits, mut post_hits, mut total) = (0usize, 0usize, 0usize);
+
+        for _ in 0..queries {
+            let q: Vec<f32> = (0..dim).map(|_| next_f64(rng) as f32).collect();
+            let truth: HashSet<usize> = h
+                .brute_force(&q, h.len())
+                .expect("brute force")
+                .into_iter()
+                .filter(|&(_, id)| pred.matches(h.attrs(id)))
+                .map(|(_, id)| id)
+                .take(k)
+                .collect();
+            total += truth.len();
+
+            let aware = h.search_filtered(&q, k, ef, pred).expect("filtered search");
+            assert!(
+                aware.iter().all(|&(_, id)| pred.matches(h.attrs(id))),
+                "filtered search returned a non-matching node"
+            );
+            aware_hits += aware.iter().filter(|(_, id)| truth.contains(id)).count();
+
+            // Naive post-filter: spend the same budget blind, then discard the
+            // non-matches from what came back.
+            post_hits += h
+                .search(&q, ef, ef)
+                .expect("search")
+                .iter()
+                .filter(|&&(_, id)| pred.matches(h.attrs(id)))
+                .take(k)
+                .filter(|(_, id)| truth.contains(id))
+                .count();
+        }
+        (
+            aware_hits as f64 / total as f64,
+            post_hits as f64 / total as f64,
+        )
+    }
+
+    #[test]
+    fn filtered_search_returns_only_matching_nodes() {
+        let (h, mut rng) = build_labeled(600, 16, 1.0);
+        let pred = selectivity(10);
+        for _ in 0..10 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            let res = h
+                .search_filtered(&q, 10, 64, &pred)
+                .expect("filtered search");
+            assert!(!res.is_empty(), "filtered search found nothing");
+            for &(_, id) in &res {
+                assert!(
+                    pred.matches(h.attrs(id)),
+                    "node {id} was returned but does not match: {:?}",
+                    h.attrs(id)
+                );
+            }
+        }
+    }
+
+    /// FNV-1a over the ids `search` returns for a fixed graph and query set.
+    /// Guards the *query* path the way [`graph_fingerprint`] guards the build
+    /// path: a change after `search_layer` — truncation, ordering, tie-breaks —
+    /// moves this without moving the graph. Ids only, not distances, so it does
+    /// not turn into a float-formatting test.
+    fn search_fingerprint(h: &Hnsw) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut hash = FNV_OFFSET;
+        let mut mix = |x: u64| {
+            for b in x.to_le_bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        };
+        let mut rng = 0x00C0_FFEEu64;
+        for _ in 0..20 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            for &(k, ef) in &[(1usize, 1usize), (10, 64), (25, 200)] {
+                let res = h.search(&q, k, ef).expect("search");
+                mix(res.len() as u64);
+                for (rank, &(_, id)) in res.iter().enumerate() {
+                    mix(rank as u64);
+                    mix(id as u64);
+                }
+            }
+        }
+        hash
+    }
+
+    /// Captured by running [`search_fingerprint`] against the search code as it
+    /// stood before predicates existed. Unlike the match-all equality test
+    /// below — where both sides run the same branch by construction — this pins
+    /// unfiltered results to what they were *before* filtering was added. A
+    /// deliberate change to unfiltered search must update the constant and say
+    /// so in the commit message.
+    const SEARCH_REFERENCE_FINGERPRINT: u64 = 0x4746_07C6_BEFA_E8F9;
+
+    #[test]
+    fn unfiltered_search_reproduces_pre_filter_results() {
+        let (mut h, _) = build(200, 16, 42);
+        // Tombstones included: they are the one case where the filtered and
+        // unfiltered termination rules could diverge without the graph changing.
+        for id in (0..h.len()).step_by(7) {
+            h.delete(id).expect("delete");
+        }
+        assert_eq!(
+            search_fingerprint(&h),
+            SEARCH_REFERENCE_FINGERPRINT,
+            "unfiltered search results drifted from their pre-filter behavior"
+        );
+    }
+
+    #[test]
+    fn match_all_predicate_reproduces_unfiltered_search() {
+        let (mut h, mut rng) = build_labeled(400, 16, 1.0);
+        // Tombstones are where the filtered and unfiltered termination rules
+        // could most easily diverge, so hold the fast path to equality with them
+        // present.
+        for id in (0..h.len()).step_by(7) {
+            h.delete(id).expect("delete");
+        }
+        for _ in 0..10 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            assert_eq!(
+                h.search_filtered(&q, 10, 64, &Predicate::All)
+                    .expect("filtered search"),
+                h.search(&q, 10, 64).expect("search"),
+                "the match-all predicate diverged from unfiltered search"
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_search_never_returns_tombstoned_matches() {
+        let (mut h, mut rng) = build_labeled(400, 16, 1.0);
+        let pred = selectivity(50);
+        let buried: Vec<usize> = (0..h.len())
+            .filter(|&id| pred.matches(h.attrs(id)) && id % 3 == 0)
+            .collect();
+        for &id in &buried {
+            h.delete(id).expect("delete");
+        }
+        let dead: HashSet<usize> = buried.into_iter().collect();
+        for _ in 0..10 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            for (_, id) in h
+                .search_filtered(&q, 10, 64, &pred)
+                .expect("filtered search")
+            {
+                assert!(!dead.contains(&id), "returned tombstoned node {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsatisfiable_predicate_terminates_and_returns_nothing() {
+        let (h, mut rng) = build_labeled(600, 16, 1.0);
+        // No node carries this label, so every neighbor is a bridge and nothing
+        // can ever enter the result set — the case where unbounded bridging
+        // would sweep the whole graph, or not terminate at all.
+        let pred = Predicate::And(vec![Atom::Eq {
+            col: 0,
+            value: AttrValue::Int(4242),
+        }]);
+        for _ in 0..5 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            assert!(h
+                .search_filtered(&q, 10, 64, &pred)
+                .expect("filtered search")
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn bridging_reaches_a_lone_match() {
+        // One node in 200 qualifies. Its neighbors are, almost surely, all
+        // filtered out — so it is reachable only by hopping over them.
+        let (mut h, mut rng) = (
+            Hnsw::new(HnswParams {
+                m: 16,
+                ef_construction: 100,
+                gamma: 1.0,
+                metric: Metric::L2,
+                seed: 31,
+            }),
+            0x0BAD_5EEDu64,
+        );
+        let n = 200usize;
+        let needle = 137usize;
+        for i in 0..n {
+            let v: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            h.insert_with_attrs(v, vec![AttrValue::Int((i == needle) as i64)])
+                .expect("insert");
+        }
+        let pred = Predicate::And(vec![Atom::Eq {
+            col: 0,
+            value: AttrValue::Int(1),
+        }]);
+        for _ in 0..10 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            let res = h
+                .search_filtered(&q, 10, 64, &pred)
+                .expect("filtered search");
+            assert_eq!(
+                res.iter().map(|&(_, id)| id).collect::<Vec<_>>(),
+                vec![needle],
+                "the only matching node was not reached"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_conjunction_matches_everything() {
+        // Vacuously true, so it takes the *filtered* path while admitting every
+        // node — the combination most likely to expose a bookkeeping bug.
+        let (h, mut rng) = build_labeled(400, 16, 1.0);
+        let pred = Predicate::And(Vec::new());
+        for _ in 0..5 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            let res = h
+                .search_filtered(&q, 10, 64, &pred)
+                .expect("filtered search");
+            assert_eq!(res.len(), 10);
+            let exact = h.brute_force(&q, 1).expect("brute force");
+            assert_eq!(res[0], exact[0], "nearest neighbor missed");
+        }
+    }
+
+    #[test]
+    fn selective_filter_keeps_recall_over_tombstones() {
+        // The case that pays for the filtered search continuing past a
+        // partly-filled result heap. A tombstoned *matching* node satisfies the
+        // predicate, so it never triggers a detour, yet it can never fill the
+        // budget either — stopping at the first candidate beyond the farthest
+        // live match therefore truncates the search exactly where matches are
+        // scarcest. Dropping that clause measures ~0.85 here, below this bar.
+        let (mut h, mut rng) = build_labeled(2000, 16, 1.0);
+        // Every third node, and 100 is not a multiple of 3, so a matching row
+        // survives to be found.
+        for id in (0..h.len()).step_by(3) {
+            h.delete(id).expect("delete");
+        }
+        let (aware, _) = filtered_recall(&h, &mut rng, &selectivity(1), 64);
+        assert!(
+            aware >= 0.9,
+            "recall@10 at 1% selectivity over tombstones: {aware:.3}"
+        );
+    }
+
+    /// The differentiator, in numbers. As the filter tightens, naive
+    /// post-filtering spends its budget on rows it then throws away; predicate-
+    /// aware traversal keeps spending it on rows that qualify.
+    ///
+    /// Measured on a γ = 1 graph — the *unfavourable* case. Densification is the
+    /// other half of ACORN's answer, so a graph with no spare edges is where
+    /// bridging has to carry recall on its own. Numbers observed at the time of
+    /// writing are quoted per case; the bars sit below them with margin.
+    ///
+    /// The 1% bar is what pins the two-hop bridge specifically: delete the bridge
+    /// loop and this case falls to ~0.61, well under it. Keep that in mind before
+    /// relaxing it — a softer bound there would let the bridge rot untested.
+    #[test]
+    fn filtered_recall_beats_post_filtering() {
+        let (h, mut rng) = build_labeled(2000, 16, 1.0);
+        let ef = 64;
+
+        // Half the index qualifies: post-filtering copes fine here, so the bar is
+        // that predicate-awareness costs nothing to get its wins elsewhere.
+        // Observed: aware 1.000, post 1.000.
+        let (aware, post) = filtered_recall(&h, &mut rng, &selectivity(50), ef);
+        assert!(aware >= 0.95, "recall@10 at 50% selectivity: {aware:.3}");
+        assert!(
+            aware >= post - 0.02,
+            "50% selectivity: aware {aware:.3} regressed against post-filter {post:.3}"
+        );
+
+        // One row in ten: post-filtering is already losing a third of the answers.
+        // Observed: aware 0.995, post 0.625 — unmoved by the reach work, which
+        // is the point of the bar sitting this close to it. An uncorrelated
+        // filter is the case that was already good, and it stays good only
+        // because a detour is charged where two hops find no match at all,
+        // which here is almost nowhere.
+        let (aware, post) = filtered_recall(&h, &mut rng, &selectivity(10), ef);
+        assert!(aware >= 0.99, "recall@10 at 10% selectivity: {aware:.3}");
+        assert!(
+            aware >= post + 0.25,
+            "10% selectivity: aware {aware:.3} vs post-filter {post:.3} at ef={ef}"
+        );
+
+        // One row in a hundred: post-filtering has collapsed.
+        // Observed: aware 0.985, post 0.060.
+        let (aware, post) = filtered_recall(&h, &mut rng, &selectivity(1), ef);
+        assert!(aware >= 0.9, "recall@10 at 1% selectivity: {aware:.3}");
+        assert!(
+            aware >= post + 0.5,
+            "1% selectivity: aware {aware:.3} vs post-filter {post:.3} at ef={ef}"
+        );
+    }
+
+    // ---- reach: matching regions away from the query ----------------------
+
+    /// A grid whose filter selects whole *columns* of it, so the matching rows
+    /// sit in bands the query is not in. Node `i` is at `(i % 500, i / 500)`
+    /// and carries `Int(i % 100)`, so `col0 < 5` keeps 5% of the rows — 25 of
+    /// the 500 x-positions, the nearest of them 46 away from a query at x = 250,
+    /// with thousands of non-matching nodes in between.
+    ///
+    /// This is the shape an uncorrelated label cannot produce, and the reason a
+    /// suite full of uncorrelated ones passed on a search that could not reach
+    /// past its own neighbourhood: there the matches are spread through every
+    /// region, so looking only near the query still finds them.
+    fn build_correlated(n: usize, gamma: f32) -> Hnsw {
+        let mut h = Hnsw::new(HnswParams {
+            m: 16,
+            ef_construction: 64,
+            gamma,
+            metric: Metric::L2,
+            seed: 7,
+        });
+        for i in 0..n {
+            let v = vec![(i % 500) as f32, (i / 500) as f32];
+            h.insert_with_attrs(v, vec![AttrValue::Int((i % 100) as i64)])
+                .expect("insert");
+        }
+        h
+    }
+
+    /// The exact top-`k` among the nodes `pred` matches.
+    fn matching_truth(h: &Hnsw, q: &[f32], pred: &Predicate, k: usize) -> Vec<usize> {
+        h.brute_force(q, h.len())
+            .expect("brute force")
+            .into_iter()
+            .filter(|&(_, id)| pred.matches(h.attrs(id)))
+            .map(|(_, id)| id)
+            .take(k)
+            .collect()
+    }
+
+    #[test]
+    fn filtered_search_reaches_a_matching_region_away_from_the_query() {
+        let h = build_correlated(10_000, 1.0);
+        let pred = selectivity(5);
+        let q = [250.0f32, 10.0];
+
+        // Nothing within 46 units of the query matches, so this asks the search
+        // to cross a wide non-matching region rather than step over a few nodes.
+        // It used to come back empty — not short, empty — at every ef_search
+        // below 5000, while the same graph under an uncorrelated filter of the
+        // same selectivity answered perfectly.
+        let (res, _) = h
+            .search_filtered_with_cost(&q, 10, 64, &pred)
+            .expect("filtered search");
+        assert_eq!(
+            res.len(),
+            10,
+            "asked for 10 matching rows at 5% selectivity and got {}",
+            res.len()
+        );
+        assert!(
+            res.iter().all(|&(_, id)| pred.matches(h.attrs(id))),
+            "filtered search returned a node that fails the predicate"
+        );
+        let truth = matching_truth(&h, &q, &pred, 10);
+        let hits = res.iter().filter(|(_, id)| truth.contains(id)).count();
+        assert_eq!(
+            hits,
+            10,
+            "recall@10 on the far region: {}",
+            hits as f64 / 10.0
+        );
+    }
+
+    #[test]
+    fn filtered_recall_holds_when_the_filter_correlates_with_position() {
+        // One query is a fixture that could be lucky; these are spread across
+        // the grid, so every distance from a matching band is represented —
+        // including queries sitting between two of them.
+        let h = build_correlated(10_000, 1.0);
+        let pred = selectivity(5);
+        let (mut hits, mut total, mut short) = (0usize, 0usize, 0usize);
+        for qx in (10..500).step_by(37) {
+            for qy in [3.0f32, 10.0, 17.0] {
+                let q = [qx as f32, qy];
+                let truth = matching_truth(&h, &q, &pred, 10);
+                let (res, _) = h
+                    .search_filtered_with_cost(&q, 10, 64, &pred)
+                    .expect("filtered search");
+                assert!(
+                    res.iter().all(|&(_, id)| pred.matches(h.attrs(id))),
+                    "filtered search returned a node that fails the predicate"
+                );
+                if res.len() < 10 {
+                    short += 1;
+                }
+                hits += res.iter().filter(|(_, id)| truth.contains(id)).count();
+                total += truth.len();
+            }
+        }
+        let recall = hits as f64 / total as f64;
+        // Observed 1.000, and 0.381 with the descent probe removed (0.214 with
+        // the old, single, ef-sized detour allowance as well). The bar is the
+        // card's 0.85.
+        assert!(
+            recall >= 0.85,
+            "recall@10 over a correlated 5% filter: {recall:.3}"
+        );
+        assert_eq!(short, 0, "{short} queries came back under 10 rows");
+    }
+
+    // ---- what the filtered path is allowed to cost ------------------------
+
+    /// The allowances exist because a filtered search walks through nodes it can
+    /// never return: correctness alone would let it walk the whole graph. These
+    /// pin the cost of the two cases that have no natural stopping point, and
+    /// both are stated in absolute counts rather than ratios, so the bars fail
+    /// on a graph that got bigger as well as on a search that got greedier.
+    #[test]
+    fn a_predicate_nothing_satisfies_stays_cheap() {
+        // Every neighbour is a bridge and the result heap can never fill, so
+        // the detour allowance is the only thing that ends this search.
+        let never = Predicate::And(vec![Atom::Eq {
+            col: 0,
+            value: AttrValue::Int(4242),
+        }]);
+        for n in [2000usize, 20_000] {
+            let (h, mut rng) = build_labeled(n, 16, 1.0);
+            for _ in 0..5 {
+                let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+                let (res, cost) = h
+                    .search_filtered_with_cost(&q, 10, 64, &never)
+                    .expect("filtered search");
+                assert!(res.is_empty());
+                // Observed at most 616 distances and 528 expansions, at both
+                // sizes — flat in the graph, which is the property that matters.
+                // The bars also hold the allowance's *per-node* charge: charge
+                // it once per stranded expansion instead, letting one unit queue
+                // a whole neighbour list, and this measures 1744 and 1034.
+                assert!(
+                    cost.distances <= 1000,
+                    "n={n}: {} distances for a predicate nothing satisfies",
+                    cost.distances
+                );
+                assert!(
+                    cost.expansions <= 700,
+                    "n={n}: {} expansions for a predicate nothing satisfies",
+                    cost.expansions
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_cost_does_not_grow_with_the_graph() {
+        // A tombstoned *matching* node satisfies the predicate, so it never
+        // triggers a detour — and it can never fill the result heap either,
+        // which is exactly when a filtered search keeps going. With every match
+        // deleted, nothing about the predicate bounds the walk, and the search
+        // used to expand the graph end to end: 206 nodes at n = 2000 but 2007 at
+        // n = 20 000, i.e. Θ(n), and 156 ms at n = 100k.
+        //
+        // Only the matching rows are deleted here, which is the case the
+        // allowance actually bounds. Tombstone the *whole* table and the
+        // descent's unfiltered navigation has nothing admissible either, so it
+        // sweeps as a plain unfiltered search always has: 363 expansions at
+        // n = 2000 and 2353 at n = 20 000, against a 1024 allowance. Bounding
+        // that means changing where an unfiltered search stops.
+        let pred = selectivity(10);
+        let mut costs = Vec::new();
+        for n in [2000usize, 20_000] {
+            let (mut h, mut rng) = build_labeled(n, 16, 1.0);
+            for id in 0..h.len() {
+                if pred.matches(h.attrs(id)) {
+                    h.delete(id).expect("delete");
+                }
+            }
+            let mut worst = 0usize;
+            for _ in 0..5 {
+                let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+                let (res, cost) = h
+                    .search_filtered_with_cost(&q, 10, 64, &pred)
+                    .expect("filtered search");
+                assert!(res.is_empty(), "a deleted node was returned");
+                worst = worst.max(cost.expansions);
+            }
+            costs.push(worst);
+        }
+        // The expansion allowance is 16x ef, so a tenfold graph may cost at most
+        // the slack between the small case and that ceiling — never tenfold.
+        //
+        // The extra ef is what the descent's *navigation* spends: it runs
+        // unfiltered and so draws on no allowance. It stays small here because
+        // only the matching rows are deleted, leaving navigation plenty that is
+        // admissible; tombstone the whole table and that term is unbounded, as
+        // it is for a plain unfiltered search. Observed 1036 of 1088.
+        let ceiling = 16 * 64 + 64;
+        assert!(
+            costs[1] <= ceiling,
+            "n=20000 expanded {} nodes, over the {ceiling} the allowance permits",
+            costs[1]
+        );
+        assert!(
+            costs[1] < costs[0] * 6,
+            "cost grew {}x from n=2000 to n=20000 ({} -> {}), which is scaling with the graph",
+            costs[1] / costs[0].max(1),
+            costs[0],
+            costs[1]
+        );
+    }
+    /// The same 500x20 grid as [`build_correlated`], but labelled by a *hash* of
+    /// the id, so the matching set is spread through every neighbourhood
+    /// instead of forming columns.
+    ///
+    /// This is the uncorrelated shape, and it is not the easy case it sounds
+    /// like. At one node in twenty matching and ~32 neighbours each, a matching
+    /// node has one or two matching neighbours and they are often each other's:
+    /// the matching subgraph breaks into small components, and a traversal that
+    /// only bridges when it finds *no* match explores one of them and stops.
+    fn build_hash_labeled(n: usize) -> Hnsw {
+        let mut h = Hnsw::new(HnswParams {
+            m: 16,
+            ef_construction: 64,
+            gamma: 1.0,
+            metric: Metric::L2,
+            seed: 7,
+        });
+        for i in 0..n {
+            // splitmix64, so the label does not correlate with position. An
+            // arithmetic label cannot do this job here: x is `i % 500` and 100
+            // divides 500, so any `(a*i + b) % 100` is a function of x and would
+            // reproduce the *correlated* fixture under another name.
+            let mut z = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            h.insert_with_attrs(
+                vec![(i % 500) as f32, (i / 500) as f32],
+                vec![AttrValue::Int((z % 100) as i64)],
+            )
+            .expect("insert");
+        }
+        h
+    }
+
+    #[test]
+    fn selective_filter_escapes_a_fragmented_matching_subgraph() {
+        let h = build_hash_labeled(10_000);
+        let pred = selectivity(5);
+        let (mut hits, mut total, mut short) = (0usize, 0usize, 0usize);
+        for qx in (7..500).step_by(19) {
+            for qy in [3.0f32, 10.0, 16.0] {
+                let q = [qx as f32, qy];
+                let truth = matching_truth(&h, &q, &pred, 10);
+                let res = h
+                    .search_filtered(&q, 10, 64, &pred)
+                    .expect("filtered search");
+                assert!(
+                    res.iter().all(|&(_, id)| pred.matches(h.attrs(id))),
+                    "filtered search returned a node that fails the predicate"
+                );
+                if res.len() < 10 {
+                    short += 1;
+                }
+                hits += res.iter().filter(|(_, id)| truth.contains(id)).count();
+                total += truth.len();
+            }
+        }
+        let recall = hits as f64 / total as f64;
+        // Observed 0.996, and 0.751 when the walk could only bridge out of a
+        // node with no matching neighbour at all.
+        assert!(
+            recall >= 0.85,
+            "recall@10 over an uncorrelated 5% filter: {recall:.3}"
+        );
+        assert_eq!(short, 0, "{short} queries came back under 10 rows");
+    }
+
+    #[test]
+    fn a_wider_beam_still_buys_recall_under_a_selective_filter() {
+        // The defect here is subtler than a low number: raising `ef_search`
+        // stopped helping at all. Once the walk has explored its component the
+        // frontier is empty, and a bigger budget has nothing left to spend
+        // itself on — so recall flattened into a ceiling no setting could
+        // clear. Measured on this fixture at 1% selectivity, ef 64 → 512 used
+        // to move recall 0.356 → 0.530, and at 2% it was flat from ef 128
+        // onward (0.514 → 0.515).
+        //
+        // A bar on recall alone would not catch that coming back: 0.53 reads as
+        // ordinary ANN recall on a hard fixture. The property worth pinning is
+        // that the curve still *rises*.
+        let h = build_hash_labeled(10_000);
+        let pred = selectivity(1);
+        let recall_at = |ef: usize| {
+            let (mut hits, mut total) = (0usize, 0usize);
+            for qx in (7..500).step_by(19) {
+                for qy in [3.0f32, 10.0, 16.0] {
+                    let q = [qx as f32, qy];
+                    let truth = matching_truth(&h, &q, &pred, 10);
+                    let res = h.search_filtered(&q, 10, ef, &pred).expect("search");
+                    assert!(res.iter().all(|&(_, id)| pred.matches(h.attrs(id))));
+                    hits += res.iter().filter(|(_, id)| truth.contains(id)).count();
+                    total += truth.len();
+                }
+            }
+            hits as f64 / total as f64
+        };
+        let (narrow, wide) = (recall_at(64), recall_at(512));
+        // Observed 0.500 → 0.985, a gain of 0.485; the old ceiling gained 0.174.
+        //
+        // The `narrow` escape matters: a bar on the *gain* alone also pins the
+        // narrow end down, so a later change that lifts recall at ef 64 would
+        // turn this red for getting better. What must not come back is a wide
+        // beam buying nothing.
+        assert!(
+            wide - narrow >= 0.30 || narrow >= 0.90,
+            "an 8x wider beam moved recall only {narrow:.3} → {wide:.3}: \
+             ef_search has stopped buying recall under a selective filter"
+        );
+        assert!(wide >= 0.85, "recall@10 at ef_search 512: {wide:.3}");
+    }
+}

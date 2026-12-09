@@ -38,8 +38,9 @@ cargo pgrx init        # downloads & compiles supported Postgres versions (slow,
 git clone https://github.com/adriendinzey/Brindle.git ~/code/brindle   # ext4, not /mnt/*
 cd ~/code/brindle
 
-cargo test                  # fast: pure-Rust core logic (no Postgres)
-cargo pgrx test pg17        # integration tests against a managed Postgres
+cargo test -p brindle-core  # fast: pure-Rust core logic (no Postgres, no pgrx)
+cargo pgrx test pg17        # the extension's integration tests, managed Postgres
+scripts/sql_test.sh         # SQL tests against a real, committed database
 cargo pgrx run  pg17        # build + install + open psql with brindle loaded
 ```
 
@@ -47,6 +48,69 @@ cargo pgrx run  pg17        # build + install + open psql with brindle loaded
 CREATE EXTENSION brindle;
 SELECT brindle_l2_distance(ARRAY[1,2,3]::real[], ARRAY[4,5,6]::real[]);  -- 5.196...
 ```
+
+## Two kinds of SQL test
+
+`cargo pgrx test` is the default and should stay that way: assertions are in
+Rust, setup is cheap, and each case is wrapped in a transaction that rolls back,
+so cases cannot see each other.
+
+That wrapper is also a ceiling. Anything needing a **real commit** cannot be
+tested through it — most visibly `VACUUM`, which Postgres refuses to run inside a
+transaction block, but equally a second session observing the first, or anything
+that has to survive a restart. Reaching for a workaround (calling the callback
+`VACUUM` would have called, and checking the rest by hand) tests the callback but
+not the path Postgres takes to it.
+
+`scripts/sql_test.sh` exists for exactly those cases and nothing else:
+
+```bash
+scripts/sql_test.sh              # every case
+scripts/sql_test.sh vacuum       # cases whose filename contains "vacuum"
+PG=16 scripts/sql_test.sh        # against pg16
+KEEP=1 scripts/sql_test.sh       # leave each case's database behind to inspect
+```
+
+It installs the extension, starts the worktree's own Postgres, and runs each
+`tests/sql/*.sql` file **in its own fresh database** — so cases cannot see each
+other's committed state, the suite passes in any order, and re-running it is
+safe. It runs in CI on pg16 and pg17 beside `cargo pgrx test`.
+
+### Writing a case
+
+Drop a `.sql` file in `tests/sql/`. It runs under `ON_ERROR_STOP`, against a
+database with the extension already created, so any error fails the case. Assert
+in plpgsql and `RAISE EXCEPTION` when something is wrong:
+
+```sql
+DO $$
+DECLARE stated bigint; actual bigint;
+BEGIN
+    SELECT relpages INTO stated FROM pg_class WHERE relname = 'my_idx';
+    SELECT pg_relation_size('my_idx') / current_setting('block_size')::int INTO actual;
+    IF stated <> actual THEN
+        RAISE EXCEPTION 'pg_class says % pages, relation is %', stated, actual;
+    END IF;
+END $$;
+```
+
+Three things worth knowing:
+
+- **The exception message is the failure report.** Say what was expected and what
+  was found; a case that fails with "assertion failed" wastes the next person's
+  afternoon. There are no expected-output files on purpose — they break on
+  incidental formatting and tell you only that two files differ.
+- **Assert observable behaviour, not log output.** The `VACUUM` case checks that
+  `pg_class` stats were refreshed, because a vacuum refreshes them only from what
+  `amvacuumcleanup` returns. (`ANALYZE` refreshes them by its own route, which is
+  why that case disables autovacuum on its table.)
+- **A test that cannot fail is worse than none, and it is easy to write one by
+  accident.** The first version of the recycled-line-pointer case asserted that
+  deleted rows stop being returned — which passes with no `VACUUM` at all, because
+  Postgres rechecks heap visibility for every TID an index scan hands back. It
+  looked like a strong test and tested nothing. Before trusting a case, break the
+  thing it covers and watch it go red; if it stays green, the assertion is
+  measuring something else.
 
 ## Editing from Windows
 
@@ -77,7 +141,7 @@ up **three** layers of isolation automatically. Then just work in that directory
 
 ```bash
 cd ~/code/brindle-wt/<slug>
-cargo test                  # pure-core — isolated build dir, parallel-safe
+cargo test -p brindle-core  # pure-core — isolated build dir, parallel-safe
 scripts/pgx.sh test pg17    # pgrx/SQL tests — isolated Postgres, parallel-safe
 ```
 
@@ -124,14 +188,16 @@ that CI and review gate:
 5. After merge: `scripts/worktree.sh rm <slug>`.
 
 To enforce step 4 on GitHub (require a PR + passing CI + up-to-date branch, and block
-force-push/deletion of `main`) — **already applied on this repo**:
+force-push/deletion of `main`) — applied on this repo; **re-run it whenever a CI job is
+added to the required checks**, since GitHub keeps only the list it was last given:
 
 ```bash
 gh api -X PUT repos/adriendinzey/Brindle/branches/main/protection \
   -H "Accept: application/vnd.github+json" --input - <<'JSON'
 {
   "required_status_checks": { "strict": true,
-    "contexts": ["rustfmt", "clippy + test (pg16)", "clippy + test (pg17)"] },
+    "contexts": ["rustfmt", "clippy + test (core)",
+                 "clippy + test (pg16)", "clippy + test (pg17)"] },
   "enforce_admins": false,
   "required_pull_request_reviews": { "required_approving_review_count": 0 },
   "restrictions": null,
@@ -147,4 +213,6 @@ JSON
 > maintainer. CI-green + up-to-date is the real gate. `enforce_admins:false` keeps an
 > owner escape hatch if a required check name ever drifts; set it to `true` to force
 > *everyone* (you included) through the PR path. Required checks must match the CI job
-> names exactly: `rustfmt`, `clippy + test (pg16)`, `clippy + test (pg17)`.
+> names exactly: `rustfmt`, `clippy + test (core)`, `clippy + test (pg16)`,
+> `clippy + test (pg17)`. The core lane must be among them: it is the only job that
+> runs the `brindle-core` unit tests.

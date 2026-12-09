@@ -48,21 +48,203 @@ option and GUC.
 ### (b) predicate-filtered expansion at search time
 
 During greedy search, when expanding a node's neighbor list, Brindle evaluates the
-predicate on each neighbor and **only enqueues matching neighbors** into the
-candidate set — but it still *uses* non-matching neighbors as stepping stones
-(optionally one hop further, ACORN's "predicate subgraph traversal") to preserve
-reachability. Net effect: the `ef_search` budget is spent almost entirely on nodes
-that can actually be answers.
+predicate on each neighbor and **only admits matching neighbors** to the result
+set — but it still *uses* non-matching neighbors as stepping stones (ACORN's
+"predicate subgraph traversal") to preserve reachability. Net effect: the
+`ef_search` budget is spent entirely on nodes that can actually be answers.
 
 ```
 for each candidate c popped from the frontier:
-    for n in neighbors(c):                  # neighbors() may be γ-dense
-        if visited(n): continue
-        if predicate.matches(n):            # cheap check against stored attrs
-            push n into results + frontier
-        elif allow_bridge(n):               # ACORN: hop over a non-match once
-            push n into frontier only        # not into results
+    matching = 0
+    for n in neighbors(c):                   # neighbors() may be γ-dense
+        if predicate.matches(n):             # cheap check against stored attrs
+            consider(n); matching += 1       # frontier, and results if live
+
+    if matching < m:                         # too thin to stay navigable
+        for n in the non-matching neighbors: # at most m of them
+            for nn in neighbors(n):          # ACORN: hop over n, never past nn
+                if predicate.matches(nn):
+                    consider(nn); matching += 1
+                if matching >= m: break
+
+    if matching == 0 and detours_left:       # no match within two hops at all
+        for n in neighbors(c):
+            consider(n)                      # routes only; never returned
 ```
+
+**Why it terminates and stays cheap.** One expansion reaches at most two hops — a
+node arrived at across a bridge is not itself bridged over *within that
+expansion*, though it expands normally once it is popped — so each expansion is
+bounded work. What terminates the search is the visited set: a node joins the
+frontier only on first sight, so there are at most *n* expansions. The two-hop
+scan also stops as soon as it has produced `m` matching neighbors, so an
+unselective predicate pays essentially nothing. What bridging mostly spends is
+*predicate evaluations* rather than distance computations: a two-hop node is
+scored only if it matches, and Tier-1 attributes are tested inline without
+touching a vector.
+
+The last clause is the escape hatch for the case γ was supposed to prevent: under
+a very selective predicate a node can have no match anywhere in its two-hop
+neighborhood. Walking on through non-matching nodes (which still can never be
+returned) beats returning nothing. Unlike the two-hop scan, this branch *does*
+score non-matching nodes — that is how it walks through them — so the allowance
+is charged per node **enqueued**, not per stranded node. Charging per stranded
+node would let one unit of allowance queue an entire neighbor list, each member of
+which then pays a two-hop scan of its own when popped: work quadratic in the
+degree, and so worst on exactly the γ-dense graphs the feature is built around.
+With the per-node charge, an unsatisfiable predicate over a 20 000-node graph
+costs ~530 expansions and ~610 vector distances per query, and that bill is flat
+in the size of the graph.
+
+### (c) a predicate-aware descent, so the search starts somewhere useful
+
+(a) and (b) both work *locally*: they keep the matching subgraph connected around
+wherever the search already is. Neither answers the prior question of **where to
+start**, and that is a separate failure with a much sharper edge.
+
+The layer descent picks an entry point near the *query*. When the predicate
+correlates with position — a tenant whose documents cluster, a price band, a
+date range — the matching rows are not near the query at all, and layer 0 cannot
+get to them: one hop there covers one node's spacing, so crossing a region of
+*n* non-matching nodes costs an allowance proportional to *n*. Measured on a
+10 000-node grid whose filter selects columns 46 apart, this returned **zero
+rows** — not degraded recall, none — at every `ef_search` below 5000, while an
+uncorrelated filter of the same 5% selectivity was answered essentially
+perfectly. Raising γ does not help: γ = 1, 4 and 16 all returned nothing.
+Densifying edges reconnects a *thinned* neighborhood; it does not move the
+search somewhere else.
+
+The upper layers are the answer, because they are built for exactly this — each
+one is sparser, so a hop there covers far more ground. So the descent does two
+things per layer instead of one:
+
+```
+nav  = search_layer(query, [nav], ef=1, layer=lc)              # unfiltered, as before
+seed = search_layer(query, [nav, seed], ef=1, layer=lc, pred)  # nearest match on this layer
+```
+
+Navigation is untouched: the nearest node to the query does not depend on the
+filter, and filtering that walk would move where an unfiltered search lands. The
+second call is the new one — a predicate-aware probe, seeded from where
+navigation just arrived *and* from what the layer above found, which hands one
+foothold in the matching set down to the next layer. Layer 0 is then entered
+from both: the usual entry point, and a node that actually matches. It starts
+inside the matching region instead of tens of hops from it.
+
+One foothold per layer is enough; carrying 2, 4 or 8 down measured no better,
+because what the probe has to get right is *which region*, and the layer below
+re-probes from wherever it lands.
+
+### (d) a last resort when the matching subgraph fragments
+
+(a) through (c) all assume that once the search is *in* the right region it can
+move around inside it. A selective predicate can break that assumption without
+moving the matching rows anywhere: at one node in twenty matching and ~2m
+neighbours each, a matching node typically has one or two matching neighbours
+and they are frequently each other's. The matching subgraph stops being one
+graph and becomes a scatter of small components.
+
+The traversal above bridges only when an expansion finds **no** match within two
+hops. A node with even one matching neighbour therefore never bridges out, and
+the walk stays inside whichever component it entered. Worse than the recall loss
+is what it does to the knob: once that component is exhausted the frontier is
+empty, so **`ef_search` stops buying anything at all**. Measured on a 10 000-node
+grid with a hash-derived 1%-selective label, recall@10 went 0.356 → 0.455 →
+0.526 → 0.530 for `ef_search` 64 → 128 → 256 → 512, and at 2% it was flat from
+128 onward. A wider beam cannot help a search that has nothing left to expand.
+
+The fix is to remember the expansions that did *not* bridge, and to go back to
+them — nearest first — when the walk ends with the result heap unfilled:
+
+```
+walk the frontier as usual
+while the heap is unfilled and detours remain:
+    for each expansion that found a match and so never bridged:
+        bridge out of it
+    resume the walk
+```
+
+**Deliberately a last resort.** Loosening the rule up in the expansion instead —
+bridge whenever the heap is unfilled — also fixes the fragmentation, and pays on
+every selective query rather than only the stranded ones: measured on 20 000 rows
+at 128 dimensions, 3.8–4.4× the latency at 1% selectivity. The last-resort form
+costs nothing wherever the heap fills — at `ef_search` 64 its distance,
+expansion and detour counters and its recall are *identical* to not having it —
+and turns the ceiling back into a curve: 0.915 → **0.998** at `ef_search` 256,
+0.928 → **1.000** at 1024.
+
+**And it is not free where it does fire.** Whenever the matching set is smaller
+than `ef_search` the result heap can never fill, so the rescue runs on every such
+query and spends the layer-0 detour allowance in full. Measured on the same
+index at 1% selectivity — about 200 matching rows — `ef_search` 256 goes from 245
+to 1302 distances per query (0.79 → 5.73 ms) for recall 0.933 → 0.997, and
+`ef_search` 1024 from 245 to 4376 (0.77 → 20.87 ms) for 0.933 → 1.000. That is
+the trade on offer: recall that was previously unreachable at any setting, bought
+with work proportional to the allowance. It stays inside the bounds below, and
+the stopping rule is worth knowing — the rescue runs until the heap holds
+`ef_search` matches, not until it holds the `k` the query asked for.
+
+### What bounds all this
+
+A filtered search may walk through nodes it can never return, so the result heap
+cannot be what stops it — under a selective predicate that heap is exactly what
+stays empty. Two allowances do. Neither is *per layer*, since a per-layer
+allowance would multiply by a layer count that grows with the graph; both are
+sized from `ef_search`, but as separate multiples of it, because the width of the
+result beam and the distance a search must cover to *find* results answer
+different questions — tying them together is what made a matching region a few
+dozen hops away unreachable at any sane `ef_search`.
+
+| Allowance | Default | Scope | What it bounds |
+|---|---|---|---|
+| detours | `4 × ef_search` non-matching nodes enqueued | one for the descent probe, one for layer 0 | both walks through non-matching ground: the two-hop-stranded case above, and the rescue in § 2(d), which is the larger consumer of layer 0's share |
+| expansions | `16 × ef_search` nodes popped and expanded | every predicate-aware layer search, together | the filtered walk, whatever the predicate does |
+
+The detour allowance is *per phase* rather than per search, because the descent
+probe and the layer-0 walk spend it on different jobs — finding a region that
+matches, then searching inside it — and the probe's job is the one with no
+natural limit, since a probe that finds nothing keeps looking. Sharing one pot
+lets the probe arrive at layer 0 with nothing left, which is exactly the query
+that most needs a fallback there: measured on a 100 000-node graph with 18
+matching rows, one pot returned no rows at all where two return some. It is the
+split that matters, not the total; both halves stay fixed multiples of
+`ef_search`, so the bill is still flat in the size of the graph.
+
+The second exists because the first cannot bound everything. A node that
+*matches* but is tombstoned never triggers a detour — it satisfies the predicate
+— yet it can never fill the result heap either, and a filtered search
+deliberately keeps going while that heap is under-filled. With every match
+deleted, nothing about the predicate ends the walk: measured, the search expanded
+206 nodes at n = 2000 and 2007 at n = 20 000, i.e. Θ(*n*). The expansion
+allowance holds it to 235 and 1036 — the second being the ceiling itself.
+
+**What it does not bound, and the honest limit of the claim.** Only the
+predicate-aware layer searches draw on it. The descent's *navigation* half runs
+unfiltered — deliberately, so that where an unfiltered search lands does not
+change — and an unfiltered layer search has the same missing stop condition:
+nothing is admissible, so the farthest-result cutoff is never armed and it sweeps
+the layer. That is invisible while any live row exists, because navigation admits
+every live node whatever the predicate says. It shows up when *every* row is
+tombstoned, not merely every matching one: measured on the same fixture, a
+filtered search then expands 363 nodes at n = 2000 and 2353 at n = 20 000, of
+which the allowance accounts for 1024 and the unbounded navigation for the rest.
+
+So the ceiling above bounds the filtered walk, not the whole query. A plain
+unfiltered search has the same hole and always did — with every row tombstoned it
+expands 2143 nodes at n = 2000 and 21 329 at n = 20 000. Closing it means
+changing where an unfiltered search stops, which is a decision about plain HNSW
+recall rather than about filtering, so it is left alone here: the allowances are
+drawn on by the filtered path only, and an unfiltered search is unchanged in
+results and in cost.
+
+The detour default is 4× rather than 1× because it is measurably free where it
+is not needed. On the correlated fixture it lifts recall@10 from 0.93 to 1.00 at
+5% selectivity and from 0.67 to 0.90 at 1%; on an *uncorrelated* filter recall
+and cost are identical at 1× and 4×, to the distance, because a detour is only
+ever charged where two hops turn up no match at all, which there is almost
+nowhere. What it does cost is ~3× on a predicate nothing satisfies — 144
+expansions per query at 1×, 528 at 4× — a bill that stays flat in the size of
+the graph.
 
 ## 3. How predicates reach the index
 
@@ -71,22 +253,63 @@ Brindle ships this in increasing order of difficulty:
 
 ### Tier 1 — indexed attributes (first target)
 
-At `CREATE INDEX` time, the user declares which columns participate in filtering;
-Brindle stores those attribute values **inside the index** next to each vector:
+At `CREATE INDEX` time, the user declares which columns participate in filtering
+as **key columns after the vector**; Brindle stores those attribute values
+**inside the index** next to each vector:
 
 ```sql
-CREATE INDEX ON docs USING brindle (embedding vector_cosine_ops)
-  INCLUDE (tenant_id, status, price);     -- filterable attrs co-located
+CREATE INDEX ON docs USING brindle (embedding, tenant_id, in_stock, price);
 ```
 
-Supported predicate shapes in Tier 1:
-- **equality / label**: `tenant_id = 42`, `status = 'active'` → compact label
-  dictionary + per-node label bits, matched with a bitwise test.
-- **numeric range**: `price < 50`, `created_at BETWEEN ...` → store the scalar,
-  compare during traversal.
+(`in_stock` rather than a `status` text label: string labels want the dictionary
+encoding described below and are refused at `CREATE INDEX` today, so an example
+using one would not run.)
+
+**Not `INCLUDE (...)`, and the distinction is the whole mechanism.** Postgres
+matches a `WHERE` clause to an index column only if that column is part of the
+*search key*. An `INCLUDE` column is payload: it can satisfy an index-only scan,
+but a qual on it never reaches the access method — the planner leaves it as an
+executor `Filter`, so the scan returns its `ef_search` candidates and the filter
+is applied afterwards. That is post-filtering, which is the thing this design
+exists to avoid, and it under-fills `LIMIT k` exactly when the predicate is
+selective enough to matter.
+
+An earlier draft of this document specified `INCLUDE`. It was wrong: measured,
+the access method received `nkeys = 0` and the plan read `Filter:` rather than
+`Index Cond:`.
+
+Filterable columns must have a brindle operator class, which ships for `bool`,
+`int2`, `int4`, `int8`, `float4` and `float8`. Anything else is refused at
+`CREATE INDEX` with Postgres's own "no default operator class" error rather than
+being silently unfilterable.
+
+Supported predicate shapes in Tier 1, as shipped:
+- **equality**: `tenant_id = 42` — on any of the numeric types above.
+- **range**: `price < 50`, `score BETWEEN 1 AND 9` — `<`, `<=`, `>=`, `>`.
 - **conjunctions** of the above (`AND`).
 
+Comparisons work across widths within a family, so `bigint_col = 42` pushes
+without the literal needing a cast; integers and floats do not mix, because the
+stored value and the bound have to compare as one type.
+
 These are evaluated with zero heap access during traversal — the whole point.
+
+Not yet shipped, and refused at `CREATE INDEX` rather than silently ignored:
+**string labels** (`status = 'active'`, which wants the dictionary encoding this
+document describes for `AttrValue::Int`) and **dates and timestamps** (which
+would map onto the integer path). `OR` and `NOT` are Tier 1 gaps too: the
+predicate model has an `And` conjunction only, and anything else stays with the
+executor.
+
+Anything the index cannot express is left to the executor rather than dropped,
+and the scan reports a recheck for it — so a refused qual costs recall, never
+correctness.
+
+Float comparisons follow PostgreSQL's total order, not IEEE 754's: `'NaN' =
+'NaN'` is true and `NaN` sorts above every other value. That matters because a
+recheck can only *remove* rows the index returned, never recover ones it never
+returned — so an index that drops rows cannot be made correct at the boundary,
+and the ordering itself has to match SQL's.
 
 ### Tier 2 — bitmap handoff
 
@@ -111,11 +334,16 @@ Being explicit about this boundary is part of the project's credibility.
 | `gamma` (γ) | build | edge density multiplier for filter-robustness | filter recall vs memory/build |
 | `brindle.ef_search` | query GUC | candidate pool at search | recall vs latency |
 
+`ef_search` is the only query-time knob: the filtered path's two allowances are
+fixed multiples of it (§2, "What bounds all this") rather than settings of their
+own, so raising it widens the beam and the reach together.
+
 ## 5. How we'll prove it works
 
 The claim "Brindle keeps recall under filters" is meaningless without numbers, so
-Phase 5 includes a harness that sweeps **predicate selectivity** (100% → 0.1%) and
-plots **recall@10** and **QPS** for:
+`benches/sql/selectivity.sql` sweeps **predicate selectivity** (50% → 1%, the
+range `ntile(100)` can express exactly) and reports **recall@10** and **QPS**
+for:
 
 - Brindle (γ-dense + predicate-aware),
 - pgvector post-filter,
@@ -124,7 +352,9 @@ plots **recall@10** and **QPS** for:
 
 The deliverable is a chart in the README showing where predicate-aware traversal
 wins. If it *doesn't* win in some regime, we say so — that honesty is worth more
-than a marketing number.
+than a marketing number. It does not win everywhere: see
+[BENCHMARKS.md](BENCHMARKS.md) § "Filtered search across selectivity", which
+reports the uncorrelated case where pgvector's iterative scan is ahead.
 
 ## References
 
