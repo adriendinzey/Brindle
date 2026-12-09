@@ -17,6 +17,10 @@ pub mod options;
 // change — so the whole module is allowed to be dead until then.
 #[allow(dead_code)]
 pub mod page;
+// Buffer-manager layer over `page`'s codecs (docs/STORAGE.md §6-§7). Not yet
+// wired into ambuild/scan/aminsert, so allowed to be dead until that port.
+#[allow(dead_code)]
+pub mod paged;
 pub mod scan;
 pub mod storage;
 
