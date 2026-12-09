@@ -927,9 +927,9 @@ vector moves out of the element tuple to a page of its own, and the code takes
 its place. Search then reads small element tuples (code, attributes, pointers);
 the full vector is read only to re-rank the final candidates.
 
-What this changes, per row, at `m = 16`, level 0, no attributes. "Search reads"
-is element pages plus layer-0 neighbor pages — the pages a search can touch.
-Page counts include line pointers and page fill:
+What this changes, per row, at `m = 16`, `gamma = 1`, level 0, no attributes.
+"Search reads" is element pages plus layer-0 neighbor pages — the pages a graph
+walk can touch. Page counts include line pointers and page fill:
 
 | dim | element tuple, v4 → v5 | search reads per row, v4 → v5 | whole index, v4 → v5 |
 |---|---|---|---|
@@ -939,18 +939,27 @@ Page counts include line pointers and page fill:
 
 At a million 768-d rows, these pages come to 4.0 GiB in version 4 and 0.33 GiB
 in version 5, so the graph walk can run from memory at sizes where version 4
-reads from disk. The index on disk grows slightly: the vectors are all still
+reads from disk. The index on disk grows by 3–9%: the vectors are all still
 there, and the codes are extra.
 
-Two things quantization does **not** do:
+The ratio shrinks as neighbor chunks grow, because only the element tuple gets
+smaller: at 768-d it is 8× at `gamma = 2`, 5× at `gamma = 4` and 3× at
+`gamma = 8`, and about 9× with 8 filter attributes.
 
-- It does not reduce how many tuples one search scores. A random neighbor is on
-  a random page either way; the win is that those pages are small and dense, so
-  far more of them stay in the buffer cache.
-- It does not avoid the vectors entirely. Every query re-scores its final beam
-  from vector pages ([§ 13.5](#135-search)) — `ef_search × rerank_factor`
-  random reads, 192 at an `ef_search` of 64 and a factor of 3 — and those pages
-  are as large as version 4's.
+What quantization costs:
+
+- **Each search does more work, not less.** Codes are less accurate than
+  vectors, so a version-5 search walks a wider beam ([§ 13.5](#135-search)) and
+  scores more tuples: 1.6–2.3× as many as version 4 at a beam factor of 3, and
+  up to about 7× at a factor of 20 (§ 13.5's table). The tuples are small and dense, so far more
+  of them stay in the buffer cache, but on an index that already fits in memory
+  a version-5 query is slower than a version-4 one.
+- **It does not avoid the vectors.** Every query re-scores its whole beam from
+  vector pages — `ef_search × beam_factor` random reads, 192 at an `ef_search`
+  of 64 and a factor of 3 — and those pages are as large as version 4's.
+
+Quantization pays off when version 4's search pages do not fit in memory and
+version 5's do. It is the wrong choice for an index that is already cached.
 
 Layouts considered and rejected:
 
@@ -964,6 +973,12 @@ Layouts considered and rejected:
   whole hop, but every code is stored about 2·m times, so the index grows instead
   of shrinking, and at 2000 dimensions a default layer-0 chunk (32 × 274 bytes)
   no longer fits on a page.
+- *No vectors in the index at all; re-rank from the table.* The index would
+  shrink instead of growing. But insert's neighbor selection needs exact
+  distances, so `aminsert` would have to fetch other rows from the table, and a
+  768-d `brindle_vector` (3 KB) is stored out of line by TOAST, so every
+  re-ranked row would mean fetching and detoasting a table tuple. Worth
+  revisiting if index size matters more than insert cost.
 
 ### 13.2 Turning it on
 
@@ -991,6 +1006,12 @@ offset size field                notes
 104   4·dim centroid            f32, written once dim is known (§ 13.4)
 ```
 
+The metapage's `pd_lower` is `24 + 104 + 4·dim`, so it covers the centroid.
+This matters for crash safety, not just tidiness: WAL treats the bytes between
+`pd_lower` and `pd_upper` as unused and does not log them, so a centroid past
+`pd_lower` would come back as zeros after recovery or on a standby, silently
+mismatching every code.
+
 This is the tightest fit in version 5, so the build's size check
 ([§ 5](#5-sizing-and-limits), I7) includes it: `104 + 4·dim` must fit the
 metapage's content area — 8160 bytes on the 8 kB build, which allows up to 2014
@@ -1003,8 +1024,10 @@ version — its `code_format_is_stable` test exists to catch that.
 Code that reads version 5 also reads version 4. Code that only knows version 4
 refuses a version-5 index at the version check, before any other byte is read.
 The error must say which way round it is: today's message assumes the index is
-*older* and says `REINDEX`, which is wrong for an index written by a newer
-brindle — that one needs the extension upgraded.
+*older* and only says `REINDEX`. For an index written by a newer brindle it
+should offer both fixes: upgrade the extension, or `REINDEX` — which an older
+build carries out without quantization, since it ignores an option it does not
+know.
 
 **Element tuple.** Same header, neighbor pointers and attributes as version 4;
 the vector is replaced by a pointer and the code:
@@ -1044,14 +1067,20 @@ identity, neighbor chunks and their 6-byte entries are unchanged.
 - **At build**, from every vector the build sees: the centroid is their mean,
   in the metric's space (unit vectors for cosine). Build already holds every
   vector in memory ([§ 7.1](#71-build)), so this is one extra pass.
-- **A build on an empty table** has nothing to fit. Its metapage holds
-  `dim = 0`, `code_len = 0` and no centroid. The first insert writes `dim`,
-  `code_len` and a zero centroid to the metapage, in a WAL record of their own,
-  **before** it writes anything else — its code was computed against that
-  centroid, so the centroid must be durable first. RaBitQ stays correct with any
-  centroid; a poor one only costs recall.
-- **An index with `dim = 0` has no quantizer.** A scan of it returns no rows
-  without building one.
+- **A build on an empty table** has nothing to fit, and raises the same
+  `NOTICE`. Its metapage holds `dim = 0`, `code_len = 0` and no centroid. The
+  first insert with a vector uses that vector (unit length, for cosine) as the
+  centroid, and writes `dim`, `code_len` and the centroid to the metapage, with
+  `pd_lower` moved to cover it, in a WAL record of its own, **before** it writes
+  anything else — its code was computed against that centroid, so the centroid
+  must be durable first. RaBitQ is correct with any centroid, but one far from
+  the data costs recall: on low-rank data offset from the origin, a zero
+  centroid gave recall@10 of 0.76 against 1.00 for a fitted one. A centroid
+  taken from the data avoids that.
+- **An index with `dim = 0` has no quantizer.** An *ordered* scan of it returns
+  no rows without building one. An unordered scan still returns every matching
+  row — rows with attributes and no vector can exist before any vector does
+  ([§ 11](#11-migration-from-the-interim-format)).
 - **A build on few rows** fits on those rows and raises a `NOTICE` suggesting a
   `REINDEX` once the table is loaded, as pgvector's IVFFlat does.
 - **The quantizer never changes afterwards.** Moving the centroid would make
@@ -1067,12 +1096,12 @@ identity, neighbor chunks and their 6-byte entries are unchanged.
    the vector. The core search is given the beam width from step 3 as its `ef`,
    so the filtered-search allowances — which are fixed multiples of `ef` — grow
    with it. A filtered version-5 scan may therefore do up to
-   `brindle.rerank_factor` times the work of a version-4 one, on much smaller
+   `brindle.beam_factor` times the work of a version-4 one, on much smaller
    tuples; that cost still does not grow with the size of the graph, which is
    the property those allowances protect.
-3. The layer-0 beam is `ef_search × brindle.rerank_factor` wide, capped at the
+3. The layer-0 beam is `ef_search × brindle.beam_factor` wide, capped at the
    same 10,000 that caps `ef_search` itself, so a session cannot make one scan's
-   memory unbounded. `brindle.rerank_factor` is a new session setting, an integer
+   memory unbounded. `brindle.beam_factor` is a new session setting, an integer
    from 1 to 100. Every row in the beam is re-scored exactly from its vector
    item, then sorted.
 4. The scan returns the nearest `ef_search` of those, in exact distance order,
@@ -1084,10 +1113,21 @@ behind that order is never an estimate. The scan does not know the query's
 `LIMIT`, so it cannot re-rank fewer rows than it might return. What is
 approximate is only *which* rows make the beam, exactly as with version 4.
 
-The default for `brindle.rerank_factor` is measured, not set here. The
-flat-scan figures from the quantizer (`DEFAULT_RERANK_FACTOR`'s table) suggest
-a beam near 200 for recall@10 — a factor of about 3 at the default
-`ef_search` of 64 — and show that data with a few large clusters needs more.
+The default for `brindle.beam_factor` is measured, not set here, and the data
+decides it. An in-memory simulation (20,000 rows, 128-d, `m = 16`,
+`ef_search = 64`, codes scored through the real graph search, then the beam
+re-ranked) gave recall@10, with tuples scored per query in brackets:
+
+| data | version 4 | factor 1 | factor 3 | factor 20 |
+|---|---|---|---|---|
+| low-rank | 1.00 (1280) | 0.98 (1313) | 1.00 (2859) | 1.00 (9078) |
+| isotropic | 0.73 (1730) | 0.54 (1773) | 0.79 (3976) | 0.98 (11622) |
+| 8 large clusters | 0.97 (1190) | 0.19 (1216) | 0.39 (1937) | 0.91 (2594) |
+
+No single factor is right for all three. Data with a few large clusters is
+RaBitQ's weak case — one centroid spends the code's bits on telling clusters
+apart — and stays below version 4 even at factor 20. The setting's
+documentation has to say so.
 
 Unordered scans (a filter with no `ORDER BY`) read only attributes and TIDs, and
 are unaffected.
@@ -1127,8 +1167,9 @@ non-finite values.
   whole build, under every metric, because the centroid is fitted over every row.
   Version 4 accepts these rows, so the error message has to name the row's
   problem and say that `quantization = 'none'` indexes it.
-- **A query** like that is not an error. The scan skips the codes and scores
-  every node exactly — slower, and the same answer version 4 would give.
+- **A query** like that is not an error. The graph walk scores with exact
+  distances at `ef_search`, as version 4 does — no codes, no wider beam, and no
+  sweep of the index.
 
 ### 13.8 The core-side interface
 
@@ -1172,7 +1213,7 @@ In addition, in a version-5 index:
 
 - The exact trait signatures of [§ 13.8](#138-the-core-side-interface), and
   whether re-ranking lives in the core's search or in the scan.
-- The default `brindle.rerank_factor`, from measurements on more than one kind
+- The default `brindle.beam_factor`, from measurements on more than one kind
   of data.
 - The `NOTICE` threshold for a build on few rows.
 
