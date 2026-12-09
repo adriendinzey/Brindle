@@ -952,14 +952,16 @@ What quantization costs:
   vectors, so a version-5 search walks a wider beam ([§ 13.5](#135-search)) and
   scores more tuples: 1.6–2.3× as many as version 4 at a beam factor of 3, and
   up to about 7× at a factor of 20 (§ 13.5's table). The tuples are small and dense, so far more
-  of them stay in the buffer cache, but on an index that already fits in memory
-  a version-5 query is slower than a version-4 one.
+  of them stay in the buffer cache. Each code is also cheaper to score than a
+  full vector, so the net effect on an index that already fits in memory is
+  not known until it is measured — but more work per query is the expectation.
 - **It does not avoid the vectors.** Every query re-scores its whole beam from
   vector pages — `ef_search × beam_factor` random reads, 192 at an `ef_search`
   of 64 and a factor of 3 — and those pages are as large as version 4's.
 
-Quantization pays off when version 4's search pages do not fit in memory and
-version 5's do. It is the wrong choice for an index that is already cached.
+Quantization is meant for indexes whose version-4 search pages do not fit in
+memory and whose version-5 pages do. For an index that is already cached, it
+is expected to be no faster, and possibly slower.
 
 Layouts considered and rejected:
 
@@ -1067,22 +1069,33 @@ identity, neighbor chunks and their 6-byte entries are unchanged.
 - **At build**, from every vector the build sees: the centroid is their mean,
   in the metric's space (unit vectors for cosine). Build already holds every
   vector in memory ([§ 7.1](#71-build)), so this is one extra pass.
-- **A build on an empty table** has nothing to fit, and raises the same
-  `NOTICE`. Its metapage holds `dim = 0`, `code_len = 0` and no centroid. The
-  first insert with a vector uses that vector (unit length, for cosine) as the
-  centroid, and writes `dim`, `code_len` and the centroid to the metapage, with
-  `pd_lower` moved to cover it, in a WAL record of its own, **before** it writes
-  anything else — its code was computed against that centroid, so the centroid
-  must be durable first. RaBitQ is correct with any centroid, but one far from
-  the data costs recall: on low-rank data offset from the origin, a zero
-  centroid gave recall@10 of 0.76 against 1.00 for a fitted one. A centroid
-  taken from the data avoids that.
+- **A build on few rows, or none,** fits on what it has and raises a `NOTICE`
+  suggesting a `REINDEX` once the table is loaded, as pgvector's IVFFlat does.
+- **A build on an empty table** has nothing to fit. Its metapage holds
+  `dim = 0`, `code_len = 0` and no centroid. The first insert with a vector
+  writes `dim`, `code_len` and a zero centroid to the metapage, with `pd_lower`
+  moved to cover it, in a WAL record of its own, **before** it writes anything
+  else — its code is computed against that centroid, so the centroid must be
+  durable first.
+
+  RaBitQ is correct with any centroid, but a poor one costs recall, and no
+  fixed choice is right for all data. Recall@10 at a beam factor of 3 (20,000
+  rows, 128-d, as in § 13.5):
+
+  | data | fitted centroid | zero centroid | first inserted vector |
+  |---|---|---|---|
+  | low-rank | 1.00 | 1.00 | 0.99 |
+  | low-rank, offset from the origin | 1.00 | 0.76 | 0.99 |
+  | isotropic | 0.79 | 0.79 | 0.57 |
+  | 8 large clusters | 0.39 | 0.34 | 0.29 |
+
+  The zero centroid is chosen because it loses less where it loses, and does not
+  depend on which row happens to arrive first. The remedy for either is the
+  `NOTICE`'s: `REINDEX` once the data is loaded.
 - **An index with `dim = 0` has no quantizer.** An *ordered* scan of it returns
   no rows without building one. An unordered scan still returns every matching
   row — rows with attributes and no vector can exist before any vector does
   ([§ 11](#11-migration-from-the-interim-format)).
-- **A build on few rows** fits on those rows and raises a `NOTICE` suggesting a
-  `REINDEX` once the table is loaded, as pgvector's IVFFlat does.
 - **The quantizer never changes afterwards.** Moving the centroid would make
   every stored code wrong. Data that drifts far from what the index was built on
   costs recall until a `REINDEX` refits it.
@@ -1117,6 +1130,9 @@ The default for `brindle.beam_factor` is measured, not set here, and the data
 decides it. An in-memory simulation (20,000 rows, 128-d, `m = 16`,
 `ef_search = 64`, codes scored through the real graph search, then the beam
 re-ranked) gave recall@10, with tuples scored per query in brackets:
+
+Tuples scored are graph-walk scores only; each search also re-ranks its whole
+beam (`ef_search × factor` vector reads) on top.
 
 | data | version 4 | factor 1 | factor 3 | factor 20 |
 |---|---|---|---|---|
