@@ -954,7 +954,7 @@ What quantization costs:
   up to about 7× at a factor of 20 (§ 13.5's table). The tuples are small and dense, so far more
   of them stay in the buffer cache. Each code is also cheaper to score than a
   full vector, so the net effect on an index that already fits in memory is
-  not known until it is measured — but more work per query is the expectation.
+  not known until it is measured.
 - **It does not avoid the vectors.** Every query re-scores its whole beam from
   vector pages — `ef_search × beam_factor` random reads, 192 at an `ef_search`
   of 64 and a factor of 3 — and those pages are as large as version 4's.
@@ -1089,8 +1089,9 @@ identity, neighbor chunks and their 6-byte entries are unchanged.
   | isotropic | 0.79 | 0.79 | 0.57 |
   | 8 large clusters | 0.39 | 0.34 | 0.29 |
 
-  The zero centroid is chosen because it loses less where it loses, and does not
-  depend on which row happens to arrive first. The remedy for either is the
+  The zero centroid is chosen because it loses on fewer kinds of data and less
+  in total, its worst case is about the same, and it does not depend on which
+  row happens to arrive first. The remedy for either is the
   `NOTICE`'s: `REINDEX` once the data is loaded.
 - **An index with `dim = 0` has no quantizer.** An *ordered* scan of it returns
   no rows without building one. An unordered scan still returns every matching
