@@ -20,7 +20,7 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - id: check
         run: |
@@ -35,13 +35,16 @@ jobs:
   package:
     name: Package pg${{ matrix.pg }}
     needs: check-version
-    runs-on: ubuntu-latest
+    # Pinned for the same reason as CI's pgrx jobs: on ubuntu-latest (26.04+)
+    # libclang 21 breaks the bindgen pgrx 0.12.9 pins. Also keeps the shipped
+    # .so built against 24.04's older glibc, so it loads on more hosts.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         pg: [16, 17]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Duplicated from ci.yml rather than factored into a composite action (this
       # workflow only runs on tags, so the duplication cost is low); keep both in
@@ -87,7 +90,7 @@ jobs:
           tar -C "target/release/brindle-pg${{ matrix.pg }}" -czf "${NAME}.tar.gz" .
           echo "name=${NAME}.tar.gz" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.tar.outputs.name }}
           path: ${{ steps.tar.outputs.name }}
@@ -103,7 +106,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*.tar.gz
           generate_release_notes: true

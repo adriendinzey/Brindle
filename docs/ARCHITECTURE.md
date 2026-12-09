@@ -78,18 +78,21 @@ fine for tiny result sets and catastrophic for large ones. The principled fix is
 │  Core (pure Rust, no Postgres deps — unit-testable)         │
 │   • vector type / views over f32 (later f16, int8)          │
 │   • distance kernels: L2², cosine, inner product (SIMD)     │
-│   • quantization: scalar → binary (Phase 5)                 │
+│   • quantization: RaBitQ codes + exact re-rank              │
 │   • RRF fusion                                              │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ### Layering principle
 
-The **core** crate logic (distance, graph algorithms, fusion) is written as
-*pure Rust over plain slices*, with no `pgrx`/Postgres types. Only the **binding
-layer** touches Postgres. This is deliberate:
+The **core** logic (distance, graph algorithms, filtering, fusion) is its own
+crate, `brindle-core`, written as *pure Rust over plain slices* with no
+`pgrx`/Postgres dependency at all. Only the **binding layer** — the `brindle`
+extension crate — touches Postgres. This is deliberate:
 
-- the hard algorithmic code is unit-testable with `cargo test` (fast, no Postgres),
+- the hard algorithmic code is unit-testable with `cargo test -p brindle-core`
+  (no `pg_config`, no database), and the crate boundary enforces the rule rather
+  than convention,
 - the SIMD hot loops can be benchmarked in isolation with `criterion`,
 - the Postgres-specific surface stays thin and auditable.
 
@@ -99,70 +102,181 @@ layer** touches Postgres. This is deliberate:
 |---|---|---|
 | Language / framework | **Rust + pgrx** | Same stack as pgvectorscale & VectorChord; memory safety in unsafe DB territory |
 | Target Postgres | **16 / 17** (test matrix 14–17) | Current; pgrx supports all |
-| Vector type | **Reuse pgvector's `vector`** where present; provide a fallback | Drop-in interop is a feature, not reinventing a type |
+| Vector type | **Brindle's own `brindle_vector`**, laid out and spelled like pgvector's `vector`; `real[]` also indexable | Zero external dependencies, with interop kept through a matching text form and casts |
 | Distance kernels | **Stable-Rust autovectorized loops** now; explicit SIMD (`std::arch`/`wide`) in Phase 5 | Avoid nightly; correctness first, then optimize with benchmarks |
 | Index storage | **In-memory first**, native buffer/WAL later | Don't block the interesting algorithms on the hardest systems work |
 | Filtering | **Indexed label + numeric-range predicates** first; arbitrary SQL pushdown is the research frontier | Achievable and honest; still a real improvement over post-filtering |
 | Error handling | `Result` everywhere; `ereport`/`error!` at the boundary; **no `unwrap()` in hot paths** | Production-grade habits; project coding standard |
 
+### On the vector type
+
+Brindle defines its own type, `brindle_vector`: one varlena holding a dimension
+count and the components as `f32`, so the distance kernels read the stored bytes
+as a `&[f32]` with no copy or deserialization per comparison.
+
+The alternative was to reuse pgvector's `vector` and declare pgvector a
+prerequisite extension. That buys drop-in interop for the price of a hard
+dependency: every install, CI job, and `cargo pgrx test` run would first have to
+build pgvector for each Postgres major. Brindle's differentiator is
+filter-aware search, not the type, so the type is not worth a dependency that
+users cannot remove.
+
+Interop is kept where it is cheap instead of free:
+
+- the value layout matches pgvector's (`int16` dimension, two padding bytes,
+  then the components), and the text form is pgvector's `[1,2,3]`, so
+  `embedding::text::brindle_vector` moves a pgvector column over;
+- the operators are the familiar ones — `<->` L2, `<#>` (negative) inner
+  product, `<=>` cosine — so a query keeps its shape; within Brindle's access
+  method each metric also gets its own strategy number (1, 2, 3), so one
+  operator family can hold all three;
+- casts run to and from `real[]`, which is itself indexable through
+  `real_array_l2_ops` for data that already lives in arrays.
+
+`brindle_vector` deliberately has no typmod: a column does not declare its
+dimensions, and the index rejects a vector that disagrees with the ones already
+in it. Adding `brindle_vector(3)` is a compatible change if column-level
+enforcement turns out to be wanted.
+
+An operator class carries the rest of the contract. Each one declares the metric
+its index ranks by (`brindle_vector_l2_ops`, `_cosine_ops`, `_ip_ops`) and the
+type it indexes, both as support functions the access method reads at build
+time — a build has no scan key to take a strategy number from, and index
+maintenance runs with a restricted `search_path`, so neither fact can be
+recovered from the catalogs alone.
+
 ### On storage (the honest tradeoff)
 
-pgvector stores its HNSW graph in Postgres buffer pages, so it is crash-safe,
-WAL-logged, and replication-safe. That is the "correct" design and the eventual
-target (Phase 3+). Early phases keep the graph **in memory and rebuild it on
-load**, because graph algorithms + filtering are the differentiating work and the
-buffer-manager integration is largely orthogonal systems plumbing. The roadmap
-calls this out explicitly so the tradeoff is never hidden.
+pgvector stores its HNSW graph in Postgres buffer pages, so a write touches only
+the pages it changes. Brindle's index lives in the same relation's pages and its
+writes *are* WAL-logged — it is crash-safe and reaches replicas — but as
+whole-fork page images rather than per-page records, so **WAL volume is O(index)
+per write-back** and a scan rebuilds the whole graph in memory before it can walk
+it. That is the interim shape, kept deliberately: graph algorithms and filtering
+are the differentiating work, and buffer-manager integration is largely
+orthogonal systems plumbing. The roadmap calls it out so the tradeoff is never
+hidden.
 
-## 5. Module map (target)
+The page layout that replaces the interim blob — metapage, element tuples,
+neighbor chunks, and the locking and WAL plan around them — is specified in
+[STORAGE.md](STORAGE.md). What the interim blob costs is measured in
+[BENCHMARKS.md](BENCHMARKS.md). It used to be 59–61 ms of *every* query; a
+per-backend cache of the decoded graph moved it off the warm path, so a scan now
+costs 0.34 ms once its backend has a copy and 57.9 ms when it does not. The cost
+did not go away — it is paid per backend instead of per query, and bought with a
+private ~89 MB copy of the index.
+
+## 5. Module map
+
+As built. A Cargo workspace of two crates: the repository root is the `brindle`
+pgrx extension (the Postgres boundary — `cargo pgrx` runs from here), and
+`crates/brindle-core` is the pure core it depends on.
 
 ```
-src/
+crates/brindle-core/  # pure core: no pgrx, plain `cargo test -p brindle-core`
+  src/
+    distance.rs     # distance kernels + unit tests
+    vector.rs       # metric selection / validation over slices
+    hnsw.rs         # graph, build, layered search, γ-dense edges,
+                    #   predicate-aware traversal, codec
+    filter.rs       # predicate model: equality + numeric ranges, AND
+    fusion.rs       # RRF over ranked lists
+    quantize.rs     # RaBitQ (1-bit) and 8-bit scalar codes, distance
+                    #   estimators, exact re-rank
+  benches/          # criterion micro-benchmarks (distance, graph decode)
+src/                # the extension: Postgres boundary only
   lib.rs            # pg_module_magic, extension entry, #[pg_extern] surface
-  distance.rs       # pure distance kernels + unit tests          [Phase 0 ✓]
-  vector.rs         # vector views / validation / pgvector interop [Phase 1]
-  hnsw/
-    mod.rs          # graph types, params (M, ef_construction)     [Phase 1]
-    build.rs        # incremental insert, layer assignment         [Phase 1]
-    search.rs       # greedy search, candidate heap                [Phase 1]
-    acorn.rs        # γ-dense edges + predicate-aware traversal     [Phase 2]
-  filter.rs         # predicate model: labels, ranges, bitmaps     [Phase 2]
+  pg_vector.rs      # the brindle_vector type: layout, I/O, operators
+  hybrid.rs         # brindle_hybrid(): vector + full-text ranks fused by RRF
+  guc.rs            # session GUCs: brindle.ef_search, brindle.cache_max_mb
   index_am/
-    mod.rs          # IndexAmRoutine wiring                        [Phase 1]
-    scan.rs         # ambeginscan/amgettuple/amrescan              [Phase 1]
-  hybrid.rs         # RRF fusion over vector + tsvector ranks      [Phase 4]
-  quantize.rs       # scalar/binary quantization                  [Phase 5]
-  guc.rs            # GUCs: brindle.ef_search, brindle.gamma, ...  [Phase 1]
-benches/            # criterion micro-benchmarks
-bench/              # ann-benchmarks-style recall@k vs QPS harness [Phase 5]
+    mod.rs          # IndexAmRoutine wiring, ambuild, aminsert, vacuum
+    opclass.rs      # operator classes: metric + indexed type
+    options.rs      # per-index WITH (m, ef_construction, gamma)
+    scan.rs         # ambeginscan/amgettuple/amrescan/amendscan
+    attrs.rs        # scan keys → predicate atoms; inline attribute rows
+    storage.rs      # the stored index image, paging, and the backend cache
+benches/sql/        # SQL benchmarks run against a live index
+tests/sql/          # SQL tests against a committed database
 ```
 
-## 6. Public SQL surface (target)
+`quantize.rs` is the quantizer core only — nothing in the index stores or
+searches codes yet; that needs the paged storage of Phase 3, so the graph can
+keep codes resident and fetch full vectors only to re-rank. `hnsw.rs` is one
+module rather than the `hnsw/` package this section used to predict — splitting
+it is worth doing when it stops being navigable, not before.
+
+## 6. Public SQL surface
 
 ```sql
--- Phase 0 (works today): pure distance functions over real[]
+-- Works today: distance functions over real[]
 brindle_l2_distance(a real[], b real[])      -> real
 brindle_cosine_distance(a real[], b real[])  -> real
 brindle_inner_product(a real[], b real[])    -> real
 
--- Phase 1: the index
-CREATE INDEX ON docs USING brindle (embedding vector_cosine_ops)
-  WITH (m = 16, ef_construction = 64);
+-- Works today: the vector type, its operators, and an index whose
+-- operator class picks the metric. Operator spelling is pgvector's:
+-- `<->` L2, `<#>` (negative) inner product, `<=>` cosine.
+CREATE TABLE docs (id int, embedding brindle_vector);
+INSERT INTO docs VALUES (1, '[0.1,0.2,0.3]');   -- or ARRAY[...]::real[]
+CREATE INDEX ON docs USING brindle (embedding brindle_vector_cosine_ops);
+SELECT id FROM docs ORDER BY embedding <=> $1 LIMIT 10;
+
+-- Works today: build/query knobs
+CREATE INDEX ON docs USING brindle (embedding brindle_vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64, gamma = 1.0);
 SET brindle.ef_search = 64;
 
--- Phase 2: filter-aware (predicate pushed into traversal)
-SELECT id FROM docs
-WHERE tenant_id = 42 AND status = 'active'
+-- Works today: filter-aware, with the predicate pushed into the traversal.
+-- The filterable columns are key columns *after* the vector -- not INCLUDE, see
+-- FILTERING.md § 3 -- and carry a numeric or boolean type. A text label needs
+-- the dictionary encoding that is not built yet, and is refused at CREATE INDEX
+-- rather than silently ignored.
+--
+-- Note the operator class travels with the vector column and fixes the metric
+-- for the whole index: this one is cosine, so the ORDER BY must use `<=>`.
+CREATE TABLE listings (
+    id int, tenant_id int, price float8, embedding brindle_vector
+);
+CREATE INDEX ON listings
+    USING brindle (embedding brindle_vector_cosine_ops, tenant_id, price);
+SELECT id FROM listings
+WHERE tenant_id = 42 AND price < 50
 ORDER BY embedding <=> $1 LIMIT 10;
 
--- Phase 4: hybrid
-SELECT * FROM brindle_hybrid(
-  query_text => 'wireless headphones',
-  query_vec  => $1,
-  k          => 10,
-  rrf_k      => 60
+-- Works today: hybrid search. `brindle_hybrid` runs a vector search and a
+-- Postgres full-text search over one table and fuses their ranks with RRF
+-- (`fusion.rs`). It names the table and columns explicitly; the distance metric
+-- is read from the vector column's index operator class, so the ORDER BY always
+-- matches the index. `text_column` may be a `tsvector` or a raw text column.
+-- It returns each row's id, fused score, and its rank within each source
+-- (NULL when a source did not surface it), so you can see which signal carried
+-- a result. Join the id back to your table to fetch documents.
+CREATE TABLE docs (
+    id int PRIMARY KEY, body text, tsv tsvector, embedding brindle_vector
 );
+CREATE INDEX ON docs USING brindle (embedding brindle_vector_cosine_ops);
+SELECT d.id, h.score
+FROM brindle_hybrid(
+       relation      => 'docs',
+       id_column     => 'id',
+       vector_column => 'embedding',
+       text_column   => 'tsv',
+       query_text    => 'wireless headphones',
+       query_vec     => $1,
+       k             => 10,       -- rows returned (default 10)
+       n             => NULL,     -- per-side depth before fusing (default max(4k, 40));
+                                  --   the vector side is also capped by brindle.ef_search,
+                                  --   so raise that GUC to realize a larger n
+       rrf_k         => 60,       -- RRF damping constant (default 60)
+       config        => NULL      -- text-search config (default: the database's)
+     ) h
+JOIN docs d ON d.id = h.id
+ORDER BY h.score DESC;
 ```
+
+`id_column` must be **unique** — fusion keys on the id, so two rows sharing one
+would collapse into a single result.
 
 ## 7. Non-goals (scope discipline)
 
@@ -176,8 +290,8 @@ filtering + hybrid, not breadth.
 
 ## 8. Testing & validation strategy
 
-- **Unit tests** (`cargo test`) on pure core logic: distance correctness vs a
-  naive reference, graph invariants, RRF math.
+- **Unit tests** (`cargo test -p brindle-core`) on pure core logic: distance
+  correctness vs a naive reference, graph invariants, RRF math.
 - **`pg_test`** integration tests (pgrx) for the SQL surface and the index AM.
 - **Recall harness** (Phase 5): standard datasets (SIFT, GIST, a filtered
   benchmark), reporting recall@k vs QPS — *no performance claim ships without a
