@@ -401,6 +401,22 @@ impl GraphParams {
             self.m_cap
         }
     }
+
+    /// Build `GraphParams` from the scalars a metapage stores, recomputing the
+    /// derived degree caps from `m`/`gamma` through the one shared function so a
+    /// loaded index and a freshly built one cannot disagree about them
+    /// (docs/STORAGE.md § 3.2).
+    pub fn derive(metric: Metric, m: usize, ef_construction: usize, gamma: f32, dim: usize) -> Self {
+        let (_, m_cap, m0_cap, _, _) = Hnsw::derived_params(m, gamma);
+        Self {
+            metric,
+            m,
+            m_cap,
+            m0_cap,
+            ef_construction,
+            dim,
+        }
+    }
 }
 
 /// Read access to an HNSW graph, whatever stores it.
@@ -646,6 +662,17 @@ impl Hnsw {
         self.gamma
     }
 
+    /// The PRNG seed the graph was built with (stored in the metapage).
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// The live PRNG state, advanced by each insert. Persisting it lets a
+    /// restart continue the same level-assignment sequence.
+    pub fn rng_state(&self) -> u64 {
+        self.rng
+    }
+
     /// Filterable attribute row stored for `id`, in the order it was inserted.
     /// An unknown id or an attribute-free node yields an empty slice (so a
     /// predicate over a missing column simply doesn't match — never panics).
@@ -673,9 +700,10 @@ impl Hnsw {
         self.max_degree(layer) + 1
     }
 
-    /// Layers node `id` participates in.
+    /// Layers node `id` participates in. Public so a storage layer can lay the
+    /// node out across pages (one neighbor chunk per layer).
     #[inline]
-    fn levels(&self, id: usize) -> usize {
+    pub fn levels(&self, id: usize) -> usize {
         (self.layer_base[id + 1] - self.layer_base[id]) as usize
     }
 
@@ -710,8 +738,10 @@ impl Hnsw {
         &self.vectors[start..start + self.dim]
     }
 
+    /// Node `id`'s neighbor ids at `layer` (empty past its levels). Public so a
+    /// storage layer can read the built graph's edges when laying it out.
     #[inline]
-    fn neighbors(&self, id: usize, layer: usize) -> &[u32] {
+    pub fn neighbors(&self, id: usize, layer: usize) -> &[u32] {
         if id >= self.n || layer >= self.levels(id) {
             return &[];
         }

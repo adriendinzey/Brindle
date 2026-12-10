@@ -18,6 +18,10 @@
 
 use pgrx::pg_sys;
 
+use brindle_core::distance::DistanceError;
+use brindle_core::filter::AttrValue;
+use brindle_core::hnsw::{GraphParams, GraphStore, HnswError, NodeRef};
+
 use super::page::{self, Meta, PageError, Special};
 use super::storage::TidPair;
 
@@ -197,13 +201,16 @@ pub(crate) unsafe fn update_meta(index: pg_sys::Relation, meta: &Meta) {
 /// # Safety
 /// `index` is an open relation this backend may read; `(blkno, offset)` names a
 /// live item on a Brindle page.
-unsafe fn with_item<R>(
+unsafe fn with_item<R, E>(
     index: pg_sys::Relation,
     blkno: pg_sys::BlockNumber,
     offset: u16,
     expected_page_kind: u16,
-    f: impl FnOnce(&[u8]) -> Result<R, PageError>,
-) -> Result<R, PageError> {
+    f: impl FnOnce(&[u8]) -> Result<R, E>,
+) -> Result<R, E>
+where
+    E: From<PageError>,
+{
     let buf = LockedBuffer::read(
         index,
         pg_sys::ForkNumber::MAIN_FORKNUM,
@@ -213,7 +220,7 @@ unsafe fn with_item<R>(
     let page = buf.page();
     read_special(page).check(expected_page_kind)?;
     if offset == 0 || offset > pg_sys::PageGetMaxOffsetNumber(page) {
-        return Err(PageError::Corrupt("item offset out of range"));
+        return Err(PageError::Corrupt("item offset out of range").into());
     }
     let item_id = pg_sys::PageGetItemId(page, offset);
     let len = (*item_id).lp_len() as usize;
@@ -292,6 +299,155 @@ unsafe fn place_item(page: pg_sys::Page, item: &[u8]) -> u16 {
     offset
 }
 
-/// Read a neighbor pointer helper type alias used across build/scan/insert.
-#[allow(dead_code)]
-pub(crate) type Node = u64;
+// ---- errors --------------------------------------------------------------
+
+/// What a paged store operation can fail with: a page-decode problem, or an
+/// error the generic algorithm raised (it checks dimensions and emptiness on
+/// its own account). The `From` impls thread all of them through one `Error`
+/// type, which `GraphStore` requires to be `From<HnswError>`.
+#[derive(Debug)]
+pub(crate) enum StoreError {
+    Page(PageError),
+    Hnsw(HnswError),
+}
+
+impl From<PageError> for StoreError {
+    fn from(e: PageError) -> Self {
+        StoreError::Page(e)
+    }
+}
+impl From<HnswError> for StoreError {
+    fn from(e: HnswError) -> Self {
+        StoreError::Hnsw(e)
+    }
+}
+impl From<DistanceError> for StoreError {
+    fn from(e: DistanceError) -> Self {
+        StoreError::Hnsw(HnswError::from(e))
+    }
+}
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::Page(e) => write!(f, "{e}"),
+            StoreError::Hnsw(e) => write!(f, "{e}"),
+        }
+    }
+}
+impl std::error::Error for StoreError {}
+
+// ---- paged read store (docs/STORAGE.md §6.2) -----------------------------
+
+/// A read-only view of a paged index for one scan: the relation plus a snapshot
+/// of the metapage taken when the scan opens (entry point and parameters).
+/// Search runs over this through `GraphStore`; nothing is cached across scans.
+pub(crate) struct PagedStore {
+    index: pg_sys::Relation,
+    meta: Meta,
+}
+
+impl PagedStore {
+    /// Open the index for reading, snapshotting its metapage once.
+    ///
+    /// # Safety
+    /// `index` is an open relation this backend may read.
+    pub(crate) unsafe fn open(index: pg_sys::Relation) -> Result<Self, PageError> {
+        let meta = read_meta(index)?;
+        Ok(Self { index, meta })
+    }
+}
+
+impl GraphStore for PagedStore {
+    type Error = StoreError;
+
+    fn params(&self) -> GraphParams {
+        GraphParams::derive(
+            self.meta.metric,
+            self.meta.m as usize,
+            self.meta.ef_construction as usize,
+            self.meta.gamma,
+            self.meta.dim as usize,
+        )
+    }
+
+    fn entry(&self) -> Option<(NodeRef, usize)> {
+        if self.meta.is_empty() {
+            None
+        } else {
+            Some((
+                page::pack_node(self.meta.entry_block, self.meta.entry_offset),
+                self.meta.entry_level as usize,
+            ))
+        }
+    }
+
+    fn is_deleted(&self, node: NodeRef) -> Result<bool, StoreError> {
+        let (blk, off) = page::unpack_node(node);
+        unsafe {
+            with_item(self.index, blk, off, page::PAGE_KIND_ELEMENT, |b| {
+                Ok(page::ElementRef::new(b)?.is_deleted())
+            })
+        }
+    }
+
+    fn neighbors(&self, node: NodeRef, layer: usize, out: &mut Vec<NodeRef>) -> Result<(), StoreError> {
+        let (blk, off) = page::unpack_node(node);
+        // Read the chunk address under the element's lock and release it, then
+        // read the chunk under its own lock — one content lock at a time (§8).
+        let chunk = unsafe {
+            with_item(self.index, blk, off, page::PAGE_KIND_ELEMENT, |b| {
+                let e = page::ElementRef::new(b)?;
+                if layer > e.level() {
+                    Ok::<_, StoreError>(None)
+                } else {
+                    Ok(Some(e.neighbor_ptr(layer)))
+                }
+            })?
+        };
+        out.clear();
+        let Some((cblk, coff)) = chunk else {
+            return Ok(());
+        };
+        unsafe {
+            with_item(self.index, cblk, coff, page::PAGE_KIND_NEIGHBOR, |b| {
+                page::NeighborChunkRef::new(b)?.read_into(out);
+                Ok::<(), StoreError>(())
+            })
+        }
+    }
+
+    fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, StoreError> {
+        let (blk, off) = page::unpack_node(node);
+        let metric = self.meta.metric;
+        unsafe {
+            with_item(self.index, blk, off, page::PAGE_KIND_ELEMENT, |b| {
+                let e = page::ElementRef::new(b)?;
+                let vb = e.vector_bytes();
+                // The vector is 8-byte aligned within the item and the page is
+                // aligned, so reading it as `&[f32]` in place is sound and copy-free.
+                let v = core::slice::from_raw_parts(vb.as_ptr().cast::<f32>(), e.dim());
+                Ok(metric.distance(query, v)?)
+            })
+        }
+    }
+
+    fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), StoreError> {
+        let (blk, off) = page::unpack_node(node);
+        unsafe {
+            with_item(self.index, blk, off, page::PAGE_KIND_ELEMENT, |b| {
+                page::ElementRef::new(b)?.read_vector(out);
+                Ok::<(), StoreError>(())
+            })
+        }
+    }
+
+    fn attrs(&self, node: NodeRef, out: &mut Vec<AttrValue>) -> Result<(), StoreError> {
+        let (blk, off) = page::unpack_node(node);
+        unsafe {
+            with_item(self.index, blk, off, page::PAGE_KIND_ELEMENT, |b| {
+                page::ElementRef::new(b)?.read_attrs(out);
+                Ok::<(), StoreError>(())
+            })
+        }
+    }
+}
