@@ -1301,4 +1301,86 @@ mod tests {
             .expect_err("a search reading a stretched item");
         assert!(err.to_string().contains("outside its page"), "{err}");
     }
+
+    /// An 8-dimensional vector for row `i`, spread out enough that a small,
+    /// sparse graph answers approximately — so two different graphs would
+    /// answer differently.
+    fn spread_vector(i: i64) -> Vec<f32> {
+        (0..8)
+            .map(|d| ((i * (2 * d + 3) + d * d * 7) % 101) as f32)
+            .collect()
+    }
+
+    /// Insert rows `from..=to`, each carrying [`spread_vector`] of its id, in
+    /// id order — one heap insert, and so one index insert, per row.
+    fn insert_spread_rows(table: &str, from: i64, to: i64) {
+        Spi::run(&format!(
+            "INSERT INTO {table}
+             SELECT i, ARRAY(SELECT ((i * (2 * d + 3) + d * d * 7) % 101)::real
+                             FROM generate_series(0, 7) d ORDER BY d)
+             FROM generate_series({from}, {to}) i"
+        ))
+        .expect("insert");
+    }
+
+    #[pg_test]
+    fn inserting_rows_builds_the_graph_a_build_would() {
+        // Insert runs the same algorithm as the build, over pages instead of
+        // memory, drawing levels from the PRNG state the build persisted. So
+        // 100 rows built and 300 inserted must give the graph 400 rows built
+        // at once give — the same answers, not just answers as good (I10).
+        let with = "WITH (m = 4, ef_construction = 16)";
+        for table in ["t_par_built", "t_par_grown"] {
+            Spi::run(&format!("CREATE TABLE {table} (id int, embedding real[])")).expect("create");
+        }
+        insert_spread_rows("t_par_built", 1, 400);
+        Spi::run(&format!(
+            "CREATE INDEX t_par_built_idx ON t_par_built USING brindle (embedding) {with}"
+        ))
+        .expect("create index");
+        insert_spread_rows("t_par_grown", 1, 100);
+        Spi::run(&format!(
+            "CREATE INDEX t_par_grown_idx ON t_par_grown USING brindle (embedding) {with}"
+        ))
+        .expect("create index");
+        insert_spread_rows("t_par_grown", 101, 400);
+
+        let (built, _, _) = load_persisted("t_par_built_idx");
+        let (grown, _, _) = load_persisted("t_par_grown_idx");
+        assert_eq!(built.len(), 400);
+        assert_eq!(grown.len(), 400);
+        assert_eq!(
+            built.edges(),
+            grown.edges(),
+            "the two graphs hold different edges"
+        );
+
+        let vectors: Vec<Vec<f32>> = (1..=400).map(spread_vector).collect();
+        let mut approximate = 0;
+        for q in 0..200 {
+            let query = spread_vector(1000 + q);
+            let a = built.search(&query, 5, 5).expect("search");
+            let b = grown.search(&query, 5, 5).expect("search");
+            // Positions are insertion order in both: build lays rows out in id
+            // order, and inserts append.
+            assert_eq!(a, b, "query {q}: built and grown indexes disagree");
+
+            let mut exact: Vec<f32> = vectors
+                .iter()
+                .map(|v| built.metric().distance(&query, v).expect("distance"))
+                .collect();
+            exact.sort_by(f32::total_cmp);
+            exact.truncate(5);
+            let found: Vec<f32> = a.iter().map(|&(d, _)| d).collect();
+            if found != exact {
+                approximate += 1;
+            }
+        }
+        // If every search were exact, any two graphs over these rows would
+        // agree and the comparison above would prove nothing.
+        assert!(
+            approximate > 0,
+            "every search was exact, so this cannot tell two graphs apart"
+        );
+    }
 }

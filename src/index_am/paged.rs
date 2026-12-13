@@ -814,11 +814,31 @@ pub(crate) struct PagedStore {
 impl PagedStore {
     /// Open the index, reading its metapage once.
     ///
+    /// The metapage's `entry_level` repeats the entry node's own level, so it is
+    /// checked against it here rather than trusted (I8b): a disagreement would
+    /// start every descent at the wrong layer. The entry node is the first
+    /// thing any search reads, so this costs no page the search would not
+    /// touch anyway.
+    ///
     /// # Safety
     /// `index` is an open relation this backend may read — and, to mutate the
     /// store, write, with the writer lock held.
     pub(crate) unsafe fn open(index: pg_sys::Relation) -> Result<Self, PageError> {
         let meta = read_meta(index)?;
+        if !meta.is_empty() {
+            let level = with_item(
+                index,
+                meta.entry_block,
+                meta.entry_offset,
+                page::PAGE_KIND_ELEMENT,
+                |b| Ok::<_, PageError>(ElementRef::new(b)?.level()),
+            )?;
+            if level != usize::from(meta.entry_level) {
+                return Err(PageError::Corrupt(
+                    "metapage entry level disagrees with the entry node",
+                ));
+            }
+        }
         Ok(Self {
             index,
             meta,
