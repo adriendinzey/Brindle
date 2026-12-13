@@ -7,9 +7,10 @@ This document is the **contract** for the storage implementation. Everything the
 implementation needs to decide about *bytes on pages* is decided here; what is
 left open is listed in [§ 12](#12-left-to-the-implementation).
 
-Status: **specification** (format version 4, and version 5 for quantized indexes
-in [§ 13](#13-quantized-indexes-format-version-5)). The shipping code still uses
-the interim blob format described in [§ 2](#2-what-this-replaces).
+Status: format version 4 is **implemented** (`src/index_am/page.rs` for the
+bytes, `src/index_am/paged.rs` for the pages); version 5, for quantized indexes
+([§ 13](#13-quantized-indexes-format-version-5)), is specification only. The
+interim blob format in [§ 2](#2-what-this-replaces) is gone.
 
 ---
 
@@ -659,18 +660,23 @@ it the new insert pointer.
 
 An uninitialized page needs no search. Extension appends, so the only blocks
 that can be `PageIsNew` are at the tail of the fork, left by an extension whose
-record never landed. The allocator finds one by looking at the last block, not
-by scanning; anything it misses is picked up by the next extension, which is
-free to initialize and use a zeroed block it finds there.
+record never landed. The implementation reuses one only when an insert pointer
+names it, and initializes it then. A zeroed block that no pointer names stays
+zeroed: every reader skips it ([§ 3.1](#31-page-special-space)), and the next
+extension appends past it. That wastes a page after a crash at the wrong
+moment, never correctness. Reclaiming such blocks is left to compaction.
 
 **Extension does not take the extension lock for you.** The `P_NEW` path of
 `ReadBufferExtended` passes `EB_SKIP_EXTENSION_LOCK` — it is documented in
 `bufmgr.c` as a backwards-compatibility path — so what actually keeps two
 backends from extending at once here is brindle's own writer serialization
-([§ 8.3](#83-writers)), nothing in the buffer manager. Prefer
-`ExtendBufferedRel`, which takes the lock and scales better, and treat this as
-a hard prerequisite of ever relaxing [§ 8.4](#84-why-writers-are-serialized):
-concurrent writers without a real extension interlock corrupt the fork.
+([§ 8.3](#83-writers)), nothing in the buffer manager. The implementation
+extends through `P_NEW` under that lock. Moving to `ExtendBufferedRel`, which
+takes the extension lock and scales better, is a hard prerequisite of ever
+relaxing [§ 8.4](#84-why-writers-are-serialized): concurrent writers without a
+real extension interlock corrupt the fork. A reader never extends: a pointer
+naming `InvalidBlockNumber`, which the buffer manager reads as `P_NEW`, is
+refused as corrupt.
 
 `free_head` has no producer until compaction lands ([§ 7.3](#73-delete-and-vacuum))
 — today the chain is always empty and the branch is dead. It is specified now so
