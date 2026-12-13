@@ -364,6 +364,18 @@ fn next_f64(state: &mut u64) -> f64 {
     (xorshift64(state) >> 11) as f64 / ((1u64 << 53) as f64)
 }
 
+/// One level draw: the geometric distribution HNSW assigns levels from, with
+/// normalizer `ml`, advancing `state`. Shared by the in-memory graph and
+/// [`GraphParams::draw_level`] so a stored index continues the exact sequence an
+/// in-memory build would.
+fn level_from(state: &mut u64, ml: f64) -> usize {
+    let mut r = next_f64(state);
+    if r <= 0.0 {
+        r = f64::MIN_POSITIVE;
+    }
+    (-r.ln() * ml).floor() as usize
+}
+
 /// A node's identity as the storage layer hands it to the algorithm: an opaque
 /// handle the core never interprets. The in-memory graph passes its dense
 /// `usize` ids through it; a paged store packs a `(block, offset)` address into
@@ -402,11 +414,32 @@ impl GraphParams {
         }
     }
 
+    /// The degree cap for `layer`, for a store sizing a neighbor list.
+    #[inline]
+    pub fn degree_cap(&self, layer: usize) -> usize {
+        self.max_degree(layer)
+    }
+
+    /// Draw the next node's level from `rng`, advancing it — the same draw the
+    /// in-memory graph makes, with the level normalizer derived from `m` by the
+    /// same function, so a store that persists `rng` continues the sequence a
+    /// build started.
+    pub fn draw_level(&self, rng: &mut u64) -> usize {
+        let (_, _, _, ml, _) = Hnsw::derived_params(self.m, 1.0);
+        level_from(rng, ml)
+    }
+
     /// Build `GraphParams` from the scalars a metapage stores, recomputing the
     /// derived degree caps from `m`/`gamma` through the one shared function so a
     /// loaded index and a freshly built one cannot disagree about them
     /// (docs/STORAGE.md § 3.2).
-    pub fn derive(metric: Metric, m: usize, ef_construction: usize, gamma: f32, dim: usize) -> Self {
+    pub fn derive(
+        metric: Metric,
+        m: usize,
+        ef_construction: usize,
+        gamma: f32,
+        dim: usize,
+    ) -> Self {
         let (_, m_cap, m0_cap, _, _) = Hnsw::derived_params(m, gamma);
         Self {
             metric,
@@ -790,11 +823,7 @@ impl Hnsw {
     }
 
     fn random_level(&mut self) -> usize {
-        let mut r = next_f64(&mut self.rng);
-        if r <= 0.0 {
-            r = f64::MIN_POSITIVE;
-        }
-        (-r.ln() * self.ml).floor() as usize
+        level_from(&mut self.rng, self.ml)
     }
 
     /// Whether node `id` satisfies `predicate` — vacuously true without one.
@@ -1657,8 +1686,16 @@ pub fn insert_into<S: GraphStoreMut>(
         }
     }
 
-    // Connect at each layer from min(level, entry_level) down to 0.
+    // Connect at each layer from min(level, entry_level) down to 0: the new
+    // node's own list at every layer first, and only then the back-edges that
+    // make it reachable. A store that persists each change on its own can stop
+    // between any two of them — a crash, an error — and a node something points
+    // at must already lead on, at every layer, or a descent that lands on it
+    // finds nothing below. Deferring the back-edges changes no result: a
+    // layer's search reads only that layer's lists, and the new node is not
+    // reachable at a layer until its back-edges there are written.
     let start = level.min(entry_level);
+    let mut chosen = Vec::with_capacity(start + 1);
     for lc in (0..=start).rev() {
         let w = search_layer(
             store,
@@ -1671,16 +1708,19 @@ pub fn insert_into<S: GraphStoreMut>(
             &mut scratch,
             m,
         )?;
-        let max_deg = params.max_degree(lc);
-        let selected = select_neighbors_heuristic(store, &w, max_deg, &mut scratch.base)?;
+        let selected =
+            select_neighbors_heuristic(store, &w, params.max_degree(lc), &mut scratch.base)?;
         store.set_neighbors(id, lc, &selected)?;
-        for &n in &selected {
-            add_back_edge(store, n, lc, id, max_deg, &mut scratch)?;
-        }
+        chosen.push((lc, selected));
 
         ep_ids = w.iter().map(|c| c.id).collect();
         if ep_ids.is_empty() {
             ep_ids = vec![entry];
+        }
+    }
+    for (lc, selected) in &chosen {
+        for &n in selected {
+            add_back_edge(store, n, *lc, id, params.max_degree(*lc), &mut scratch)?;
         }
     }
 
@@ -1733,12 +1773,7 @@ const ATTR_TAG_NULL: u8 = 0;
 const ATTR_TAG_INT: u8 = 1;
 const ATTR_TAG_FLOAT: u8 = 2;
 
-/// Append one attribute row, length-prefixed.
-///
-/// Shared with the extension's index layer, which keeps a side table of rows
-/// that have attributes but no vector (`brindle::index_am::storage`). Two
-/// copies of this would let the graph's encoding and the side table's drift
-/// apart, and they are read back by the same decoder.
+/// Append one attribute row, length-prefixed, in the graph codec's encoding.
 pub fn write_attr_row(out: &mut Vec<u8>, row: &[AttrValue]) {
     out.extend_from_slice(&(row.len() as u64).to_le_bytes());
     for value in row {
@@ -1837,12 +1872,8 @@ impl GraphBytes for &[u8] {
 
 /// The serialized bytes of a graph, consumed strictly front to back.
 ///
-/// A decoder cannot simply take a slice over the stored form: the storage layer
-/// keeps the blob across index pages, and a graph large enough to matter spans
-/// more pages than a backend may pin at once — so the bytes are delivered a
-/// buffer at a time rather than borrowed whole. Reading through this trait lets
-/// the same decoder serve a plain slice and a page walk, and lets the page walk
-/// avoid materializing the entire blob first.
+/// Reading through this trait lets one decoder serve a plain slice or a source
+/// that delivers the bytes a piece at a time, without materializing them whole.
 pub trait GraphBytes {
     /// Fill `out` completely, or fail if fewer bytes remain.
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), HnswDecodeError>;
@@ -3900,5 +3931,26 @@ mod tests {
              ef_search has stopped buying recall under a selective filter"
         );
         assert!(wide >= 0.85, "recall@10 at ef_search 512: {wide:.3}");
+    }
+
+    #[test]
+    fn graph_params_draw_the_levels_the_graph_assigned() {
+        // A paged store draws levels through `GraphParams::draw_level` from the
+        // PRNG state it persists; it must reproduce the in-memory sequence
+        // exactly, or an index would assign different levels after a restart.
+        for gamma in [1.0_f32, 2.5] {
+            let mut g = Hnsw::new(HnswParams {
+                m: 6,
+                gamma,
+                ..HnswParams::default()
+            });
+            let mut rng = g.seed();
+            let params = GraphParams::derive(g.metric(), g.m(), g.ef_construction(), g.gamma(), 2);
+            for i in 0..300 {
+                let id = g.insert(vec![i as f32, (i * 7 % 13) as f32]).unwrap();
+                assert_eq!(params.draw_level(&mut rng), g.levels(id) - 1, "node {id}");
+            }
+            assert_eq!(rng, g.rng_state());
+        }
     }
 }
