@@ -170,18 +170,10 @@ BEGIN
     END IF;
 END $$;
 
--- A second backend must see them too.
---
--- Re-running the count in *this* session would prove nothing: the first block
--- above already decoded the stored image, nothing has written since, so the
--- cached copy answers and no page is touched. An earlier version of this case
--- did exactly that and asserted nothing.
---
--- This reads through a connection with no cached copy and no staging buffer of
--- its own, which is what an ordinary reader is. It shares the decode path with
--- the block above rather than reaching past it, so it is breadth, not a second
--- independent signal; the staged-and-replayed paths are covered by
--- `staged_null_vector_rows_follow_the_transaction`.
+-- A second backend must see them too: the rows with no vector live on the
+-- index's own pages, so a connection that has never touched the index reads
+-- them exactly as this one does. It shares the read path with the block above,
+-- so it is breadth, not a second independent signal.
 CREATE EXTENSION IF NOT EXISTS dblink;
 
 DO $$

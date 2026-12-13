@@ -198,125 +198,55 @@ versions may break).
   The unordered path is different in kind: its whole purpose is to return every
   matching row.
 
-- **A transaction's inserts are written back to the index once, when it ends,
-  rather than once per row.** Every write rewrites the whole stored image, so
-  doing that per row made a bulk load quadratic in the table; `INSERT ... SELECT`
-  of N rows is now linear. Measured on a 20 000-row index, a row inserted as part
-  of a 100-row statement went from 25.5 ms to 0.61 ms — amortization rather than
-  elimination, so a larger statement is cheaper per row and a batch of one is no
-  batch at all.
+- **The index is now stored in Postgres pages and updated in place. The on-disk
+  format is version 4: an index built by an earlier build must be rebuilt with
+  `REINDEX`,** and reading one reports the format it was written in and names
+  `REINDEX` rather than misreading it. No released version wrote an older format.
 
-  **A single-row `INSERT` is no faster.** It is its own transaction, so it has
-  nothing to batch with and rewrites the whole image exactly as before. Not
-  rewriting the image per row needs the paged storage this format is a
-  placeholder for.
+  The graph lives in the index relation as ordinary pages — a metapage, one
+  element tuple per row holding its heap pointer, attribute values and vector,
+  and one neighbor list per node per layer — laid out as
+  [`docs/STORAGE.md`](docs/STORAGE.md) specifies. What changes for a user:
 
-  Consequences worth knowing. A transaction's own rows are visible to it before
-  it commits, as before, but they reach the index relation no earlier than the
-  first of: a query against that index, a parallel plan, a write to a second
-  brindle index, or the end of the transaction (see below) — so a crash before
-  any of those leaves the index as it was, which is what rolling that
-  transaction back means anyway. A transaction
-  that ends with `PREPARE TRANSACTION` writes them at the prepare rather than at
-  `COMMIT PREPARED`; a `ROLLBACK PREPARED` after that does **not** take them back
-  out, though heap visibility keeps them from being returned. Savepoints do not
-  force a write-back, and `ROLLBACK TO` undoes the rows *still staged* when it
-  runs — but **anything already written back cannot be taken out again**, and a
-  write-back can happen inside a savepoint: a query against that index, a
-  statement that plans a parallel scan, or a write to a second brindle index all
-  force one. Rows rolled back after that stay in the index as entries pointing at
-  dead heap tuples. They return no wrong answers — heap visibility drops them and
-  the next `VACUUM` tombstones them — but until then they are bloat, and a
-  `plpgsql` loop with an `EXCEPTION` handler keeps its batching only if it does
-  not read the index it is writing. **A table with two brindle indexes gets no
-  batching at all** — only one index's rows are staged at a time, so writes to a
-  second flush the first.
+  - **Scans read pages through the shared buffer cache.** Nothing is decoded or
+    held per backend, so there is no cold first query and no per-connection copy
+    of the index; a server with many connections holds the index once.
+    `brindle.cache_max_mb` is gone with the cache it bounded.
+  - **An `INSERT` adds its row in place**: O(m · log n) page reads and a handful
+    of page writes, each its own WAL record, instead of rewriting the stored
+    graph. A single-row `INSERT` no longer costs O(index) in CPU or WAL.
+  - **Inserts reach the index immediately**, as in any Postgres index. There is
+    no longer a per-transaction staging buffer, write-back, or `ExecutorStart`
+    hook, so none of their caveats apply: a parallel worker, another session and
+    the inserting transaction all read the same pages. A rolled-back insert
+    leaves an entry pointing at a dead heap tuple; heap visibility keeps it from
+    being returned and `VACUUM` tombstones it, the ordinary index behavior.
+  - **`VACUUM` tombstones in place** — one flag per dead row, one WAL record per
+    page that changed — rather than rewriting the index.
+  - **Crash safety is per change.** Each page change is WAL-logged on its own,
+    in an order that leaves a valid, queryable index after a crash at any point;
+    the worst case is a node with fewer edges than intended.
+  - Filterable attribute values are stored with each row, and rows with no
+    vector are kept on the index's own pages, so both survive a restart.
 
-  A `TRUNCATE` or `REINDEX` in the same transaction sets aside whatever that
-  transaction had staged for the index rather than writing it over the rebuild.
-  Set aside, not discarded: a rebuild inside a subtransaction that later aborts
-  is undone, relfilenode and all, and the staged rows belong to the state that
-  comes back. They are handed back if that happens and dropped once the rebuild
-  is known to stand.
-
-  One consequence of writing at the end rather than per row: a conflict between
-  two transactions is reported by the one that commits second, at its `COMMIT`,
-  rather than by the statement that caused it. Two sessions inserting different
-  vector dimensions into the same empty index is the reachable case.
-
-  **Querying a brindle index inside a transaction that has written to it forces
-  the write-back early**, and the batching restarts from there. Staged rows are
-  backend-local, so rather than lending them to a scan they are written first —
-  and because a parallel worker is a separate process that could not see them
-  either way, **any statement that runs a parallel plan also forces the
-  write-back**, whether or not it touches a brindle index. A transaction that
-  alternates `INSERT` and `SELECT` on the same index therefore gets no batching —
-  it pays what it paid before — while one that writes and then reads pays one
-  extra write-back. Bulk loads, which do not query what they are filling and plan
-  no parallel statements, are unaffected.
-
-  This installs an `ExecutorStart_hook`. It chains to any hook already present,
-  so other extensions are unaffected, and it does nothing unless the statement
-  needs parallel mode and this transaction has rows staged. `EXPLAIN` without
-  `ANALYZE` is excluded, so planning a query stays free of side effects. Note
-  that a session running with `debug_parallel_query = on` — which some test
-  suites set globally — makes *every* parallel-safe statement force the
-  write-back, and so gets no batching at all.
-
-  While a transaction is staging rows it holds a decoded copy of the index, and
-  that copy is **not bounded by `brindle.cache_max_mb`** — it exists even when
-  that is zero. A write-back that has to replay onto another backend's newer
-  image holds two decoded copies plus the encoded blob at its peak. A `TRUNCATE`
-  or `REINDEX` also sets the staged graph aside until the rebuild's fate is
-  known, so a transaction that rebuilds under several open savepoints can hold
-  one decoded graph per savepoint depth — bounded by that depth, not unbounded,
-  and released when the transaction ends.
-  A large bulk load into a wide-vector index can therefore hold a
-  substantial amount of memory for the length of the transaction. Splitting such
-  a load into several transactions bounds it, at the cost of one write-back each.
-- A backend now keeps one decoded copy of an index in memory and reuses it
-  across scans, instead of reading and decoding the whole index for every query.
-  On a 100k × 128 index that takes a query from ~58 ms to ~0.3 ms. The first
-  scan in a backend still pays the full cost, as does the first after any write
-  invalidates the copy, so a connection that issues one query and disconnects
-  sees no benefit.
-- **The on-disk page layout is now version 3, and an index written by an earlier
-  build must be rebuilt with `REINDEX`.** (Distinct from the graph codec version
-  named below — they are separate numbers in separate headers, which is worth
-  knowing when reading an error message.) The metapage carries a generation
-  counter, which is how a backend tells whether the copy it holds is still the
-  index — including when another connection wrote to it, which Postgres does not
-  otherwise announce; and the image carries the rows that have no vector, for the
-  reason in the completeness fix above. Reading an older index reports the format
-  it was written in and names `REINDEX`.
-- The stored graph codec now carries each row's filterable attribute values
-  (codec version 2). Codec version 1 payloads are rejected rather than read as
-  attribute-free, because that would let a filtered scan silently return no rows
-  instead of failing; an index built by an earlier development build must be
-  rebuilt with `REINDEX`. No released version wrote the old format.
-
-### Added
-
-- `brindle.cache_max_mb` (default 256) bounds the decoded index copies a backend
-  keeps. The copy is **per backend**, not shared between connections, so the
-  real cost is this ceiling times the number of connections that touch an index
-  — measured at about 887 bytes per node at 128 dimensions, so a 100k index is
-  roughly 89 MB of graph and rather more resident. Zero disables the cache, and
-  an index that does not fit is decoded per scan as before.
+  Two limits come with every row and neighbor list fitting one page, the same
+  trade pgvector makes: **at most 2000 dimensions can be indexed** (fewer with
+  attribute columns — each takes 16 bytes, so eight cost 32 dimensions;
+  `CREATE INDEX` and `INSERT` refuse a wider vector with an error naming its
+  width and the limit, whatever level the row would have drawn), and
+  **`2 · m · gamma` may be at most 1024**, down from 2048.
 
 ### Known limitations
 
 - A scan returns at most `brindle.ef_search` rows, so a larger `LIMIT` — or an
   `ORDER BY` with none — comes back short. Raise the setting to see further. The
   ceiling is what makes the ordering guarantee hold.
-- The decoded-index cache is per backend and unshared, so a server with many
-  connections against a large index holds many copies of it. Lowering
-  `brindle.cache_max_mb` bounds each backend; nothing bounds the total. Paged
-  storage would put one copy in the shared buffer cache for the whole server.
-- Every `INSERT` or `UPDATE` of an indexed row rewrites the whole stored graph,
-  so write cost grows with index size. Writes are correct and immediately
-  searchable, but a bulk load is still far faster as `COPY` followed by
+- Writes to one index are serialized: concurrent `INSERT`s into the same
+  indexed table queue behind each other for the length of each row's insert.
+  Reads are never blocked. A bulk load is still far faster as `COPY` followed by
   `CREATE INDEX` than as inserts into an existing index.
+- `VACUUM` tombstones deleted rows but does not reclaim their space, so an index
+  under heavy churn grows until it is rebuilt with `REINDEX`.
 - Filter-aware search exists in the index core but has no SQL surface yet: a
   `WHERE` clause alongside `ORDER BY embedding <-> $1` is applied by the
   executor after the index has already spent its candidate budget.

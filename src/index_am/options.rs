@@ -52,7 +52,11 @@ const MAX_M: i32 = 128;
 /// asks for 262144 neighbors per node, which no build survives. Rejecting the
 /// combination up front turns an out-of-memory CREATE INDEX into an error
 /// naming the two knobs responsible.
-const MAX_LAYER0_DEGREE: f64 = 2048.0;
+///
+/// The ceiling itself is where a node's layer-0 neighbor list stops fitting one
+/// index page (docs/STORAGE.md §5): a list never spans pages, which is what keeps
+/// an edge update a single-page change.
+const MAX_LAYER0_DEGREE: f64 = super::page::MAX_LAYER0_DEGREE as f64;
 
 /// The build pool must hold at least a handful of candidates to choose from.
 /// `Hnsw::new` raises a value below the graph's degree cap to that floor, so a

@@ -2,27 +2,20 @@
 //!
 //! Boundary layer only — it adapts the Postgres AM callback ABI to the pure
 //! [`brindle_core::hnsw`] core. `ambuild` scans the heap into an in-memory graph
-//! and persists it through [`storage`] using the build parameters [`options`]
-//! parses from the index's `WITH (...)` clause, `aminsert` extends that stored
-//! graph a tuple at a time, and `ambulkdelete` tombstones what VACUUM reclaims;
-//! [`scan`] answers `ORDER BY` distance queries from it. The metric a build
+//! using the build parameters [`options`] parses from the index's `WITH (...)`
+//! clause and lays it out onto index pages through [`paged`], `aminsert` adds a
+//! node to those pages in place, and `ambulkdelete` tombstones what VACUUM
+//! reclaims; [`scan`] answers `ORDER BY` distance queries by searching the pages
+//! through the buffer cache. The on-disk format is `docs/STORAGE.md`. The metric a build
 //! ranks by and the type its column holds both come from the index's operator
 //! class — see [`opclass`].
 
 pub mod attrs;
 pub mod opclass;
 pub mod options;
-// The durable paged byte format (docs/STORAGE.md §3). Its codecs are not yet
-// referenced — the buffer-backed GraphStore that uses them lands in the next
-// change — so the whole module is allowed to be dead until then.
-#[allow(dead_code)]
 pub mod page;
-// Buffer-manager layer over `page`'s codecs (docs/STORAGE.md §6-§7). Not yet
-// wired into ambuild/scan/aminsert, so allowed to be dead until that port.
-#[allow(dead_code)]
 pub mod paged;
 pub mod scan;
-pub mod storage;
 
 use core::ffi::c_void;
 
@@ -30,12 +23,14 @@ use pgrx::itemptr::item_pointer_get_both;
 use pgrx::prelude::*;
 use pgrx::{pg_guard, pg_sys, Array, FromDatum, PgBox};
 
-use brindle_core::hnsw::{Hnsw, HnswParams};
+use brindle_core::filter::AttrValue;
+use brindle_core::hnsw::{insert_into, Hnsw, HnswParams};
 
 use crate::pg_vector;
 use opclass::VectorKind;
 use options::build_params;
-use storage::TidPair;
+use page::{TidPair, UnrankableRow};
+use paged::{PagedStore, StoreError};
 
 /// Handler returning the filled `IndexAmRoutine`; referenced by
 /// `CREATE ACCESS METHOD brindle`.
@@ -130,7 +125,7 @@ struct BuildState {
     /// Rows with attributes but no vector. They cannot go in the graph, and the
     /// index is not partial, so dropping them would make an unordered scan
     /// return fewer rows than a sequential scan of the same query.
-    unrankable: Vec<storage::UnrankableRow>,
+    unrankable: Vec<UnrankableRow>,
     kind: VectorKind,
 }
 
@@ -199,6 +194,12 @@ unsafe extern "C-unwind" fn build_callback(
     // ItemPointerData for the duration of this call.
     let vector = f32_vec_from_datum(state.kind, *values);
     let row = attrs::row_from_datums(index, values, isnull);
+    // Refused here rather than after the graph is built: a vector wider than a
+    // page holds can never be laid out, so building around it would only waste
+    // the build.
+    if let Err(e) = paged::check_indexable(vector.len(), row.len()) {
+        error!("brindle: {e}");
+    }
     match state.hnsw.insert_with_attrs(vector, row) {
         Ok(_) => state.heap_tids.push(item_pointer_get_both(*tid)),
         Err(e) => error!("brindle: {e}"),
@@ -211,19 +212,6 @@ unsafe extern "C-unwind" fn ambuild(
     index: pg_sys::Relation,
     index_info: *mut pg_sys::IndexInfo,
 ) -> *mut pg_sys::IndexBuildResult {
-    // A rebuild supersedes anything this transaction had staged for the index.
-    // TRUNCATE has emptied the heap those rows point at, and a REINDEX here
-    // builds from a heap that already contains them — writing them afterwards
-    // would corrupt the index or duplicate its entries. This is also the only
-    // place that can tell a rebuild from a plain relfilenode change: a
-    // tablespace move never reaches here.
-    //
-    // Set aside rather than dropped, because a rebuild is not necessarily final:
-    // a TRUNCATE or REINDEX inside a subtransaction that aborts is undone, and
-    // the staged rows belong to the state that comes back. See
-    // [`storage::forget_pending`].
-    storage::forget_pending(index);
-
     let mut state = BuildState {
         hnsw: Hnsw::new(build_params(index)),
         heap_tids: Vec::new(),
@@ -249,10 +237,17 @@ unsafe extern "C-unwind" fn ambuild(
     // count for a non-partial index -- so counting only graph nodes would make
     // the number flip depending on which ran last.
     let index_tuples = (state.heap_tids.len() + state.unrankable.len()) as f64;
-    let blob = storage::encode_index(&state.hnsw, &state.heap_tids, &state.unrankable);
     // SAFETY: CREATE INDEX/REINDEX hands ambuild a freshly created, exclusively
-    // locked relfilenode, so the main fork is empty as write_index_blob requires.
-    storage::write_index_blob(index, &blob, pg_sys::ForkNumber::MAIN_FORKNUM);
+    // locked relfilenode, so the main fork is empty as `build` requires.
+    if let Err(e) = paged::build(
+        index,
+        pg_sys::ForkNumber::MAIN_FORKNUM,
+        &state.hnsw,
+        &state.heap_tids,
+        &state.unrankable,
+    ) {
+        error!("brindle: {e}");
+    }
 
     // SAFETY: alloc0 pallocs a zeroed IndexBuildResult in the caller's memory
     // context, which owns it from here on.
@@ -264,46 +259,47 @@ unsafe extern "C-unwind" fn ambuild(
 
 #[pg_guard]
 unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
-    // As in `ambuild`: whatever was staged is superseded by the empty image.
-    storage::forget_pending(index);
-
-    // The init fork of an unlogged index: an empty graph, so the index is
-    // valid (and empty) after a crash resets the main fork from it.
+    // The init fork of an unlogged index: a metapage and no graph, so the index
+    // is valid (and empty) after a crash resets the main fork from it.
     let hnsw = Hnsw::new(build_params(index));
-    let blob = storage::encode_index(&hnsw, &[], &[]);
     // SAFETY: Postgres calls ambuildempty right after creating the (empty)
-    // init fork of the exclusively locked new index, as write_index_blob
-    // requires.
-    storage::write_index_blob(index, &blob, pg_sys::ForkNumber::INIT_FORKNUM);
+    // init fork of the exclusively locked new index, as `build` requires.
+    if let Err(e) = paged::build(index, pg_sys::ForkNumber::INIT_FORKNUM, &hnsw, &[], &[]) {
+        error!("brindle: {e}");
+    }
 }
 
-/// Add one heap tuple to the persisted graph, returning whether it was indexed.
+/// Add one node to the paged graph: the core's insert, run over the pages, with
+/// the metapage written back last (docs/STORAGE.md §7.2).
 ///
-/// The row is inserted into a graph held for the transaction and written back
-/// once, at the end, rather than per row. Graph quality is exactly a rebuild's
-/// either way — the point of doing it this way — but the stored format has no
-/// way to add a node without rewriting the whole image, so a per-row write back
-/// makes a bulk load quadratic in both bytes written and WAL. Staging pays that
-/// image rewrite once per transaction instead of once per row.
+/// # Safety
+/// `index` is open and writable, and the caller holds the writer lock.
+unsafe fn insert_node(
+    index: pg_sys::Relation,
+    vector: &[f32],
+    row: &[AttrValue],
+    heap_tid: TidPair,
+) -> Result<(), StoreError> {
+    let mut store = PagedStore::open(index)?;
+    insert_into(&mut store, vector, row, heap_tid)?;
+    store.finish()?;
+    Ok(())
+}
+
+/// Add one heap tuple to the index, returning whether it was indexed.
 ///
-/// What that does *not* buy is a cheaper single-row `INSERT`: it is its own
-/// transaction, so it still writes the whole image, and the cost is the same
-/// O(index) it always was. Only a multi-row transaction gains, and the O(index)
-/// per *transaction* remains — it goes when the stored format does, not before.
+/// The node is written straight into the index pages — its neighbor chunks, its
+/// element tuple, its own edges, then the back-edges that make it reachable and
+/// finally the metapage — each change its own WAL record, in the order that
+/// leaves a valid index after a crash at any point (docs/STORAGE.md §7.2, I5).
+/// The cost is O(m · log n) page reads and a handful of page writes, not a
+/// rewrite of the index.
 ///
-/// Nothing is locked while a row is staged. Two transactions can therefore each
-/// stage against the same starting image, and the second to commit would
-/// otherwise write an image with no trace of the first; [`storage::flush_locked`]
-/// is what closes that, by taking the lock at write-back and replaying the
-/// staged rows onto the current image whenever the generation has moved under
-/// it. A scan does not read staged state at all: it is written back first, by
-/// [`storage::flush_pending_for`] for a scan in this backend and by
-/// [`storage::flush_before_parallel_plan`] for one that will run in a parallel
-/// worker — a separate process, which could not see staged rows however they
-/// were handed around here.
-///
-/// TODO: append the new node and its edges to the stored graph in place rather
-/// than rewriting the whole image.
+/// Writers are serialized by a heavyweight lock held for the insert; scans take
+/// no lock and may see the node before its back-edges are all in, which an
+/// approximate index is entitled to (§8). An insert whose transaction aborts
+/// leaves its node in place, exactly as any Postgres index does: the heap tuple
+/// it names is invisible, and VACUUM tombstones it in due course.
 // Signature fixed by the index AM ABI.
 #[allow(clippy::too_many_arguments)]
 #[pg_guard]
@@ -318,27 +314,47 @@ unsafe extern "C-unwind" fn aminsert(
     _index_info: *mut pg_sys::IndexInfo,
 ) -> bool {
     // A NULL vector has nothing to place in the graph, but the row still exists
-    // and this index is not partial, so it is staged for the side table rather
-    // than dropped — see `storage::UnrankableRow`.
+    // and this index is not partial, so it is kept beside the graph rather than
+    // dropped — see `page::UnrankableRow`.
     //
     // SAFETY: values[0]/isnull[0] is the vector — key column 1 — and any further
-    // key columns are filterable attributes, read below.
+    // key columns are filterable attributes. `index` is the open index relation
+    // Postgres locked for this insert.
+    let row = attrs::row_from_datums(index, values, isnull);
     let vector = if *isnull {
         None
     } else {
         // The column's type decides how the datum is read, exactly as it does
         // for a build — reading a vector as an array would reinterpret its
         // header.
-        Some(f32_vec_from_datum(opclass::index_kind(index), *values))
+        let v = f32_vec_from_datum(opclass::index_kind(index), *values);
+        if let Err(e) = paged::check_indexable(v.len(), row.len()) {
+            error!("brindle: {e}");
+        }
+        Some(v)
     };
 
-    // SAFETY: `index` is the open index relation Postgres locked for this
-    // insert, and `heap_tid` points at the ItemPointerData of the tuple being
-    // inserted, valid for this call. Staging takes no lock and writes no page;
-    // an error below unwinds to abort, which discards the staged rows along
-    // with everything else the transaction was holding.
-    let row = attrs::row_from_datums(index, values, isnull);
-    storage::pending_insert(index, vector, row, item_pointer_get_both(*heap_tid));
+    // SAFETY: `heap_tid` points at the ItemPointerData of the tuple being
+    // inserted, valid for this call. The writer lock is released by transaction
+    // abort if anything below raises.
+    let tid = item_pointer_get_both(*heap_tid);
+    pg_sys::LockPage(
+        index,
+        paged::WRITER_LOCK_BLOCK,
+        pg_sys::ExclusiveLock as i32,
+    );
+    let result = match &vector {
+        Some(v) => insert_node(index, v, &row, tid),
+        None => paged::insert_unrankable(index, tid, &row),
+    };
+    pg_sys::UnlockPage(
+        index,
+        paged::WRITER_LOCK_BLOCK,
+        pg_sys::ExclusiveLock as i32,
+    );
+    if let Err(e) = result {
+        error!("brindle: {e}");
+    }
     true
 }
 
@@ -351,13 +367,12 @@ unsafe extern "C-unwind" fn aminsert(
 /// traffic through the graph but are never returned, which is exactly the
 /// guarantee needed here.
 ///
-/// Cost is the same load-modify-store as `aminsert`, once per batch of dead
-/// tuples rather than once per tuple.
+/// One sweep of the element pages, flipping one flag bit per dead row and
+/// logging one WAL record per page that changed (docs/STORAGE.md §7.3).
 ///
-/// TODO: reclaim the space too — tombstones keep their slot in the graph and
-/// their heap pointer in the table forever, so a table churned enough grows the
-/// index without bound. Compaction has to renumber node ids and the pointer
-/// table with them.
+/// TODO: reclaim the space too — tombstones keep their slot and their edges
+/// forever, so a table churned enough grows the index without bound. The layout
+/// supports compaction (free-list link, `free_head`); nothing produces it yet.
 #[pg_guard]
 unsafe extern "C-unwind" fn ambulkdelete(
     info: *mut pg_sys::IndexVacuumInfo,
@@ -368,51 +383,31 @@ unsafe extern "C-unwind" fn ambulkdelete(
     let Some(is_dead) = callback else {
         return stats;
     };
-    // SAFETY: VACUUM passes a live IndexVacuumInfo naming the open index.
-    let index = (*info).index;
+    // SAFETY: VACUUM passes a live IndexVacuumInfo naming the open index and
+    // the buffer access strategy (possibly null) it wants reads to use.
+    let (index, strategy) = ((*info).index, (*info).strategy);
 
     pg_sys::LockPage(
         index,
-        storage::IMAGE_LOCK_BLOCK,
+        paged::WRITER_LOCK_BLOCK,
         pg_sys::ExclusiveLock as i32,
     );
-    let (mut hnsw, tids, mut unrankable) = storage::load_index(index);
-
-    let tombstoned_before = hnsw.deleted_count();
-    let unrankable_before = unrankable.len();
-    for (id, &(block, offset)) in tids.iter().enumerate() {
+    let counts = paged::bulk_delete(index, strategy, |(block, offset)| {
         let mut tid = pg_sys::ItemPointerData::default();
         pg_sys::ItemPointerSet(&mut tid, block, offset);
         // SAFETY: VACUUM's own callback, given its own state and a tuple id
         // that lives for the call.
-        if is_dead(&mut tid, callback_state) {
-            if let Err(e) = hnsw.delete(id) {
-                error!("brindle: {e}");
-            }
-        }
-    }
-
-    // The same question for the rows that never entered the graph. They have no
-    // node to tombstone, so they are dropped outright — nothing refers to them
-    // by position.
-    unrankable.retain(|&((block, offset), _)| {
-        let mut tid = pg_sys::ItemPointerData::default();
-        pg_sys::ItemPointerSet(&mut tid, block, offset);
-        // SAFETY: as above — VACUUM's own callback and state, and a tuple id
-        // that lives for the call.
-        !is_dead(&mut tid, callback_state)
+        is_dead(&mut tid, callback_state)
     });
-
-    let removed = hnsw.deleted_count() - tombstoned_before;
-    let unrankable_removed = unrankable_before - unrankable.len();
-    if removed > 0 || unrankable_removed > 0 {
-        storage::rewrite_index_blob(index, &storage::encode_index(&hnsw, &tids, &unrankable));
-    }
     pg_sys::UnlockPage(
         index,
-        storage::IMAGE_LOCK_BLOCK,
+        paged::WRITER_LOCK_BLOCK,
         pg_sys::ExclusiveLock as i32,
     );
+    let counts = match counts {
+        Ok(c) => c,
+        Err(e) => error!("brindle: {e}"),
+    };
 
     // VACUUM either hands us the result of an earlier pass to accumulate into,
     // or NULL on the first pass, in which case allocating it is the AM's job.
@@ -424,9 +419,10 @@ unsafe extern "C-unwind" fn ambulkdelete(
     }
     result.num_pages =
         pg_sys::RelationGetNumberOfBlocksInFork(index, pg_sys::ForkNumber::MAIN_FORKNUM);
-    // Both counts span the whole index, for the reason in `ambuild`.
-    result.num_index_tuples = (hnsw.live_len() + unrankable.len()) as f64;
-    result.tuples_removed += (removed + unrankable_removed) as f64;
+    // Both counts span the whole index — graph nodes and rows with no vector —
+    // for the reason in `ambuild`.
+    result.num_index_tuples = counts.live as f64;
+    result.tuples_removed += counts.removed as f64;
     result.into_pg()
 }
 
@@ -550,7 +546,7 @@ unsafe extern "C-unwind" fn amcostestimate(
     // ceiling on the *rows* a scan yields, which this estimate does not model at
     // all: selectivity stays 1.0, so a scan returning `ef_search` rows is costed
     // as returning every matching one, and plans above it are sized off that
-    // number. The graph load, still rebuilt once per scan, is missing too.
+    // number.
     let m = HnswParams::default().m.max(2) as f64;
     let tuples = (*(*path).indexinfo).tuples.max(1.0);
     let entry_level = (tuples.ln() / m.ln()).floor().max(0.0);
@@ -590,7 +586,8 @@ mod tests {
     use brindle_core::hnsw::{Hnsw, HnswParams};
     use brindle_core::vector::Metric;
 
-    use crate::index_am::storage::{self, TidPair};
+    use crate::index_am::page::{TidPair, UnrankableRow};
+    use crate::index_am::paged::inspect::{self, Persisted};
 
     /// The deterministic 4-dim vector the SQL fixtures build for row `i`.
     fn fixture_vector(i: i64) -> Vec<f32> {
@@ -638,7 +635,7 @@ mod tests {
 
     /// The graph's own nearest neighbor for `query`, with a candidate budget
     /// wide enough that a miss means a broken graph rather than an unlucky walk.
-    fn nearest(hnsw: &Hnsw, query: &[f32]) -> (f32, usize) {
+    fn nearest(hnsw: &Persisted, query: &[f32]) -> (f32, usize) {
         hnsw.search(query, 1, 128)
             .expect("search")
             .first()
@@ -646,18 +643,11 @@ mod tests {
             .expect("a non-empty graph returns a neighbor")
     }
 
-    /// The persisted graph and heap-pointer table of an index, read back the
-    /// way every future reader will read them.
-    fn load_persisted(index: &str) -> (Hnsw, Vec<TidPair>, Vec<storage::UnrankableRow>) {
-        // Inserts are applied to a graph held for the transaction and written
-        // back when it ends, so reading the stored image means ending that
-        // deferral first. Doing it here puts the flush under test rather than
-        // leaving it to a commit no `#[pg_test]` ever performs.
-        storage::flush_pending();
-        // SAFETY: the index exists; PgRelation holds AccessShare on it for the
-        // duration of the read.
-        let relation = unsafe { PgRelation::open_with_name(index) }.expect("open index");
-        unsafe { storage::load_index(relation.as_ptr()) }
+    /// The persisted graph of an index, the heap pointer of each node, and the
+    /// rows it holds with no vector — read off its pages, and searched through
+    /// the same paged path a scan uses.
+    fn load_persisted(index: &str) -> (Persisted, Vec<TidPair>, Vec<UnrankableRow>) {
+        inspect::read(index)
     }
 
     /// The `id` of the row a stored heap pointer addresses.
@@ -671,9 +661,6 @@ mod tests {
     }
 
     fn index_pages(index: &str) -> i64 {
-        // As in `load_persisted`: the stored image only grows when the
-        // transaction's pending writes are flushed.
-        storage::flush_pending();
         Spi::get_one::<i64>(&format!(
             "SELECT pg_relation_size('{index}') / current_setting('block_size')::bigint"
         ))
@@ -691,60 +678,16 @@ mod tests {
     }
 
     #[pg_test]
-    fn reads_a_shrunken_image_without_running_into_the_old_tail() {
-        // The writer re-initializes leftover pages instead of truncating, so a
-        // rewrite that shrinks the payload leaves the relation the same size
-        // with stale pages past the new end. This checks the reader stops where
-        // the metapage says the payload does, rather than reading on into them.
-        //
-        // It does *not* cover the reader's skip-an-empty-page branch: `left`
-        // halts the read before the tail, so that branch stays unreachable
-        // while the metapage length is trusted. Verified by breaking the branch
-        // and watching this test still pass — it is a bound behind a bound, not
-        // a tested path.
-        //
-        // Nothing reaches a shrunken image from SQL yet — tombstones keep their
-        // slot, so bulk delete does not shrink it, and reclaiming them is not
-        // wired to a vacuum entry point. Hence the direct rewrite.
-        create_fixture("t_tail", 400);
-        Spi::run("CREATE INDEX t_tail_idx ON t_tail USING brindle (embedding)")
-            .expect("create index");
-        let before = index_pages("t_tail_idx");
-        assert!(before > 3, "fixture must span several pages, got {before}");
-
-        // SAFETY: the index exists and PgRelation keeps it open across both
-        // calls; the blob is a well-formed encoding of the graph beside it.
-        let (restored, tids, _) = unsafe {
-            let relation = PgRelation::open_with_name("t_tail_idx").expect("open index");
-            let mut small = Hnsw::new(HnswParams::default());
-            for i in 0..5u32 {
-                small
-                    .insert(vec![i as f32, (i + 1) as f32])
-                    .expect("insert");
-            }
-            let small_tids: Vec<TidPair> = (0..5).map(|i| (0u32, i as u16 + 1)).collect();
-            storage::rewrite_index_blob(
-                relation.as_ptr(),
-                &storage::encode_index(&small, &small_tids, &[]),
-            );
-            storage::load_index(relation.as_ptr())
-        };
-
-        assert_eq!(
-            index_pages("t_tail_idx"),
-            before,
-            "the relation keeps its pages; only the payload shrinks"
-        );
-        assert_eq!(restored.len(), 5, "read back across the emptied tail");
-        assert_eq!(tids.len(), 5);
-    }
-
-    #[pg_test]
     fn create_index_on_empty_table() {
         Spi::run("CREATE TABLE t_empty (id int, embedding real[])").expect("create");
         Spi::run("CREATE INDEX t_empty_idx ON t_empty USING brindle (embedding)")
             .expect("create index");
-        assert!(index_pages("t_empty_idx") >= 2);
+        // The metapage alone: no element or neighbor page until a row arrives.
+        assert_eq!(index_pages("t_empty_idx"), 1);
+        let (hnsw, tids, unrankable) = load_persisted("t_empty_idx");
+        assert_eq!(hnsw.len(), 0);
+        assert_eq!(hnsw.dim(), 0, "no vector has fixed the dimension yet");
+        assert!(tids.is_empty() && unrankable.is_empty());
     }
 
     #[pg_test]
@@ -767,9 +710,7 @@ mod tests {
             .expect("insert nulls");
         Spi::run("CREATE INDEX t_rt_idx ON t_rt USING brindle (embedding)").expect("create index");
 
-        // SAFETY: freshly created index; AccessShare via PgRelation keeps it open.
-        let index = unsafe { PgRelation::open_with_name("t_rt_idx") }.expect("open index");
-        let (restored, tids, unrankable) = unsafe { storage::load_index(index.as_ptr()) };
+        let (restored, tids, unrankable) = load_persisted("t_rt_idx");
 
         assert_eq!(
             unrankable.len(),
@@ -785,7 +726,8 @@ mod tests {
         assert!(tids.iter().all(|&(_, off)| off >= 1));
 
         // The persisted graph must behave exactly like an in-memory build over
-        // the same vectors in heap order.
+        // the same vectors in heap order — the layout changes where bytes live,
+        // never which node is nearest (docs/STORAGE.md I10).
         let mut local = Hnsw::new(HnswParams::default());
         for i in 1..=100 {
             local.insert(fixture_vector(i)).expect("insert");
@@ -978,15 +920,13 @@ mod tests {
 
     /// Build an index over the shared fixture and read back the parameters the
     /// persisted graph was actually built with.
-    fn build_with(table: &str, index: &str, with_clause: &str) -> Hnsw {
+    fn build_with(table: &str, index: &str, with_clause: &str) -> Persisted {
         create_fixture(table, 60);
         Spi::run(&format!(
             "CREATE INDEX {index} ON {table} USING brindle (embedding) {with_clause}"
         ))
         .expect("create index");
-        // SAFETY: freshly created index; AccessShare via PgRelation keeps it open.
-        let rel = unsafe { PgRelation::open_with_name(index) }.expect("open index");
-        unsafe { storage::load_index(rel.as_ptr()) }.0
+        load_persisted(index).0
     }
 
     #[pg_test]
@@ -997,9 +937,9 @@ mod tests {
         assert_eq!(small.m(), 8);
         assert_eq!(large.m(), 32);
         // A denser graph is a bigger graph: the degree caps scale with m, so
-        // the serialized link table must grow with it.
+        // the stored neighbor lists must grow with it.
         assert!(
-            large.to_bytes().len() > small.to_bytes().len(),
+            large.edges() > small.edges(),
             "m = 32 should produce more links than m = 8"
         );
     }
@@ -1059,9 +999,7 @@ mod tests {
         Spi::run("CREATE INDEX t_toast_build_idx ON t_toast_build USING brindle (embedding)")
             .expect("create index");
 
-        // SAFETY: freshly created index; AccessShare via PgRelation keeps it open.
-        let index = unsafe { PgRelation::open_with_name("t_toast_build_idx") }.expect("open");
-        let (graph, tids, _) = unsafe { storage::load_index(index.as_ptr()) };
+        let (graph, tids, _) = load_persisted("t_toast_build_idx");
         assert_eq!(graph.len() as i64, ROWS);
         assert_eq!(tids.len() as i64, ROWS);
 
@@ -1107,7 +1045,7 @@ mod tests {
 
     /// Build an index over the metric fixture and return the graph Postgres
     /// persisted for it. `opclass` is empty to take the column's default.
-    fn build_metric_fixture(table: &str, opclass: &str) -> Hnsw {
+    fn build_metric_fixture(table: &str, opclass: &str) -> Persisted {
         Spi::run(&format!(
             "CREATE TABLE {table} (id int, embedding brindle_vector)"
         ))
@@ -1124,10 +1062,7 @@ mod tests {
         ))
         .expect("create index");
 
-        // SAFETY: freshly created index; AccessShare via PgRelation keeps it open.
-        let index = unsafe { PgRelation::open_with_name(&format!("{table}_idx")) }.expect("open");
-        let (graph, _tids, _) = unsafe { storage::load_index(index.as_ptr()) };
-        graph
+        load_persisted(&format!("{table}_idx")).0
     }
 
     /// The same graph built in process, so any difference in results is the
@@ -1228,10 +1163,7 @@ mod tests {
         create_fixture("t_default_array", 50);
         Spi::run("CREATE INDEX t_default_array_idx ON t_default_array USING brindle (embedding)")
             .expect("create index");
-        // SAFETY: freshly created index; AccessShare via PgRelation keeps it open.
-        let index = unsafe { PgRelation::open_with_name("t_default_array_idx") }.expect("open");
-        let (graph, _tids, _) = unsafe { storage::load_index(index.as_ptr()) };
-        assert_eq!(graph.metric(), Metric::L2);
+        assert_eq!(load_persisted("t_default_array_idx").0.metric(), Metric::L2);
     }
 
     #[pg_test]
@@ -1317,9 +1249,56 @@ mod tests {
 
     #[pg_test]
     fn dense_but_bounded_combination_is_accepted() {
-        // 2 * 16 * 64 = 2048, exactly the layer-0 degree ceiling.
-        let hnsw = build_with("t_opt_edge", "t_opt_edge_idx", "WITH (m = 16, gamma = 64)");
+        // 2 * 16 * 32 = 1024, exactly the layer-0 degree ceiling: the largest
+        // neighbor list that still fits one page (docs/STORAGE.md §5).
+        let hnsw = build_with("t_opt_edge", "t_opt_edge_idx", "WITH (m = 16, gamma = 32)");
         assert_eq!(hnsw.m(), 16);
-        assert!((hnsw.gamma() - 64.0).abs() < 1e-6, "got {}", hnsw.gamma());
+        assert!((hnsw.gamma() - 32.0).abs() < 1e-6, "got {}", hnsw.gamma());
+    }
+
+    #[pg_test(error = "brindle: m = 16 with gamma = 64 would give each node up to 2048 neighbors")]
+    fn a_degree_that_would_not_fit_a_page_is_rejected() {
+        create_fixture("t_opt_page", 5);
+        Spi::run("CREATE INDEX ON t_opt_page USING brindle (embedding) WITH (m = 16, gamma = 64)")
+            .expect("create index");
+    }
+
+    #[pg_test]
+    fn a_neighbor_slot_naming_no_block_is_an_error_not_an_extension() {
+        // `InvalidBlockNumber` means "extend the relation" to the buffer
+        // manager. A damaged slot holding it must be refused, not followed — a
+        // scan holds no writer lock, so following it would grow the index
+        // unserialized, racing any insert that is extending it too.
+        create_fixture("t_bad_slot", 60);
+        Spi::run("CREATE INDEX t_bad_slot_idx ON t_bad_slot USING brindle (embedding)")
+            .expect("create index");
+        let (graph, _, _) = load_persisted("t_bad_slot_idx");
+        let pages = index_pages("t_bad_slot_idx");
+        graph.damage_entry_neighbor((u32::MAX, 1));
+        let err = graph
+            .search(&fixture_vector(1), 5, 64)
+            .expect_err("a search through a slot naming no block");
+        assert!(err.to_string().contains("invalid block"), "{err}");
+        assert_eq!(
+            index_pages("t_bad_slot_idx"),
+            pages,
+            "a reader extended the index"
+        );
+    }
+
+    #[pg_test]
+    fn a_line_pointer_running_past_its_page_is_an_error() {
+        // The buffer manager checks a page's header on read, not its line
+        // pointers. One stretched past the page must be refused rather than
+        // handed out as a slice running into the next buffer.
+        create_fixture("t_bad_lp", 60);
+        Spi::run("CREATE INDEX t_bad_lp_idx ON t_bad_lp USING brindle (embedding)")
+            .expect("create index");
+        let (graph, _, _) = load_persisted("t_bad_lp_idx");
+        graph.damage_entry_line_pointer(8000);
+        let err = graph
+            .search(&fixture_vector(1), 5, 64)
+            .expect_err("a search reading a stretched item");
+        assert!(err.to_string().contains("outside its page"), "{err}");
     }
 }

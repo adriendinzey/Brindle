@@ -1,17 +1,14 @@
 -- A two-phase committed insert must reach the index.
 --
--- Rows are staged in the backend that inserts them and written back when the
--- transaction ends. `PREPARE TRANSACTION` is an ending the deferral has to
--- notice: it fires its own event, not the ordinary pre-commit one, and the
--- session that prepared is normally gone before anyone runs COMMIT PREPARED. A
--- backend that dropped its staged rows at prepare would therefore lose them for
--- good — the heap keeps the row, the index never hears about it, and no error is
--- reported to anybody.
+-- The session that runs `PREPARE TRANSACTION` is normally gone before anyone
+-- runs `COMMIT PREPARED`, so an insert has to be in the index pages by the
+-- prepare, not held by the backend that made it. Anything that deferred index
+-- writes to the end of the transaction would lose the row here for good — the
+-- heap keeps it, the index never hears about it, and no error is reported.
 --
 -- Needs three sessions and a real commit, so it cannot be a `#[pg_test]`. The
 -- prepared transaction is deliberately committed from a *different* connection,
--- because committing from the same one hides the bug: the staged rows are still
--- sitting in that backend and get written by the next transaction's commit.
+-- because committing from the same one would hide a row held by that backend.
 
 CREATE EXTENSION IF NOT EXISTS dblink;
 
@@ -31,8 +28,8 @@ SELECT i, ARRAY[i::real, (i + 1)::real] FROM generate_series(1, 200) i;
 CREATE INDEX tpc_idx ON tpc USING brindle (embedding);
 
 -- Prepare on one connection and leave it. dblink closes the connection when the
--- call returns, which is the point: the staged rows have to survive the backend
--- that made them.
+-- call returns, which is the point: the row has to survive the backend that
+-- inserted it.
 SELECT dblink_exec(
     'dbname=' || current_database() ||
     ' port=' || current_setting('port') ||

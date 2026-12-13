@@ -15,7 +15,12 @@ use pgrx::pg_sys;
 use brindle_core::filter::AttrValue;
 use brindle_core::vector::Metric;
 
-use super::storage::TidPair;
+/// A heap tuple's address, `(block, offset)`.
+pub type TidPair = (u32, u16);
+
+/// A row that has attributes but no vector: it is in the index (which is not
+/// partial, so Postgres believes it covers every row) but cannot be in the graph.
+pub type UnrankableRow = (TidPair, Vec<AttrValue>);
 
 /// `'BR'` — marks a page as Brindle's, the way pgvector tags its pages, so a
 /// read of the wrong relation or fork fails loudly instead of misparsing.
@@ -30,6 +35,9 @@ pub(crate) const PAGE_KIND_NEIGHBOR: u16 = 3;
 // Item kinds, stored as the first byte of each line-pointer item. Never 0.
 pub(crate) const ITEM_KIND_ELEMENT: u8 = 1;
 pub(crate) const ITEM_KIND_NEIGHBOR: u8 = 2;
+/// A row with attributes but no vector (§ 11), kept on element pages so the
+/// sweeps that already walk them (vacuum, the unordered scan) find it too.
+pub(crate) const ITEM_KIND_UNRANKABLE: u8 = 3;
 
 // Attribute-slot tags (first byte of a 16-byte slot).
 const ATTR_NULL: u8 = 0;
@@ -361,6 +369,8 @@ pub(crate) struct ElementRef<'a> {
 }
 
 impl<'a> ElementRef<'a> {
+    /// Validate the kind byte and that the item is as long as its own header
+    /// says, so no accessor below can index past the end of a damaged item.
     pub(crate) fn new(bytes: &'a [u8]) -> Result<Self, PageError> {
         if bytes.len() < ELEMENT_HEADER_LEN {
             return Err(PageError::Truncated);
@@ -368,7 +378,11 @@ impl<'a> ElementRef<'a> {
         if bytes[0] != ITEM_KIND_ELEMENT {
             return Err(PageError::BadItemKind(bytes[0]));
         }
-        Ok(Self { bytes })
+        let e = Self { bytes };
+        if bytes.len() < element_len(e.level(), e.attr_count(), e.dim()) {
+            return Err(PageError::Truncated);
+        }
+        Ok(e)
     }
 
     #[inline]
@@ -482,6 +496,8 @@ pub(crate) struct NeighborChunkRef<'a> {
 }
 
 impl<'a> NeighborChunkRef<'a> {
+    /// Validate the kind byte, that the item holds every slot its capacity
+    /// claims, and that `count ≤ capacity` (I6).
     pub(crate) fn new(bytes: &'a [u8]) -> Result<Self, PageError> {
         if bytes.len() < NEIGHBOR_HEADER_LEN {
             return Err(PageError::Truncated);
@@ -489,7 +505,14 @@ impl<'a> NeighborChunkRef<'a> {
         if bytes[0] != ITEM_KIND_NEIGHBOR {
             return Err(PageError::BadItemKind(bytes[0]));
         }
-        Ok(Self { bytes })
+        let c = Self { bytes };
+        if bytes.len() < neighbor_chunk_len(c.capacity()) {
+            return Err(PageError::Truncated);
+        }
+        if c.count() > c.capacity() {
+            return Err(PageError::Corrupt("neighbor count exceeds capacity"));
+        }
+        Ok(c)
     }
     pub(crate) fn layer(&self) -> usize {
         u16::from_le_bytes([self.bytes[2], self.bytes[3]]) as usize
@@ -535,12 +558,185 @@ pub(crate) fn neighbor_set_entry(bytes: &mut [u8], i: usize, entry: TidPair) {
     bytes[off + 4..off + 6].copy_from_slice(&entry.1.to_le_bytes());
 }
 
+// ---- unrankable row (§ 11) -----------------------------------------------
+//
+// offset size field
+//   0     1   kind         3 = unrankable
+//   1     1   flags        bit 0: deleted — same byte and bit as an element's
+//   2     4   reserved
+//   6     2   attr_count   ┐ same offsets as an element tuple, so the shared
+//   8     4   heap_block   │ fields read the same way in either
+//  12     2   heap_offset  ┘
+//  14     2   reserved
+//  16  16·attr_count  attrs[]  same 16-byte slots as an element tuple
+
+pub(crate) const UNRANKABLE_HEADER_LEN: usize = 16;
+
+/// Byte length of an unrankable row with `attr_count` attributes.
+pub(crate) fn unrankable_len(attr_count: usize) -> usize {
+    UNRANKABLE_HEADER_LEN + ATTR_SLOT_LEN * attr_count
+}
+
+/// Serialize an unrankable row onto the end of `out`.
+pub(crate) fn write_unrankable(out: &mut Vec<u8>, heap: TidPair, attrs: &[AttrValue]) {
+    let total = unrankable_len(attrs.len());
+    let base = out.len();
+    out.resize(base + total, 0);
+    let buf = &mut out[base..base + total];
+    buf[0] = ITEM_KIND_UNRANKABLE;
+    buf[6..8].copy_from_slice(&(attrs.len() as u16).to_le_bytes());
+    buf[8..12].copy_from_slice(&heap.0.to_le_bytes());
+    buf[12..14].copy_from_slice(&heap.1.to_le_bytes());
+    let mut off = UNRANKABLE_HEADER_LEN;
+    for a in attrs {
+        write_attr_slot(&mut buf[off..off + ATTR_SLOT_LEN], a);
+        off += ATTR_SLOT_LEN;
+    }
+}
+
+/// A read view over an unrankable row.
+#[derive(Clone, Copy)]
+pub(crate) struct UnrankableRef<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> UnrankableRef<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Result<Self, PageError> {
+        if bytes.len() < UNRANKABLE_HEADER_LEN {
+            return Err(PageError::Truncated);
+        }
+        if bytes[0] != ITEM_KIND_UNRANKABLE {
+            return Err(PageError::BadItemKind(bytes[0]));
+        }
+        let r = Self { bytes };
+        if bytes.len() < unrankable_len(r.attr_count()) {
+            return Err(PageError::Truncated);
+        }
+        Ok(r)
+    }
+    pub(crate) fn is_deleted(&self) -> bool {
+        self.bytes[1] & ELEMENT_FLAG_DELETED != 0
+    }
+    pub(crate) fn attr_count(&self) -> usize {
+        u16::from_le_bytes([self.bytes[6], self.bytes[7]]) as usize
+    }
+    pub(crate) fn heap_tid(&self) -> TidPair {
+        (
+            u32::from_le_bytes([self.bytes[8], self.bytes[9], self.bytes[10], self.bytes[11]]),
+            u16::from_le_bytes([self.bytes[12], self.bytes[13]]),
+        )
+    }
+    pub(crate) fn read_attrs(&self, out: &mut Vec<AttrValue>) {
+        out.clear();
+        for i in 0..self.attr_count() {
+            let off = UNRANKABLE_HEADER_LEN + ATTR_SLOT_LEN * i;
+            out.push(read_attr_slot(&self.bytes[off..off + ATTR_SLOT_LEN]));
+        }
+    }
+}
+
+/// Set or clear the tombstone of an element tuple or an unrankable row in place
+/// — both keep it in bit 0 of byte 1 (§ 7.3).
+pub(crate) fn set_item_deleted(bytes: &mut [u8], deleted: bool) {
+    if deleted {
+        bytes[1] |= ELEMENT_FLAG_DELETED;
+    } else {
+        bytes[1] &= !ELEMENT_FLAG_DELETED;
+    }
+}
+
+// ---- build layout (§ 7.1) ------------------------------------------------
+
+/// Size of a line pointer (`ItemIdData`).
+const ITEM_ID_SIZE: usize = 4;
+
+/// Predicts the address `PageAddItem` will give each item when items are
+/// appended to freshly initialized pages in order — the build's layout pass,
+/// which has to know every address before it writes a page, because element
+/// tuples name their neighbor chunks and neighbor chunks name elements.
+///
+/// It mirrors `PageInit` (lower = header, upper = start of the special space)
+/// and `PageAddItem`'s own fit test (a line pointer plus the `MAXALIGN`ed item
+/// between them), so the prediction is exact; the write pass still checks every
+/// address against it and errors on any disagreement rather than trusting it.
+#[derive(Debug, Clone)]
+pub(crate) struct PageLayout {
+    block: u32,
+    open: bool,
+    lower: usize,
+    upper: usize,
+    offset: u16,
+}
+
+impl PageLayout {
+    /// A layout whose first page will be `first_block`.
+    pub(crate) fn new(first_block: u32) -> Self {
+        Self {
+            block: first_block,
+            open: false,
+            lower: 0,
+            upper: 0,
+            offset: 0,
+        }
+    }
+
+    /// The address an item of `len` bytes gets, opening the next page when the
+    /// current one cannot take it. `len` must already fit one page (I7).
+    pub(crate) fn place(&mut self, len: usize) -> TidPair {
+        let need = maxalign(len) + ITEM_ID_SIZE;
+        if !self.open || self.upper - self.lower < need {
+            if self.open {
+                self.block += 1;
+            }
+            self.open = true;
+            self.lower = size_of::<pg_sys::PageHeaderData>();
+            self.upper = pg_sys::BLCKSZ as usize - maxalign(SPECIAL_SIZE);
+            self.offset = 0;
+        }
+        self.lower += ITEM_ID_SIZE;
+        self.upper -= maxalign(len);
+        self.offset += 1;
+        (self.block, self.offset)
+    }
+
+    /// The last page an item was placed on, or `None` if nothing was placed.
+    pub(crate) fn last_block(&self) -> Option<u32> {
+        self.open.then_some(self.block)
+    }
+
+    /// The first block after every page this layout used.
+    pub(crate) fn end_block(&self) -> u32 {
+        if self.open {
+            self.block + 1
+        } else {
+            self.block
+        }
+    }
+}
+
 // ---- sizing and limits (§5) ----------------------------------------------
 
 /// Largest dimension count indexing accepts. The `brindle_vector` type still
 /// takes up to 16000; this cap applies to the index, where a tuple must fit one
 /// page.
 pub(crate) const MAX_INDEXABLE_DIM: usize = 2000;
+
+/// The node level a vector is checked against before it is indexed: the
+/// element must fit a page at this level, not only at the level it happens to
+/// draw. A level is drawn with `P(level ≥ L) = m^-L`, so at the smallest `m`
+/// (2) a node goes past this about once in four million and at the default
+/// (16) never in practice. Checking only the drawn level would let a width that
+/// fits level 0 but not level 1 fail one insert in `m` at random.
+///
+/// It is also the tallest level a [`MAX_INDEXABLE_DIM`] element with no
+/// attributes fits at, so reserving it costs the headline limit nothing.
+pub(crate) const LEVEL_HEADROOM: usize = 21;
+
+/// Whether a vector of `dim` dimensions with `attr_count` attributes can be
+/// indexed (§5): it fits a page at [`LEVEL_HEADROOM`].
+pub(crate) fn indexable(dim: usize, attr_count: usize) -> bool {
+    dim <= MAX_INDEXABLE_DIM && element_fits(LEVEL_HEADROOM, attr_count, dim)
+}
 
 /// Largest layer-0 degree (`2·m·γ`) a build may request. Admits `m = 128, γ = 4`
 /// and `m = 64, γ = 8` — far past any useful setting — while keeping a neighbor
@@ -758,6 +954,111 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_element_is_an_error_not_a_panic() {
+        let mut out = Vec::new();
+        write_element(
+            &mut out,
+            false,
+            1,
+            (1, 1),
+            &[(2, 2), (3, 3)],
+            &[AttrValue::Int(4)],
+            &[1.0, 2.0],
+        );
+        for cut in [ELEMENT_HEADER_LEN, out.len() - 1] {
+            assert_eq!(
+                ElementRef::new(&out[..cut]).err(),
+                Some(PageError::Truncated)
+            );
+        }
+        assert!(ElementRef::new(&out).is_ok());
+    }
+
+    #[test]
+    fn a_truncated_or_overfull_chunk_is_an_error_not_a_panic() {
+        let mut out = Vec::new();
+        write_neighbor_chunk(&mut out, 0, 3, &[(1, 1)]);
+        assert_eq!(
+            NeighborChunkRef::new(&out[..out.len() - 1]).err(),
+            Some(PageError::Truncated)
+        );
+        neighbor_set_count(&mut out, 4);
+        assert!(matches!(
+            NeighborChunkRef::new(&out),
+            Err(PageError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn unrankable_row_round_trips_and_tombstones() {
+        let attrs = [AttrValue::Float(-1.5), AttrValue::Null];
+        let mut out = Vec::new();
+        write_unrankable(&mut out, (77, 5), &attrs);
+        assert_eq!(out.len(), unrankable_len(2));
+        let r = UnrankableRef::new(&out).unwrap();
+        assert!(!r.is_deleted());
+        assert_eq!(r.heap_tid(), (77, 5));
+        let mut got = Vec::new();
+        r.read_attrs(&mut got);
+        assert_eq!(got, attrs);
+        // An unrankable row is not an element, and vice versa.
+        assert_eq!(ElementRef::new(&out).err(), Some(PageError::BadItemKind(3)));
+
+        set_item_deleted(&mut out, true);
+        assert!(UnrankableRef::new(&out).unwrap().is_deleted());
+        set_item_deleted(&mut out, false);
+        assert!(!UnrankableRef::new(&out).unwrap().is_deleted());
+        assert_eq!(
+            UnrankableRef::new(&out[..out.len() - 1]).err(),
+            Some(PageError::Truncated)
+        );
+    }
+
+    #[test]
+    fn element_tombstone_flips_in_place() {
+        let mut out = Vec::new();
+        write_element(&mut out, false, 0, (1, 1), &[(0, 0)], &[], &[1.0]);
+        set_item_deleted(&mut out, true);
+        assert!(ElementRef::new(&out).unwrap().is_deleted());
+    }
+
+    #[test]
+    fn page_layout_fills_pages_in_order() {
+        let mut l = PageLayout::new(1);
+        assert_eq!(l.last_block(), None);
+        assert_eq!(l.end_block(), 1);
+        assert_eq!(l.place(100), (1, 1));
+        assert_eq!(l.place(100), (1, 2));
+        // An item the rest of the page cannot hold opens the next one.
+        let big = max_item_len();
+        assert_eq!(l.place(big), (2, 1));
+        assert_eq!(l.place(8), (3, 1));
+        assert_eq!(l.last_block(), Some(3));
+        assert_eq!(l.end_block(), 4);
+    }
+
+    #[test]
+    fn page_layout_packs_exactly_what_a_page_holds() {
+        // A page holds `usable / (MAXALIGN(len) + line pointer)` items: the
+        // usable space is everything between the header and the special space.
+        if pg_sys::BLCKSZ != 8192 {
+            return;
+        }
+        let usable = 8192 - 24 - 8;
+        for len in [8usize, 13, 104, 392, 2000] {
+            let per_page = usable / (maxalign(len) + 4);
+            let mut l = PageLayout::new(5);
+            for i in 0..per_page {
+                assert_eq!(l.place(len), (5, i as u16 + 1), "len {len}");
+            }
+            assert_eq!(l.place(len), (6, 1), "len {len}: page should be full");
+        }
+        // The largest item fits a page on its own.
+        let mut l = PageLayout::new(0);
+        assert_eq!(l.place(max_item_len()), (0, 1));
+    }
+
+    #[test]
     fn sizing_limits_match_the_spec() {
         // On the default 8 kB build, the largest item is 8152 bytes.
         if pg_sys::BLCKSZ == 8192 {
@@ -769,5 +1070,26 @@ mod tests {
         // The max layer-0 degree fits a chunk; a chunk past the page does not.
         assert!(neighbor_chunk_fits(MAX_LAYER0_DEGREE));
         assert!(!neighbor_chunk_fits(max_item_len())); // 6 bytes/slot => far too big
+    }
+
+    #[test]
+    fn indexable_reserves_room_for_tall_nodes() {
+        if pg_sys::BLCKSZ != 8192 {
+            return;
+        }
+        // The headline limit is untouched: 2000 dimensions fit at the reserved
+        // level with nothing to spare, and that level is the tallest they fit.
+        assert!(indexable(MAX_INDEXABLE_DIM, 0));
+        assert!(!indexable(MAX_INDEXABLE_DIM + 1, 0));
+        assert!(!element_fits(LEVEL_HEADROOM + 1, 0, MAX_INDEXABLE_DIM));
+        // Eight attributes take 128 bytes: at 2000 dimensions the element fits
+        // level 0 exactly but no level above it, so drawing level 1 — one insert
+        // in m — would fail. Refused up front instead, and 32 fewer dimensions
+        // is what eight attributes cost.
+        assert!(element_fits(0, 8, MAX_INDEXABLE_DIM));
+        assert!(!element_fits(1, 8, MAX_INDEXABLE_DIM));
+        assert!(!indexable(MAX_INDEXABLE_DIM, 8));
+        assert!(indexable(MAX_INDEXABLE_DIM - 32, 8));
+        assert!(!indexable(MAX_INDEXABLE_DIM - 31, 8));
     }
 }

@@ -152,9 +152,9 @@ Iterative scan is ahead at 1% with the default beam, and both pgvector arms reac
 a perfect score at the wide beam where Brindle sits a hair below. It should lose there; with
 matches everywhere there is nothing for predicate-aware traversal to be clever
 about. Post-filtering is the cheapest arm at every tight point while answering a
-different, wrong question at 0.030<!--local,1,64,pgv_post,recall--> recall. And these are **warm** figures: a
-freshly connected backend pays about 58 ms to decode the index before its first
-query, which is worse than simply scanning the table. pgvector's build is
+different, wrong question at 0.030<!--local,1,64,pgv_post,recall--> recall. And these are **warm** figures, measured
+before paged storage, when a freshly connected backend paid about 58 ms to decode
+the index before its first query (see below). pgvector's build is
 randomised, so its columns move between builds while Brindle's do not.
 
 The method, the full sweep at two `ef_search` points, the build-to-build range,
@@ -174,17 +174,16 @@ the same rows, queries and ground truth at matched `m`/`ef_construction`
 | index size | 77 MB | 79 MB |
 | build (single-threaded both sides) | 106 s | 39 s |
 
-**Read the warm and cold figures together.** A backend decodes the whole index
-into memory on its first scan and answers later queries from that copy, so
-long-lived connections see the warm number and a freshly connected one pays the
-cold. pgvector has no such split — it works out of the shared buffer cache,
-warmed once for the whole server, which is why it has a single number here.
-
-That is also the asymmetry behind the warm win: Brindle is faster there partly
-by holding a private ~89 MB copy of the index **per backend**, memory pgvector
-does not spend. Paged storage ([docs/STORAGE.md](docs/STORAGE.md)) is what
-removes both the cold cost and the per-backend copy; it is designed and not yet
-built.
+**These figures predate paged storage.** They were measured when a backend
+decoded the whole index into memory on its first scan — the cold figure — and
+answered later queries from that private ~89 MB copy — the warm one, faster than
+pgvector partly because of memory pgvector does not spend. The index now lives
+in Postgres pages ([docs/STORAGE.md](docs/STORAGE.md)) and is read through the
+shared buffer cache, as pgvector's is, so there is no longer a cold first query
+or a per-connection copy. Recall should not move: the search and the graph are
+the same, and the storage tests check that a paged index returns the in-memory
+graph's results exactly. Latency, build time and index size have not been
+re-measured on the new format.
 
 ### What works
 
@@ -204,9 +203,12 @@ built.
 
 ### What does not
 
-- **Storage is an interim whole-index blob**, not paged. Every write rewrites and
-  re-logs the whole image, so WAL volume is O(index) per write-back, and the
-  cold-path latency above is the same limitation seen from the read side.
+- **Writes to one index are serialized.** Concurrent `INSERT`s into the same
+  indexed table queue behind each other for the length of each row's insert;
+  reads are never blocked. A bulk load is far faster as `COPY` followed by
+  `CREATE INDEX` than as inserts into an existing index.
+- **`VACUUM` does not reclaim space.** It tombstones deleted rows in place, so an
+  index under heavy churn grows until it is rebuilt with `REINDEX`.
 - **No hybrid SQL surface yet** — the RRF core is implemented and tested, but
   `brindle_hybrid()` is not built.
 - **No quantization**, so vectors are stored at full `float4` width.

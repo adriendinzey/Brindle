@@ -1,8 +1,8 @@
--- Deferred inserts must land on commit and vanish on rollback.
+-- Inserts must be visible to their own transaction, land on commit, and not be
+-- returned after a rollback.
 --
--- Rows are applied to a graph held for the transaction and written back when it
--- ends, so nothing here can be checked inside a `#[pg_test]`: that harness rolls
--- its transaction back, which is the case this file is largely about.
+-- Most of this needs a real commit, so it cannot be a `#[pg_test]`: that harness
+-- rolls its transaction back.
 
 CREATE TABLE defer_t (id int, embedding real[]);
 ALTER TABLE defer_t SET (autovacuum_enabled = off);
@@ -10,8 +10,7 @@ INSERT INTO defer_t
 SELECT i, ARRAY[i::real, (i + 1)::real] FROM generate_series(1, 300) i;
 CREATE INDEX defer_idx ON defer_t USING brindle (embedding);
 
--- Committed rows are findable, and are on disk rather than in a backend's head:
--- the check runs after the transaction that wrote them has ended.
+-- Committed rows are findable once the transaction that wrote them has ended.
 BEGIN;
 INSERT INTO defer_t
 SELECT i, ARRAY[i::real, (i + 1)::real] FROM generate_series(5000, 5099) i;
@@ -25,7 +24,7 @@ BEGIN
     ORDER BY embedding <-> ARRAY[5050.0, 5051.0]::real[] LIMIT 1;
     IF nearest <> 5050 THEN
         RAISE EXCEPTION
-            'a transaction cannot see its own pending insert: nearest to '
+            'a transaction cannot see its own insert: nearest to '
             '[5050,5051] was %, expected 5050', nearest;
     END IF;
 END $$;
@@ -48,11 +47,11 @@ BEGIN
     END IF;
 END $$;
 
--- Rolled back rows must not be returned. This one does not discriminate on its
--- own: MVCC hides index entries for aborted heap tuples, so it passes whether or
--- not the staged rows were discarded. It is here because the behaviour is worth
--- stating, not because it would catch a regression — the in-transaction
--- visibility check above and the post-commit check are what do that.
+-- Rolled back rows must not be returned. A rolled-back insert leaves its index
+-- entry in place, as in any Postgres index: MVCC hides it, because the heap
+-- tuple it names is dead, and VACUUM tombstones it later. So this does not
+-- discriminate — it passes whatever the index holds — and is here to state the
+-- behaviour; the visibility checks above are what catch a regression.
 BEGIN;
 INSERT INTO defer_t
 SELECT i, ARRAY[i::real, (i + 1)::real] FROM generate_series(9000, 9099) i;
@@ -71,11 +70,8 @@ BEGIN
     END IF;
 END $$;
 
--- Rolling back to a savepoint must undo only what came after it. Opening a
--- subtransaction records how many rows were staged at that point; the rollback
--- keeps those and drops the rest. It used to flush them to disk instead, which
--- both published rows an outer ROLLBACK TO had to undo and could end the session
--- with FATAL — see savepoints_roll_back_staged_rows.sql.
+-- Rolling back to a savepoint must undo only what came after it: the row from
+-- before the savepoint is returned, the one after it is not.
 BEGIN;
 INSERT INTO defer_t SELECT 6001, ARRAY[6001.0::real, 6002.0::real];
 SAVEPOINT sp;
@@ -98,7 +94,7 @@ BEGIN
     ORDER BY embedding <-> ARRAY[6003.0, 6004.0]::real[] LIMIT 1;
     -- As with the rollback above, MVCC would hide this row anyway; the
     -- assertion that carries weight is the one before it, that the row from
-    -- *before* the savepoint survived. A stale flush would lose that one.
+    -- *before* the savepoint survived.
     IF dropped = 6002 THEN
         RAISE EXCEPTION 'the row after the savepoint survived its rollback';
     END IF;
