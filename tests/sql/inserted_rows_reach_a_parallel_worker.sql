@@ -1,18 +1,16 @@
 -- A transaction must see the rows it inserted, including when the scan that
 -- looks for them runs inside a parallel worker.
 --
--- Staged rows live in backend-local memory. A parallel worker is a separate
--- process, so it cannot see them however carefully they are handed around
--- inside this one: it opens the index, reads the image on disk, and finds a
--- graph that predates the insert. The answer comes back short with no error.
+-- A parallel worker is a separate process. Anything an insert kept in the
+-- inserting backend's memory rather than in the index pages would be invisible
+-- to it: the worker opens the index, reads its pages, and finds a graph that
+-- predates the insert. The answer comes back short with no error. Inserts go
+-- straight into the shared pages, so the worker sees exactly what this backend
+-- does; this case is what fails if that ever stops being true.
 --
--- `amcanparallel = false` does not prevent this. It stops one index scan being
+-- `amcanparallel = false` does not make this moot. It stops one index scan being
 -- split across workers; it does not stop the whole scan running inside a single
 -- worker under a Gather, which is what a parallel plan over this shape does.
---
--- The fix is not to make the staged graph visible across processes but to stop
--- lending it out at all: a scan writes back first, so what every reader sees --
--- this backend, a worker, or another session after commit -- is the image.
 
 CREATE TABLE pw (id int, embedding real[]);
 ALTER TABLE pw SET (autovacuum_enabled = off);
@@ -35,16 +33,11 @@ SET LOCAL enable_seqscan = off;
 SELECT set_config(:'force_parallel_guc', 'on', true) \gset force_
 
 -- The plan guard runs BEFORE the insert, so that nothing at all sits between
--- staging the row and the query that asserts on it.
+-- the insert and the query that asserts on it.
 --
--- Two separate traps meet here. The query has to be shaped so the scan really
--- reaches a worker -- wrapping it in a scalar subquery makes it an InitPlan,
--- which the *leader* evaluates before dispatching, so no worker ever opens the
--- index. And the guard itself runs EXPLAIN, which goes through the same
--- ExecutorStart hook as the real query; while EXPLAIN without ANALYZE is
--- excluded from the flush, running it after the insert would still leave the
--- assertion resting on that exclusion holding rather than on the mechanism
--- under test. Ordering it first makes both moot.
+-- The query has to be shaped so the scan really reaches a worker -- wrapping it
+-- in a scalar subquery makes it an InitPlan, which the *leader* evaluates
+-- before dispatching, so no worker ever opens the index.
 DO $$
 DECLARE line text; plan text := '';
 BEGIN
@@ -69,9 +62,8 @@ END $$;
 
 INSERT INTO pw VALUES (1201, ARRAY[1201.0::real, 1202.0::real]);
 
--- Nothing between the insert above and this query. A serial scan, or any other
--- statement that triggers the write-back, would satisfy this as a side effect
--- and the case could never fail on its own claim.
+-- Nothing between the insert above and this query, so it is the worker's own
+-- read of the index that has to find the row.
 SELECT id AS parallel_nearest FROM pw
 ORDER BY embedding <-> ARRAY[1201.0, 1202.0]::real[] LIMIT 1 \gset
 SELECT set_config(:'force_parallel_guc', 'off', true) \gset force_
@@ -90,7 +82,7 @@ DECLARE
 BEGIN
     IF parallel_nearest IS DISTINCT FROM 1201 THEN
         RAISE EXCEPTION
-            'a parallel worker did not see a row this transaction staged: '
+            'a parallel worker did not see a row this transaction inserted: '
             'nearest to [1201,1202] is % in a worker', parallel_nearest;
     END IF;
     IF serial_nearest IS DISTINCT FROM 1201 THEN

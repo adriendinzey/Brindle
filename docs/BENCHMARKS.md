@@ -9,6 +9,14 @@ Read the caveats before quoting anything here. Two of the numbers below say
 more about the fixture than about Brindle, and one of them looks alarming until
 you know why.
 
+> **Every figure below was measured on the interim blob format**, before the
+> index moved to paged storage (`docs/STORAGE.md`). Recall should be unaffected
+> — a paged index runs the same search over the same graph, and the storage
+> tests check that it returns the in-memory graph's results exactly — but
+> query latency, insert cost and the per-backend cache discussed below describe
+> a storage layer that no longer exists. They are the *before* this file was
+> written to provide; the *after* has not been measured yet.
+
 ## How to reproduce
 
 ```bash

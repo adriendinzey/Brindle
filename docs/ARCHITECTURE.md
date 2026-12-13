@@ -145,26 +145,28 @@ time — a build has no scan key to take a strategy number from, and index
 maintenance runs with a restricted `search_path`, so neither fact can be
 recovered from the catalogs alone.
 
-### On storage (the honest tradeoff)
+### On storage
 
-pgvector stores its HNSW graph in Postgres buffer pages, so a write touches only
-the pages it changes. Brindle's index lives in the same relation's pages and its
-writes *are* WAL-logged — it is crash-safe and reaches replicas — but as
-whole-fork page images rather than per-page records, so **WAL volume is O(index)
-per write-back** and a scan rebuilds the whole graph in memory before it can walk
-it. That is the interim shape, kept deliberately: graph algorithms and filtering
-are the differentiating work, and buffer-manager integration is largely
-orthogonal systems plumbing. The roadmap calls it out so the tradeoff is never
-hidden.
+The index lives in Postgres buffer pages, the way pgvector's HNSW does: a
+metapage, one element tuple per row (heap TID, attribute row and vector inline),
+and one fixed-capacity neighbor chunk per node per layer, on separate pages.
+A scan searches the pages through the shared buffer cache — one copy for the
+whole server, nothing decoded or held per backend — and an insert adds its node
+and edges in place, each page change its own generic-WAL record, ordered so that
+a crash at any point leaves a valid index. Build still constructs the graph in
+memory, then lays it out onto pages and logs the fork once.
 
-The page layout that replaces the interim blob — metapage, element tuples,
-neighbor chunks, and the locking and WAL plan around them — is specified in
-[STORAGE.md](STORAGE.md). What the interim blob costs is measured in
-[BENCHMARKS.md](BENCHMARKS.md). It used to be 59–61 ms of *every* query; a
-per-backend cache of the decoded graph moved it off the warm path, so a scan now
-costs 0.34 ms once its backend has a copy and 57.9 ms when it does not. The cost
-did not go away — it is paid per backend instead of per query, and bought with a
-private ~89 MB copy of the index.
+The algorithm is not duplicated to get there. Search and insert are written once
+in the core, generic over a `GraphStore`/`GraphStoreMut` pair of traits; the
+in-memory graph implements them over its arrays and the index implements them
+over pages, so the core's own tests and recall checks exercise the same code a
+query runs.
+
+The layout, the locking rules and the WAL plan are specified in
+[STORAGE.md](STORAGE.md). Two limits come with "a tuple fits on a page", the same
+trade pgvector makes: at most 2000 indexed dimensions, and a layer-0 degree
+(`2·m·γ`) of at most 1024. Writers are serialized by one heavyweight lock;
+readers take none.
 
 ## 5. Module map
 
@@ -188,21 +190,24 @@ src/                # the extension: Postgres boundary only
   lib.rs            # pg_module_magic, extension entry, #[pg_extern] surface
   pg_vector.rs      # the brindle_vector type: layout, I/O, operators
   hybrid.rs         # brindle_hybrid(): vector + full-text ranks fused by RRF
-  guc.rs            # session GUCs: brindle.ef_search, brindle.cache_max_mb
+  guc.rs            # session GUCs: brindle.ef_search
   index_am/
     mod.rs          # IndexAmRoutine wiring, ambuild, aminsert, vacuum
     opclass.rs      # operator classes: metric + indexed type
     options.rs      # per-index WITH (m, ef_construction, gamma)
     scan.rs         # ambeginscan/amgettuple/amrescan/amendscan
     attrs.rs        # scan keys → predicate atoms; inline attribute rows
-    storage.rs      # the stored index image, paging, and the backend cache
+    page.rs         # the on-disk byte format: metapage, element tuples,
+                    #   neighbor chunks, rows with no vector
+    paged.rs        # buffer-manager storage: build layout, the paged
+                    #   GraphStore, in-place insert, vacuum, generic WAL
 benches/sql/        # SQL benchmarks run against a live index
 tests/sql/          # SQL tests against a committed database
 ```
 
 `quantize.rs` is the quantizer core only — nothing in the index stores or
-searches codes yet; that needs the paged storage of Phase 3, so the graph can
-keep codes resident and fetch full vectors only to re-rank. `hnsw.rs` is one
+searches codes yet. The paged layout is what makes that possible (codes resident,
+full vectors fetched only to re-rank); the format it needs is STORAGE.md § 13. `hnsw.rs` is one
 module rather than the `hnsw/` package this section used to predict — splitting
 it is worth doing when it stops being navigable, not before.
 

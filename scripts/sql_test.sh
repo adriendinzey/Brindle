@@ -24,7 +24,14 @@
 # fails the case. Assert with plpgsql and RAISE EXCEPTION — the message is what
 # the failure report shows, so make it say what was expected and what was found.
 # Expected-output files are deliberately not used: they fail on incidental
-# formatting and say "files differ" when they do.
+# formatting and say "files differ" when they do. A case also fails if Postgres
+# warns that a buffer pin or other resource leaked, even when every assertion holds.
+#
+# A case that needs the server to go away and come back puts a line reading
+# exactly `-- brindle:restart` (clean shutdown) or `-- brindle:crash`
+# (`pg_ctl stop -m immediate`, so startup recovers from WAL) where it should
+# happen. The parts on either side run as separate psql sessions against the
+# same database, so nothing but committed state carries across.
 #
 # BEFORE TRUSTING A NEW CASE, BREAK THE MECHANISM AND WATCH IT GO RED. Every
 # case here has been confirmed to fail when the thing it names is disabled. That
@@ -35,10 +42,9 @@
 #     "the deleted / rolled-back row is absent" holds whatever the index says.
 #     Count rows, or reclaim the freed line pointers and look for wrong answers.
 #   * An earlier step in the same case can satisfy the assertion as a side
-#     effect. Any query against a brindle index writes back the transaction's
-#     staged rows, so a scan — or an EXPLAIN, before that was excluded — placed
-#     between the INSERT and the assertion does the work the assertion is
-#     supposed to be testing.
+#     effect. When inserts were staged per transaction, any query against a
+#     brindle index wrote them back, so a scan placed between the INSERT and the
+#     assertion did the work the assertion was supposed to be testing.
 #   * A query wrapped in a scalar subquery becomes an InitPlan, which the leader
 #     evaluates before dispatching, so a case meant to exercise a parallel
 #     worker never reaches one.
@@ -133,6 +139,53 @@ mkdir -p "$tablespace_root"
 echo "==> $("$bindir/postgres" --version | awk '{print $3}'), ${#cases[@]} case(s)"
 echo
 
+# Run one case. A line reading exactly `-- brindle:restart` or `-- brindle:crash`
+# splits it into parts: each part runs in its own psql session against the same
+# database, and between two parts the server is shut down — cleanly for
+# `restart`, with `pg_ctl stop -m immediate` for `crash`, so that startup has to
+# recover from WAL — and started again.
+run_case() {
+  local case_file="$1" db="$2" tablespace_dir="$3"
+  local parts_dir part action_file status=0
+  parts_dir="$(mktemp -d)"
+  awk -v dir="$parts_dir" '
+    BEGIN { n = 0; out = sprintf("%s/%03d.sql", dir, n); printf "" > out }
+    /^-- brindle:(restart|crash)$/ {
+      sub(/^-- brindle:/, "")
+      print > sprintf("%s/%03d.action", dir, n)
+      close(out); n++; out = sprintf("%s/%03d.sql", dir, n); printf "" > out
+      next
+    }
+    { print > out }
+  ' "$case_file"
+  for part in "$parts_dir"/*.sql; do
+    if ! "$bindir/psql" --host "$host" --port "$port" --dbname "$db" --quiet --no-psqlrc \
+         --set=ON_ERROR_STOP=1 --set=tablespace_dir="$tablespace_dir" --file "$part"; then
+      status=1
+      break
+    fi
+    action_file="${part%.sql}.action"
+    if [[ -f "$action_file" ]]; then
+      local mode=fast
+      if [[ "$(cat "$action_file")" == crash ]]; then
+        mode=immediate
+      fi
+      echo "-- (server stopped with -m $mode and started again)"
+      # A stop that silently fails would leave the case passing without the
+      # restart or crash it exists to survive.
+      if ! "$bindir/pg_ctl" -D "$datadir" -m "$mode" stop >/dev/null ||
+         ! cargo pgrx start "pg$PG" >/dev/null ||
+         ! "$bindir/pg_isready" --host "$host" --port "$port" --timeout 60 >/dev/null; then
+        echo "-- the server did not stop and start again"
+        status=1
+        break
+      fi
+    fi
+  done
+  rm -rf "$parts_dir"
+  return $status
+}
+
 failed=0
 for case_file in "${cases[@]}"; do
   name="$(basename "$case_file" .sql)"
@@ -153,9 +206,11 @@ for case_file in "${cases[@]}"; do
     --set=ON_ERROR_STOP=1 -c 'CREATE EXTENSION brindle' >/dev/null
 
   output_file="$(mktemp)"
-  if "$bindir/psql" --host "$host" --port "$port" --dbname "$db" --quiet --no-psqlrc \
-       --set=ON_ERROR_STOP=1 --set=tablespace_dir="$tablespace_dir" \
-       --file "$case_file" >"$output_file" 2>&1; then
+  # A buffer pin or relation reference still held at the end of a transaction is
+  # released by Postgres itself, which only says so in a WARNING — so a leak passes
+  # every assertion unless the output is checked for one.
+  if run_case "$case_file" "$db" "$tablespace_dir" >"$output_file" 2>&1 &&
+     ! grep -qE 'WARNING: +(resource was not closed|[a-z ]*leak)' "$output_file"; then
     printf 'ok    %s\n' "$name"
   else
     printf 'FAIL  %s\n' "$name"

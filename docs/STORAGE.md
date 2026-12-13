@@ -7,9 +7,10 @@ This document is the **contract** for the storage implementation. Everything the
 implementation needs to decide about *bytes on pages* is decided here; what is
 left open is listed in [§ 12](#12-left-to-the-implementation).
 
-Status: **specification** (format version 4, and version 5 for quantized indexes
-in [§ 13](#13-quantized-indexes-format-version-5)). The shipping code still uses
-the interim blob format described in [§ 2](#2-what-this-replaces).
+Status: format version 4 is **implemented** (`src/index_am/page.rs` for the
+bytes, `src/index_am/paged.rs` for the pages); version 5, for quantized indexes
+([§ 13](#13-quantized-indexes-format-version-5)), is specification only. The
+interim blob format in [§ 2](#2-what-this-replaces) is gone.
 
 ---
 
@@ -41,10 +42,10 @@ the interim blob format described in [§ 2](#2-what-this-replaces).
 
 ## 2. What this replaces
 
-The interim blob format (`src/index_am/storage.rs`) serializes the entire
-in-memory graph — every vector, every adjacency list — into one opaque blob,
-splits it across pages, and re-reads it whole whenever the copy a backend holds
-is no longer current:
+The interim blob format (formerly `src/index_am/storage.rs`, removed when this
+design was implemented) serialized the entire in-memory graph — every vector,
+every adjacency list — into one opaque blob, split it across pages, and re-read
+it whole whenever the copy a backend held was no longer current:
 
 ```
 block 0   metapage: magic, version, blob length, generation
@@ -354,6 +355,14 @@ so:
   budget, 8 attributes ≈ 128 bytes ≈ 32 dimensions — and raise an error naming
   the dimension count and the limit if it does not fit. The headline number is
   the guidance; the size check is the rule.
+- The size is checked at **level 21**, not at the level the row happens to
+  draw. Otherwise a width that fits level 0 but not level 1 would fail one
+  insert in `m` at random. A level is drawn with `P(level ≥ L) = m^-L`, so even
+  at `m = 2` a node goes past level 21 about once in four million. That level is
+  also the tallest a 2000-dimension element with no attributes fits at, so the
+  headline limit is unchanged. On the rare draw past it, the row is refused and
+  the advanced PRNG state is still saved, so the next insert draws a fresh
+  level rather than repeating the failure.
 
 **Neighbor chunk** = `8 + 6·capacity`, so a chunk fits while capacity ≤ 1357.
 
@@ -651,18 +660,23 @@ it the new insert pointer.
 
 An uninitialized page needs no search. Extension appends, so the only blocks
 that can be `PageIsNew` are at the tail of the fork, left by an extension whose
-record never landed. The allocator finds one by looking at the last block, not
-by scanning; anything it misses is picked up by the next extension, which is
-free to initialize and use a zeroed block it finds there.
+record never landed. The implementation reuses one only when an insert pointer
+names it, and initializes it then. A zeroed block that no pointer names stays
+zeroed: every reader skips it ([§ 3.1](#31-page-special-space)), and the next
+extension appends past it. That wastes a page after a crash at the wrong
+moment, never correctness. Reclaiming such blocks is left to compaction.
 
 **Extension does not take the extension lock for you.** The `P_NEW` path of
 `ReadBufferExtended` passes `EB_SKIP_EXTENSION_LOCK` — it is documented in
 `bufmgr.c` as a backwards-compatibility path — so what actually keeps two
 backends from extending at once here is brindle's own writer serialization
-([§ 8.3](#83-writers)), nothing in the buffer manager. Prefer
-`ExtendBufferedRel`, which takes the lock and scales better, and treat this as
-a hard prerequisite of ever relaxing [§ 8.4](#84-why-writers-are-serialized):
-concurrent writers without a real extension interlock corrupt the fork.
+([§ 8.3](#83-writers)), nothing in the buffer manager. The implementation
+extends through `P_NEW` under that lock. Moving to `ExtendBufferedRel`, which
+takes the extension lock and scales better, is a hard prerequisite of ever
+relaxing [§ 8.4](#84-why-writers-are-serialized): concurrent writers without a
+real extension interlock corrupt the fork. A reader never extends: a pointer
+naming `InvalidBlockNumber`, which the buffer manager reads as `P_NEW`, is
+refused as corrupt.
 
 `free_head` has no producer until compaction lands ([§ 7.3](#73-delete-and-vacuum))
 — today the chain is always empty and the branch is dead. It is specified now so
@@ -885,6 +899,30 @@ The blob format carries them in a third section beside the graph; this design
 must give them a home of its own (their own page chain is the obvious one, since
 nothing addresses them by node id). Where they live is the implementation's
 call; that they live somewhere is not.
+
+**Where they live:** on element pages, as a third item kind (`3 = unrankable`)
+beside element tuples. Nothing addresses them, so they need no chain of their
+own and no metapage field; and the two paths that must see them — the unordered
+scan and vacuum — already sweep element pages ([§ 6.3](#63-sequential-sweep)).
+Their header reuses the element tuple's offsets for the fields they share, so
+the tombstone is the same bit:
+
+```
+offset size field
+  0     1   kind          3 = unrankable
+  1     1   flags         bit 0: deleted (tombstone), as in an element tuple
+  2     4   reserved
+  6     2   attr_count
+  8     4   heap_block    ┐ the heap TID
+ 12     2   heap_offset   ┘
+ 14     2   reserved
+ 16  16·attr_count  attrs[]   the element tuple's 16-byte slots
+```
+
+Vacuum tombstones one exactly as it does an element; it is never returned again
+and, like a tombstoned element, keeps its slot until compaction exists. Element
+pages therefore hold two item kinds, and I2's "every item carries a `kind`
+matching its page" reads as: an element page holds kinds 1 and 3.
 
 ---
 

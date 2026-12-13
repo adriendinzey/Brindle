@@ -39,43 +39,16 @@ use pgrx::prelude::*;
 use pgrx::{pg_guard, pg_sys};
 
 use brindle_core::filter::Predicate;
-use brindle_core::hnsw::HnswError;
+use brindle_core::hnsw::search_generic;
 
 use super::attrs;
 use super::opclass;
-use super::storage::{self, TidPair};
+use super::page::TidPair;
+use super::paged::{self, PagedStore, StoreError};
 use crate::guc;
 
-/// Errors raised while producing scan results.
-#[derive(Debug)]
-enum ScanError {
-    Search(HnswError),
-    /// The graph returned a node the node-id → TID table doesn't cover, which
-    /// only a corrupted index can produce.
-    UnmappedNode(usize),
-}
-
-impl std::fmt::Display for ScanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ScanError::Search(e) => write!(f, "{e}"),
-            ScanError::UnmappedNode(id) => {
-                write!(f, "corrupted index: node {id} has no heap pointer")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ScanError {}
-
-impl From<HnswError> for ScanError {
-    fn from(e: HnswError) -> Self {
-        ScanError::Search(e)
-    }
-}
-
-/// The search behind one scan: the graph it loaded, the node-id → TID table, and
-/// the result of the one search this scan runs, with a cursor into it.
+/// The search behind one scan: the result of the one search it runs, as heap
+/// addresses, with a cursor into it.
 struct ScanSearch {
     query: Vec<f32>,
     /// The search's results as heap addresses, nearest first.
@@ -100,10 +73,12 @@ impl ScanSearch {
         }
     }
 
-    /// Begin (or restart) the scan for `query`, running its one search.
+    /// Begin (or restart) the scan for `query`, running its one search over the
+    /// index's pages through the buffer cache (docs/STORAGE.md §6.2).
     ///
-    /// The graph is looked up here rather than held from `ambeginscan`, so no
-    /// handle outlives the search that uses it.
+    /// The metapage is read here, per search, rather than held from
+    /// `ambeginscan`: that read is the entry-point snapshot the search runs
+    /// from, and nothing else is carried between searches.
     ///
     /// # Safety
     /// `index` must be the open index relation this scan was opened against.
@@ -112,7 +87,7 @@ impl ScanSearch {
         index: pg_sys::Relation,
         query: Vec<f32>,
         predicate: &Predicate,
-    ) -> Result<(), ScanError> {
+    ) -> Result<(), StoreError> {
         self.query = query;
         self.cursor = 0;
         // Cleared before the search rather than after: a search that fails must
@@ -122,27 +97,15 @@ impl ScanSearch {
         // to use it, not the value in force when the scan was opened.
         let budget = guc::ef_search().max(1);
 
-        // A transaction that has written to this index must see its own rows,
-        // so write them back before reading rather than lending out the staged
-        // graph. This covers a scan running in the backend that staged them.
-        // It cannot cover a parallel worker: Postgres calls `amrescan` at
-        // execution time, inside whichever process runs the scan node, so under
-        // a Gather this line runs in the worker with nothing staged. The leader
-        // flushes for that case in `storage::flush_before_parallel_plan`.
-        storage::flush_pending_for(index);
-        let handle = storage::cached_index(index);
+        let store = PagedStore::open(index)?;
         // One entry point for both shapes: an unfiltered scan is the match-all
         // predicate, which the traversal short-circuits, so there is no separate
         // path to keep in step.
-        let found = handle
-            .graph()
-            .search_filtered(&self.query, budget, budget, predicate)?;
+        let (found, _) = search_generic(&store, &self.query, budget, budget, Some(predicate))?;
         self.results.reserve(found.len());
-        for (_, id) in found {
-            match handle.tids().get(id) {
-                Some(&tid) => self.results.push(tid),
-                None => return Err(ScanError::UnmappedNode(id)),
-            }
+        for (_, node) in found {
+            // The heap TID is inline in the element tuple (§3.3).
+            self.results.push(store.heap_tid(node)?);
         }
         Ok(())
     }
@@ -160,38 +123,23 @@ impl ScanSearch {
     /// vector. The cost estimate keeps the planner away unless nothing else can
     /// serve, which in practice means someone has turned sequential scans off.
     ///
+    /// The sweep covers the rows with attributes but no vector too. They are not
+    /// in the graph and never can be, but they are rows this index claims to
+    /// cover, and this scan promises *every* matching one — omitting them
+    /// returned fewer rows than a sequential scan of the same query, which is a
+    /// wrong answer rather than a recall trade.
+    ///
     /// # Safety
     /// `index` must be the open index relation this scan was opened against.
     unsafe fn start_unordered(
         &mut self,
         index: pg_sys::Relation,
         predicate: &Predicate,
-    ) -> Result<(), ScanError> {
+    ) -> Result<(), StoreError> {
         self.query = Vec::new();
         self.cursor = 0;
         self.results.clear();
-        storage::flush_pending_for(index);
-        let handle = storage::cached_index(index);
-        let matched = handle.graph().matching(predicate);
-        self.results
-            .reserve(matched.len() + handle.unrankable().len());
-        for id in matched {
-            match handle.tids().get(id) {
-                Some(&tid) => self.results.push(tid),
-                None => return Err(ScanError::UnmappedNode(id)),
-            }
-        }
-        // Rows with attributes but no vector are not in the graph and never can
-        // be. They are still rows this index claims to cover, and this scan
-        // promises *every* matching one — omitting them returned fewer rows than
-        // a sequential scan of the same query, which is a wrong answer rather
-        // than a recall trade. The predicate is applied to them exactly as it is
-        // to a node's attribute row.
-        for (tid, attrs) in handle.unrankable() {
-            if predicate.matches(attrs) {
-                self.results.push(*tid);
-            }
-        }
+        paged::matching(index, predicate, &mut self.results)?;
         Ok(())
     }
 
@@ -208,7 +156,7 @@ impl ScanSearch {
     /// Infallible today, since handing out an already-resolved TID cannot fail;
     /// the `Result` is kept because a scan that resolves TIDs lazily, or resumes
     /// a search, would need it back.
-    fn next(&mut self) -> Result<Option<TidPair>, ScanError> {
+    fn next(&mut self) -> Result<Option<TidPair>, StoreError> {
         let tid = self.results.get(self.cursor).copied();
         if tid.is_some() {
             self.cursor += 1;
@@ -234,7 +182,7 @@ struct ScanState {
 ///
 /// Runs as a memory-context reset callback, i.e. possibly while an error is
 /// already unwinding, where raising another error would be fatal. Dropping the
-/// graph's `Vec`s cannot fail, so there is nothing to guard against.
+/// result `Vec`s cannot fail, so there is nothing to guard against.
 ///
 /// # Safety
 /// `arg` must point at a live [`ScanState`].
@@ -283,12 +231,10 @@ pub(super) unsafe extern "C-unwind" fn ambeginscan(
     norderbys: c_int,
 ) -> pg_sys::IndexScanDesc {
     let scan = pg_sys::RelationGetIndexScan(index, nkeys, norderbys);
-    // TODO: read the graph through the buffer manager instead of holding a
-    // decoded copy per backend.
     // SAFETY: `RelationGetIndexScan` returns a live descriptor, and the state
-    // stored here owns everything it holds — the graph is resolved per search in
-    // `ScanSearch::start` and dropped there, so nothing is borrowed across the
-    // scan's life.
+    // stored here owns everything it holds — the pages are read per search in
+    // `ScanSearch::start`, each pin released before the read returns, so
+    // nothing is borrowed across the scan's life.
     (*scan).opaque = new_scan_state(ScanSearch::new()).cast();
     scan
 }
