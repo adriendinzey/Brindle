@@ -515,6 +515,70 @@ mod tests {
         );
     }
 
+    /// Cosine ignores length, so a cosine index over very long or very short
+    /// vectors must rank as well as one over ordinary vectors. Each scale once
+    /// overflowed or underflowed single precision — every distance 1 or `NaN` —
+    /// leaving the graph nothing to rank by.
+    #[pg_test]
+    fn a_cosine_index_ranks_vectors_of_extreme_length() {
+        for (table, scale) in [
+            ("t_cos_1e20", "1e20"),
+            ("t_cos_1e12", "1e12"),
+            ("t_cos_1em12", "1e-12"),
+            ("t_cos_1em20", "1e-20"),
+        ] {
+            Spi::run(&format!(
+                "CREATE TABLE {table} (id int, embedding brindle_vector)"
+            ))
+            .expect("create");
+            Spi::run("SELECT setseed(0.42)").expect("seed");
+            Spi::run(&format!(
+                "INSERT INTO {table}
+                 SELECT i, array_agg((random() * {scale})::real)::brindle_vector
+                 FROM generate_series(1, {ROWS}) i, generate_series(1, {DIM}) d
+                 GROUP BY i"
+            ))
+            .expect("insert");
+            Spi::run(&format!(
+                "CREATE INDEX {table}_idx ON {table}
+                 USING brindle (embedding brindle_vector_cosine_ops)"
+            ))
+            .expect("create index");
+
+            // A stored row's own vector: it must come back first, at distance 0.
+            let stored = Spi::get_one::<String>(&format!(
+                "SELECT embedding::text FROM {table} WHERE id = 7"
+            ))
+            .expect("spi")
+            .expect("row 7");
+            let query = format!("'{stored}'::brindle_vector");
+            let to_itself = Spi::get_one::<f32>(&format!(
+                "SELECT embedding <=> {query} FROM {table} WHERE id = 7"
+            ))
+            .expect("spi")
+            .expect("non-null");
+            assert!(
+                (0.0..1e-6).contains(&to_itself),
+                "scale {scale}: row 7 is {to_itself} from itself"
+            );
+
+            let sql = format!("SELECT id FROM {table} ORDER BY embedding <=> {query} LIMIT {K}");
+            assert_uses_index(&sql, &format!("{table}_idx"));
+            let approx = ordered_ids(&sql);
+            assert_eq!(approx.first(), Some(&7), "scale {scale}: {approx:?}");
+
+            let exact = ordered_ids(&format!(
+                "SELECT id FROM {table}
+                 ORDER BY brindle_vector_cosine_distance(embedding, {query}) LIMIT {K}"
+            ));
+            let hits = approx.iter().filter(|id| exact.contains(id)).count();
+            assert!(
+                hits * 10 >= K * 9,
+                "scale {scale}: recall {hits}/{K}\n  index: {approx:?}\n  exact: {exact:?}"
+            );
+        }
+    }
+
     #[pg_test]
     fn order_by_distance_plans_an_index_scan() {
         create_indexed_fixture("t_plan", ROWS);

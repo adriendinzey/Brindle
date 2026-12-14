@@ -66,11 +66,28 @@ pub fn l2_distance(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
     Ok(l2_squared(a, b)?.sqrt())
 }
 
+/// Below this, a squared length summed in `f32` may be mostly rounding error
+/// from subnormal terms, so the pass is redone in `f64`. Each subnormal term is
+/// off by at most 2⁻¹⁵⁰, so above this bound they add at most about 1e-11
+/// relative error even at 16 000 dimensions — far less than the ordinary `f32`
+/// rounding of the sum itself.
+const MIN_TRUSTED_F32_NORM: f32 = 1e-30;
+
 /// Cosine *distance* = `1 - cosine_similarity`, in `[0, 2]`.
 ///
 /// If either operand has zero magnitude the result is `NaN` (cosine is
 /// undefined there), matching pgvector's behavior rather than erroring on
-/// legitimately-stored zero vectors. Computed in a single pass.
+/// legitimately-stored zero vectors.
+///
+/// Nothing overflows or underflows for any finite `f32` component, from the
+/// smallest subnormal to `f32::MAX`. The usual case is one `f32` pass whose
+/// three sums are combined in `f64`: the product of the two squared lengths
+/// alone overflows `f32` for components above about 4e8 (at 128 dimensions)
+/// and loses precision below about 1e-11. When a sum itself overflows `f32` or
+/// is too small to trust, the pass is redone in `f64`; that costs about twice
+/// as much and only happens for such extreme vectors. As in pgvector, the
+/// similarity is clamped to `[-1, 1]`, so rounding cannot take the distance
+/// outside `[0, 2]`.
 #[inline]
 pub fn cosine_distance(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
     check_dims(a, b)?;
@@ -82,11 +99,55 @@ pub fn cosine_distance(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
         norm_a += x * x;
         norm_b += y * y;
     }
+    if !(dot.is_finite()
+        && norm_a.is_finite()
+        && norm_b.is_finite()
+        && norm_a >= MIN_TRUSTED_F32_NORM
+        && norm_b >= MIN_TRUSTED_F32_NORM)
+    {
+        // A zero vector is stored legitimately and has no direction; answer it
+        // without paying for the f64 pass. A zero squared length alone is not
+        // enough, since tiny components square to zero in f32. OR-ing the bits
+        // without the sign (so -0.0 counts) vectorizes; an early exit does not.
+        let is_zero = |v: &[f32]| v.iter().fold(0u32, |acc, x| acc | (x.to_bits() << 1)) == 0;
+        if (norm_a == 0.0 && is_zero(a)) || (norm_b == 0.0 && is_zero(b)) {
+            return Ok(f32::NAN);
+        }
+        return Ok(cosine_distance_f64(a, b));
+    }
+    // Both squared lengths are f32 values, so their f64 product is exact.
+    let denom = (f64::from(norm_a) * f64::from(norm_b)).sqrt();
+    Ok(distance_from_similarity(f64::from(dot) / denom))
+}
+
+/// The same computation accumulated in `f64`, which holds the squares and
+/// products of every finite `f32` without overflow or underflow. Slow path for
+/// [`cosine_distance`]; callers have already checked the dimensions.
+#[cold]
+#[inline(never)]
+fn cosine_distance_f64(a: &[f32], b: &[f32]) -> f32 {
+    let mut dot = 0.0f64;
+    let mut norm_a = 0.0f64;
+    let mut norm_b = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        dot += x * y;
+        norm_a += x * x;
+        norm_b += y * y;
+    }
     let denom = (norm_a * norm_b).sqrt();
     if denom == 0.0 {
-        return Ok(f32::NAN);
+        return f32::NAN;
     }
-    Ok(1.0 - dot / denom)
+    distance_from_similarity(dot / denom)
+}
+
+/// `1 - similarity`, with the similarity clamped to `[-1, 1]` first: rounding
+/// can push it just past either end, which would give a distance slightly
+/// below 0 or above 2. `NaN` passes through.
+#[inline]
+fn distance_from_similarity(similarity: f64) -> f32 {
+    (1.0 - similarity.clamp(-1.0, 1.0)) as f32
 }
 
 /// Inner product (raw dot). Larger means more similar.
@@ -145,6 +206,109 @@ mod tests {
     fn cosine_zero_vector_is_nan() {
         let d = cosine_distance(&[0.0, 0.0], &[1.0, 2.0]).unwrap();
         assert!(d.is_nan());
+        let d = cosine_distance(&[1.0, 2.0], &[0.0, 0.0]).unwrap();
+        assert!(d.is_nan());
+        let d = cosine_distance(&[0.0; 128], &[0.0; 128]).unwrap();
+        assert!(d.is_nan());
+        let d = cosine_distance(&[-0.0, 0.0], &[1.0, 2.0]).unwrap();
+        assert!(d.is_nan());
+    }
+
+    /// The smallest positive `f32` (a subnormal).
+    const TINIEST: f32 = 1.0e-45;
+
+    #[test]
+    fn cosine_of_a_vector_with_itself_is_zero_at_any_magnitude() {
+        // Every component the same: the vector's length is `c·√128`. Cosine
+        // does not depend on length, so each of these must give 0. From 1e-19
+        // to 1e-11 the product of the two squared lengths once underflowed, and
+        // from 4e8 to 1e18 it overflowed. Further out the squared lengths
+        // themselves underflow (1e-38 and below, where a nonzero vector has a
+        // zero f32 squared length) or overflow (1e19 and above).
+        for c in [
+            TINIEST,
+            1e-38,
+            1e-19,
+            1e-12,
+            1e-11,
+            1e-3,
+            1.0,
+            3e8,
+            4e8,
+            1e9,
+            1e18,
+            1e19,
+            1e30,
+            f32::MAX,
+        ] {
+            let v = [c; 128];
+            let d = cosine_distance(&v, &v).unwrap();
+            assert!(d.abs() < EPS, "component {c:e}: got {d}");
+            let n = [-c; 128];
+            let d = cosine_distance(&v, &n).unwrap();
+            assert!((d - 2.0).abs() < EPS, "component {c:e}, opposite: got {d}");
+        }
+    }
+
+    #[test]
+    fn cosine_ignores_the_scale_of_either_operand() {
+        // 1 − cos 90°, then 1 − cos 45°, from ordinary vectors; scaling either
+        // operand by any factor — the two by different factors — must not move
+        // the answer.
+        let a = [3.0f32, 0.0, 4.0, 0.0];
+        let pairs = [
+            ([0.0f32, 5.0, 0.0, 0.0], 1.0),
+            (
+                [3.0f32, 0.0, 4.0, 5.0],
+                1.0 - std::f32::consts::FRAC_1_SQRT_2,
+            ),
+        ];
+        let scales = [1e-40f32, 1e-20, 1e-10, 1.0, 1e10, 1e20, 1e30];
+        for (b, want) in pairs {
+            for s in scales {
+                for t in scales {
+                    let sa: Vec<f32> = a.iter().map(|x| x * s).collect();
+                    let tb: Vec<f32> = b.iter().map(|x| x * t).collect();
+                    let d = cosine_distance(&sa, &tb).unwrap();
+                    assert!(
+                        (d - want).abs() < EPS,
+                        "scales {s:e}, {t:e}: got {d}, want {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cosine_stays_within_zero_and_two() {
+        // Parallel and opposite vectors sit at the ends of the range, where
+        // rounding can push the similarity just past ±1. `[1,1,1]` against
+        // `[0.1,0.1,0.1]` gave −2e-8 before the similarity was clamped. The
+        // ends must hold exactly; how close to them the answer lands is only
+        // as good as f32 sums over hundreds of equal terms, about 1e-5 at 768.
+        const SUM_EPS: f32 = 1e-4;
+        for dim in [3usize, 8, 128, 768] {
+            let v: Vec<f32> = (0..dim)
+                .map(|i| ((i * 7919) % 1000) as f32 / 1000.0 + 0.001)
+                .collect();
+            let ones = vec![1.0f32; dim];
+            for s in [0.1f32, 0.3, 0.7, 1.3, 3.0, 1e-20, 1e20] {
+                for base in [&ones, &v] {
+                    let same: Vec<f32> = base.iter().map(|x| x * s).collect();
+                    let opposite: Vec<f32> = same.iter().map(|x| -x).collect();
+                    let d = cosine_distance(base, &same).unwrap();
+                    assert!(
+                        (0.0..=SUM_EPS).contains(&d),
+                        "dim {dim}, scale {s:e}: got {d}"
+                    );
+                    let d = cosine_distance(base, &opposite).unwrap();
+                    assert!(
+                        (2.0 - SUM_EPS..=2.0).contains(&d),
+                        "dim {dim}, scale {s:e}, opposite: got {d}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
