@@ -235,6 +235,24 @@ versions may break).
   `CREATE INDEX` and `INSERT` refuse a wider vector with an error naming its
   width and the limit, whatever level the row would have drawn), and
   **`2 · m · gamma` may be at most 1024**, down from 2048.
+- **Fixed: cosine distance was wrong for very large and very small vectors.**
+  It multiplied the two squared lengths in single precision, which overflows for
+  components above about 4e8 and loses precision below about 1e-11 at 128
+  dimensions; further out the squared lengths themselves overflow or vanish. A
+  128-dimensional vector compared with itself, distance 0 at any length, came out
+  as 1 with every component at 1e9, 0.013 at 1e-12, and `NaN` at 1e19 or 1e-19.
+  `<=>`, `brindle_cosine_distance` and cosine indexes all computed it this way.
+
+  Nothing overflows or underflows now for any finite component value, and a
+  zero vector still gives `NaN`. Rounding also no longer takes the result
+  slightly below 0 or above 2: as in pgvector, the similarity is clamped to
+  [-1, 1]. Before, a vector against a scaled copy of itself could come out
+  negative — eight 1s against eight 0.1s gave −1.2e-7 — which breaks
+  `sqrt(2 * (a <=> b))`.
+
+  An ordinary vector costs about 5% more per distance at 128 dimensions and
+  about 1% at 768 and 1536, and a zero vector about 13% more. Only vectors near
+  those extremes take a slower path, at about twice the cost.
 
 ### Known limitations
 
