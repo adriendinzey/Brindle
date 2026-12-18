@@ -28,6 +28,13 @@
 #            uniform random, which in high dimensions is the worst case a graph
 #            index can face and says more about the fixture than the index
 #   PG       Postgres major to use              (default 17)
+#   SHARED_BUFFERS  the server's shared_buffers (default 128MB, Postgres's own
+#            default). Applied with ALTER SYSTEM and a restart, and set back
+#            to 128MB the same way when unset, so one run's value never leaks
+#            into the next.
+#            The comparison runs need both indexes cached at once: the
+#            selectivity sweep interleaves brindle and pgvector query by query,
+#            so at 128MB each index evicts the other on every query.
 #
 # The ef_search sweep lives in benches/sql/index_baseline.sql. Every point that
 # reports recall is above K on purpose: a scan returns at most ef_search rows, so
@@ -65,6 +72,19 @@ cargo pgrx install --release --pg-config "$pg_config" >/dev/null
 echo "==> starting pg$PG (port $port)"
 cargo pgrx start "pg$PG" >/dev/null
 
+# shared_buffers only changes at a restart. Skip the restart when the running
+# value already matches, which is the common case for repeated runs.
+shared_buffers="${SHARED_BUFFERS:-128MB}"
+running_sb="$("$bindir/psql" --host "$host" --port "$port" --dbname postgres -XAtq \
+  -c "SELECT setting::bigint * 8192 = pg_size_bytes('$shared_buffers') FROM pg_settings WHERE name = 'shared_buffers'")"
+if [[ "$running_sb" != "t" ]]; then
+  echo "==> setting shared_buffers = $shared_buffers (restart)"
+  "$bindir/psql" --host "$host" --port "$port" --dbname postgres -XAtq \
+    -c "ALTER SYSTEM SET shared_buffers = '$shared_buffers'" >/dev/null
+  cargo pgrx stop "pg$PG" >/dev/null
+  cargo pgrx start "pg$PG" >/dev/null
+fi
+
 db="brindle_bench"
 "$bindir/dropdb" --host "$host" --port "$port" --if-exists "$db" >/dev/null 2>&1 || true
 "$bindir/createdb" --host "$host" --port "$port" "$db"
@@ -73,7 +93,7 @@ cat <<EOF
 
 Brindle index baseline
   commit   $(git rev-parse --short HEAD)$([[ -n "$(git status --porcelain)" ]] && echo ' (dirty tree)')
-  postgres $("$bindir/postgres" --version | awk '{print $3}')
+  postgres $("$bindir/postgres" --version | awk '{print $3}'), shared_buffers $("$bindir/psql" --host "$host" --port "$port" --dbname "$db" -XAtqc 'SHOW shared_buffers')
   rows     $ROWS x $DIMS dims
   queries  $QUERIES per ef_search point, k = $K
 EOF
