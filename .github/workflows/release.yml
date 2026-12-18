@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  PGRX_VERSION: "0.12.9"
+  PGRX_VERSION: "0.20.1"  # must match the pgrx pin in Cargo.toml and ci.yml
 
 jobs:
   # Fail fast if the tag doesn't match Cargo.toml, before spending matrix build time.
@@ -35,9 +35,8 @@ jobs:
   package:
     name: Package pg${{ matrix.pg }}
     needs: check-version
-    # Pinned for the same reason as CI's pgrx jobs: on ubuntu-latest (26.04+)
-    # libclang 21 breaks the bindgen pgrx 0.12.9 pins. Also keeps the shipped
-    # .so built against 24.04's older glibc, so it loads on more hosts.
+    # Pinned with CI's pgrx jobs (see ci.yml for the libclang history). Also keeps
+    # the shipped .so built against 24.04's older glibc, so it loads on more hosts.
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
