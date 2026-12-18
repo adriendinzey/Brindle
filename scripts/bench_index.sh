@@ -28,13 +28,14 @@
 #            uniform random, which in high dimensions is the worst case a graph
 #            index can face and says more about the fixture than the index
 #   PG       Postgres major to use              (default 17)
-#   SHARED_BUFFERS  the server's shared_buffers (default 128MB, Postgres's own
-#            default). Applied with ALTER SYSTEM and a restart, and set back
-#            to 128MB the same way when unset, so one run's value never leaks
-#            into the next.
-#            The comparison runs need both indexes cached at once: the
+#   SHARED_BUFFERS  the server's shared_buffers, with a unit (e.g. 1GB).
+#            Applied with ALTER SYSTEM and a restart. It stays set in this
+#            worktree's cluster -- for pgx.sh tests too -- until a run without
+#            it, which resets it to the cluster's own setting the same way.
+#            The comparison runs want both indexes cached at once: the
 #            selectivity sweep interleaves brindle and pgvector query by query,
-#            so at 128MB each index evicts the other on every query.
+#            and at Postgres's default 128MB the two indexes and the heap do
+#            not fit together, so the arms that rely on the cache slow down.
 #
 # The ef_search sweep lives in benches/sql/index_baseline.sql. Every point that
 # reports recall is above K on purpose: a scan returns at most ef_search rows, so
@@ -72,17 +73,39 @@ cargo pgrx install --release --pg-config "$pg_config" >/dev/null
 echo "==> starting pg$PG (port $port)"
 cargo pgrx start "pg$PG" >/dev/null
 
-# shared_buffers only changes at a restart. Skip the restart when the running
-# value already matches, which is the common case for repeated runs.
-shared_buffers="${SHARED_BUFFERS:-128MB}"
-running_sb="$("$bindir/psql" --host "$host" --port "$port" --dbname postgres -XAtq \
-  -c "SELECT setting::bigint * 8192 = pg_size_bytes('$shared_buffers') FROM pg_settings WHERE name = 'shared_buffers'")"
-if [[ "$running_sb" != "t" ]]; then
-  echo "==> setting shared_buffers = $shared_buffers (restart)"
-  "$bindir/psql" --host "$host" --port "$port" --dbname postgres -XAtq \
-    -c "ALTER SYSTEM SET shared_buffers = '$shared_buffers'" >/dev/null
+# shared_buffers only changes at a restart, so restart only when the running
+# value is not the one asked for. Unset means "whatever the cluster's own
+# config says": reset any value an earlier run left in postgresql.auto.conf.
+pg_psql() { "$bindir/psql" --host "$host" --port "$port" --dbname postgres -XAtq -v ON_ERROR_STOP=1 "$@"; }
+if [[ -n "${SHARED_BUFFERS:-}" ]]; then
+  [[ "$SHARED_BUFFERS" =~ ^[0-9]+(kB|MB|GB|TB)$ ]] \
+    || { echo "error: SHARED_BUFFERS needs a unit, e.g. 1GB (got '$SHARED_BUFFERS')" >&2; exit 1; }
+  sb_ok="$(pg_psql -v sb="$SHARED_BUFFERS" <<'SQL'
+SELECT pg_size_bytes(current_setting('shared_buffers')) = pg_size_bytes(:'sb');
+SQL
+)"
+  sb_sql="ALTER SYSTEM SET shared_buffers = :'sb';"
+else
+  sb_ok="$(pg_psql <<'SQL'
+SELECT NOT EXISTS (SELECT 1 FROM pg_file_settings
+                   WHERE name = 'shared_buffers' AND sourcefile LIKE '%postgresql.auto.conf');
+SQL
+)"
+  sb_sql="ALTER SYSTEM RESET shared_buffers;"
+fi
+if [[ "$sb_ok" != "t" ]]; then
+  echo "==> setting shared_buffers = ${SHARED_BUFFERS:-the cluster default} (restart)"
+  pg_psql -v sb="${SHARED_BUFFERS:-}" <<<"$sb_sql" >/dev/null
   cargo pgrx stop "pg$PG" >/dev/null
-  cargo pgrx start "pg$PG" >/dev/null
+  if ! cargo pgrx start "pg$PG" >/dev/null; then
+    # ALTER SYSTEM already wrote the value, so every later start would fail the
+    # same way -- including the run meant to reset it. Take it back out by hand.
+    sed -i '/^shared_buffers[[:space:]]*=/d' "$PGRX_HOME/data-$PG/postgresql.auto.conf"
+    cargo pgrx start "pg$PG" >/dev/null || true
+    echo "error: Postgres would not start with shared_buffers = $SHARED_BUFFERS;" \
+         "removed it from postgresql.auto.conf" >&2
+    exit 1
+  fi
 fi
 
 db="brindle_bench"
