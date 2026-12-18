@@ -26,7 +26,7 @@ body:
     id: brindle-version
     attributes:
       label: Brindle version / commit
-      placeholder: 0.0.1, or a git SHA
+      placeholder: 0.1.0, or a git SHA
     validations:
       required: true
 
