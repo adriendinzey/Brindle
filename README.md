@@ -167,16 +167,16 @@ same rows and same ground truth on every side:
 *recall@10 / median latency.* **Recall is the result.** Under a correlated
 filter Brindle finds more of the true neighbours than either pgvector strategy
 at every selectivity — at 1%, eight times as many as iterative scan, in about
-the same time. Given its best scan budget, pgvector's iterative scan reaches
-0.800 at 163 ms.
+the same time. Even given its best scan budget, pgvector's iterative scan stays
+below Brindle's recall at about three times its latency.
 
 **Latency is a known regression.** Moving the index into Postgres pages turned
 each predicate check into a buffer read, and the filtered traversal checks
 neighbours of neighbours, re-reading nodes it has already seen: a typical 1%
 query now touches about 233 000 cached pages. On the earlier in-memory format
 the 1% query took about 3 ms and beat the exact scan eightfold; today it is
-three and a half times slower than that scan, and Brindle loses to the exact
-scan everywhere below 50% selectivity. Recall is untouched — same graph, same
+three and a half times slower than that scan, and under a correlated filter
+Brindle loses to the exact scan everywhere below 50% selectivity. Recall is untouched — same graph, same
 traversal — and the fixes are in how the scan reads pages, not in the search;
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#why-filtered-latency-regressed) has the
 mechanism.
@@ -185,9 +185,9 @@ mechanism.
 sprinkled through every neighbourhood — pgvector's iterative scan matches or
 beats Brindle's recall in five of the eight measured cells and is faster in all
 of them. It should win there: with matches everywhere there is nothing for
-predicate-aware traversal to be clever about. Post-filtering is the cheapest arm
-at every tight point while answering a different, wrong question at 0.030<!--local,1,64,pgv_post,recall-->
-recall. pgvector's build is randomised, so its columns move between builds while
+predicate-aware traversal to be clever about. Under either filter,
+post-filtering is the cheapest arm at every tight point with the default beam,
+while answering a different, wrong question — 0.030<!--local,1,64,pgv_post,recall--> recall at 1% correlated. pgvector's build is randomised, so its columns move between builds while
 Brindle's do not.
 
 The method, the full sweep at two `ef_search` points, the build-to-build range,

@@ -26,7 +26,10 @@ SHARED_BUFFERS=1GB PGVECTOR=1 scripts/bench_index.sh                   # uniform
 sections that are their own run sets under their own commands, named where they
 appear: the filtered-search section near the end, the insert-cost table, and the
 before-and-after table for paged storage, whose "before" column is quoted from
-the previous version of this file. A few figures are deliberately drawn from
+the previous version of this file. One more run set is quoted only to show what
+the default buffer size does: the same four commands with `SHARED_BUFFERS`
+unset, cited where it appears (the `shared_buffers` notes, and one pgvector
+build in the recall-range table). A few figures are deliberately drawn from
 outside any of them, and each says so where it appears: the pgvector recall
 table across repeated builds, which is multi-run by construction because its
 subject is how far a randomised build moves; the plpgsql timing floor of
@@ -39,7 +42,7 @@ Postgres, generates the data, and prints the tables below. Dropping
 `PGVECTOR=1` runs the same measurement without the comparison; keeping it needs
 pgvector installed into the same PostgreSQL (`make && make install` with
 `PG_CONFIG` pointing at the pgrx install). Knobs (`ROWS`, `DIMS`, `QUERIES`,
-`K`, `SHAPE`, `PG`) are documented at the top of the script.
+`K`, `SHAPE`, `PG`, `SHARED_BUFFERS`) are documented at the top of the script.
 
 That "one run set" rule is not pedantry. An earlier draft of this file quoted
 build times and latencies from three different runs under a single commit
@@ -65,16 +68,17 @@ this file should ever gate a merge.
 | Index params | defaults: `m = 16`, `ef_construction = 64` |
 
 **Why `shared_buffers` is raised.** Both indexes are now read through the
-shared buffer cache, and Postgres's default 128 MB cannot hold Brindle's index
-and pgvector's at once (76 MB and 79 MB in the filtered run). The filtered sweep
-alternates the two engines query by query, so at the default each index evicts
-the other on every query and the latency columns measure the eviction: a run at
-128 MB put Brindle's 1% correlated query at 53 ms, where the same query with its
-pages cached takes under 3 ms. 1 GB holds both indexes and both tables, which is
-how anyone running either extension would size the server, and it treats the
-two engines alike. The interim format never hit this because it kept its own
-copy outside the buffer cache. [Caveats](#caveats-specific-to-this-comparison)
-has the 128 MB figures.
+shared buffer cache, and Postgres's default 128 MB cannot hold the filtered
+run's two indexes (79 MB for pgvector's, and about 76 MB for Brindle's by an
+out-of-band `pg_relation_size`) together with the heap. The filtered sweep
+alternates the engines query by query, so at the default they compete for the
+cache: the exact scan ran markedly slower than at 1 GB at every selectivity,
+and pgvector's iterative scan at 1% correlated. Brindle's own figures barely moved, which is how the regression
+described in that section was found — it is not a caching effect. 1 GB holds
+both indexes and both tables, which is how anyone running either extension
+would size the server, and it treats the engines alike. The interim format
+never met this because it kept its own copy outside the buffer cache.
+[Caveats](#caveats-specific-to-this-comparison) has the 128 MB figures.
 
 The `ef_search` sweep starts at 16 rather than 10 on purpose: a scan returns at
 most `ef_search` rows, so a sweep point below `k` would measure that ceiling
@@ -497,7 +501,8 @@ for the predicate, the distance, the deletion flag, and the predicate once more.
 
 Measured out of band with `EXPLAIN (ANALYZE, BUFFERS)` against the database the
 run above left behind: a typical 1% correlated query touches **233 419** shared
-buffers — about 24 times the whole 76 MB index — where the same query vector
+buffers — about 24 times the whole index, which is about 76 MB by
+`pg_relation_size` in the same session — where the same query vector
 unfiltered touches **1 492**. Every one is a cache hit; the time is the cost of a
 buffer visit multiplied by the number of visits. A query whose vector already
 sits inside the matching region rarely needs the two-hop scan. The first query
@@ -615,8 +620,8 @@ and § 2(d).
   sweep alternates the engines query by query, so at Postgres's default 128 MB
   Brindle's and pgvector's indexes evict each other. A run at the default put
   pgvector's iterative scan at about 85 ms at 1% correlated and the exact scan at
-  about 27 ms — both slower than here because they kept losing their cached
-  pages. Brindle measured about 53 ms at the default too: its regression is not a
+  about 27 ms — both slower than here, consistent with losing cached pages to
+  the other index and the heap. Brindle measured about 53 ms at the default too: its regression is not a
   caching effect, which is how this re-measurement found it.
 - **pgvector's index must not spill.** It builds inside `maintenance_work_mem`
   and warns when it does not fit; the first run of this sweep left the default
@@ -626,8 +631,9 @@ and § 2(d).
   `off`: the scan-budget and rebuild blocks reset it before the report runs. The
   measured `pgv_iter` arm ran at `relaxed_order`, as below.
 - `hnsw.iterative_scan = relaxed_order`, which is the better of pgvector's two
-  modes here — measured, `strict_order` reaches 0.137 against `relaxed_order`'s
-  0.800 at an open scan budget on this build — with `hnsw.ef_search` 64, above
+  modes here — measured, `strict_order` falls far below `relaxed_order` at an
+  open scan budget on this build (the last two rows of the scan-budget table) —
+  with `hnsw.ef_search` 64, above
   pgvector's own default of 40. Scan-budget settings are at their defaults in the
   tables above, and their effect is measured by the harness rather than asserted.
 - **`brindle.ef_search` and `hnsw.ef_search` do not budget the same thing.**
@@ -683,8 +689,8 @@ and § 2(d).
 ## Follow-ups this baseline argues for
 
 - **Filtered latency — first.** Paged storage made a typical 1% correlated query
-  read about 233 000 cached pages, and Brindle slower than an exact scan below
-  50% selectivity. The fixes are listed in
+  read about 233 000 cached pages, and Brindle slower than an exact scan under
+  a correlated filter below 50% selectivity. The fixes are listed in
   [Why filtered latency regressed](#why-filtered-latency-regressed), cheapest
   first; none needs to change recall, and the selectivity sweep above is the
   measurement to re-run after each.
