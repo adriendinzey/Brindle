@@ -26,18 +26,16 @@ predicate **into** the graph traversal, so the search budget is spent on rows
 that can actually be answers and recall stays high under selective filters.
 
 > **Status: working, and not production-ready.** A learning-grade project built
-> in the open. Vector search and filtered vector search work end to end from
-> SQL; durable paged storage, hybrid ranking at the SQL level, and quantization
-> do not exist yet. [docs/ROADMAP.md](docs/ROADMAP.md) tracks what is built,
+> in the open. Vector search, filtered vector search and hybrid (vector +
+> full-text) ranking work end to end from SQL, on an index stored in Postgres
+> pages and WAL-logged, so it survives a crash and reaches replicas.
+> Quantization exists as a tested core module; the index does not use it yet.
+> Filtered queries got much slower when the index moved to paged storage, for a
+> known cause (see [Does it actually work?](#does-it-actually-work)) that does
+> not touch recall.
+> [docs/ROADMAP.md](docs/ROADMAP.md) tracks what is built,
 > [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the measured numbers, and the
 > honest caveats are in **[Where it stands](#where-it-stands)** below.
-
-> ⚠️ **On Windows, build inside WSL2 on the Linux-native filesystem.** Clone to
-> `~/code/brindle` (ext4) and develop there — not under `/mnt/c` or `/mnt/d`.
-> `cargo`/`rustc` touch thousands of small files, and Windows drives are reached
-> from WSL over the slow 9P protocol, so builds on `/mnt/*` are commonly 5–10×
-> slower than on the native filesystem. Full setup:
-> [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## Why another Postgres vector extension?
 
@@ -46,8 +44,8 @@ The space is mature — [pgvector](https://github.com/pgvector/pgvector),
 [VectorChord](https://github.com/tensorchord/VectorChord) are all excellent.
 Brindle deliberately does **not** compete on raw QPS or quantization. It targets
 the one thing they all still handle awkwardly: **arbitrary metadata filtering
-combined with vector search**, plus hybrid lexical+semantic ranking in a single
-index. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full rationale and
+combined with vector search**, plus hybrid lexical + semantic ranking in a single
+SQL call. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full rationale and
 competitive analysis.
 
 ## Design pillars
@@ -56,8 +54,7 @@ competitive analysis.
    HNSW that keeps the matching-node subgraph navigable under predicates.
    ([docs/FILTERING.md](docs/FILTERING.md))
 2. **Hybrid ranking** — vector + PostgreSQL full-text, fused with Reciprocal
-   Rank Fusion. *The fusion core is implemented and tested; the SQL surface
-   (`brindle_hybrid()`) is not built yet.*
+   Rank Fusion, in one call: `brindle_hybrid()`.
 3. **Honest engineering** — `Result`-based error handling, no `unwrap()` in hot
    paths, zero-allocation distance kernels, benchmark-driven claims.
 4. **Drop-in friendly** — its own `brindle_vector` type speaks pgvector's text
@@ -67,7 +64,9 @@ competitive analysis.
 ## Quick start (dev)
 
 Brindle is built with [`pgrx`](https://github.com/pgcentralfoundation/pgrx).
-Building is best done on Linux / WSL2 / macOS (not native Windows).
+Building is best done on Linux / WSL2 / macOS (not native Windows). On
+Windows, clone and build inside WSL2 on the Linux filesystem (`~/code/...`),
+not under `/mnt/c`: `cargo` over the 9P mount is commonly 5–10× slower.
 
 ```bash
 # one-time toolchain setup
@@ -123,6 +122,32 @@ refused at `CREATE INDEX` rather than silently ignored — see
 Full setup notes (toolchain, the WSL2 native-filesystem loop, and parallel
 development) live in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
+## Hybrid search
+
+`brindle_hybrid()` runs a Brindle vector search and a Postgres full-text search
+over the same table and fuses their *ranks* with Reciprocal Rank Fusion, so a
+row both signals agree on outranks a row only one of them likes:
+
+```sql
+SELECT h.id, h.score, h.vector_rank, h.text_rank
+FROM brindle_hybrid(
+         'products', 'id', 'embedding', 'tsv',   -- table; id, vector, text columns
+         'wireless headphones',                  -- full-text query
+         '[0,0.7,0.9,0.6,0,0,0.8,0]'::brindle_vector,
+         k => 5, config => 'english'
+     ) AS h;
+```
+
+The vector column must be a `brindle_vector` with a Brindle index on it: the
+distance operator is read from that index's operator class, so the vector side
+orders the way the index does. The text column can be a `tsvector` or plain
+text. `vector_rank` and `text_rank` show which signal surfaced each row (`NULL`
+means that side missed it).
+
+**[examples/rag/](examples/rag/README.md)** is a five-minute walkthrough of
+filtered and hybrid retrieval on a 16-row catalog with checked-in embeddings
+(no model, no API key), showing the exact output of every query.
+
 ## Does it actually work?
 
 The design targets recall under a filter that correlates with the embedding — a
@@ -134,28 +159,36 @@ same rows and same ground truth on every side:
 
 | rows matching the filter | Brindle | pgvector iterative | pgvector post-filter | exact scan |
 |---|---|---|---|---|
-| 50% | **0.940** / 0.88 ms | 0.810 / 0.95 ms | 0.660 / 0.97 ms | 1.000 / 40.1 ms |
-| 10% | **0.770** / 2.26 ms | 0.687 / 5.85 ms | 0.193 / 0.99 ms | 1.000 / 28.9 ms |
-| 5% | **0.693** / 2.31 ms | 0.607 / 6.10 ms | 0.120 / 0.96 ms | 1.000 / 27.3 ms |
-| 1% | **0.940** / 3.20 ms | 0.117 / 60.0 ms | 0.030 / 1.01 ms | 1.000 / 25.9 ms |
+| 50% | **0.940** / 1.75 ms | 0.843 / 0.93 ms | 0.687 / 1.03 ms | 1.000 / 31.0 ms |
+| 10% | **0.770** / 36.3 ms | 0.660 / 6.24 ms | 0.170 / 1.08 ms | 1.000 / 18.3 ms |
+| 5% | **0.693** / 39.3 ms | 0.653 / 7.70 ms | 0.113 / 1.12 ms | 1.000 / 16.5 ms |
+| 1% | **0.940** / 52.4 ms | 0.117 / 55.7 ms | 0.030 / 1.11 ms | 1.000 / 15.2 ms |
 
-*recall@10 / median latency.* The honest comparison at the tight end is against
-the **exact scan**, not the ANN index: at 1% selectivity a plain sequential scan
-is both perfect and more than twice as fast as pgvector's iterative scan.
-Brindle is about eight times faster than that exact scan at 0.940<!--local,1,64,brindle,recall--> of its recall — a stated
-recall loss for most of an order of magnitude in latency. Given its best
-configuration, pgvector's iterative scan reaches 0.773 at 140 ms.
+*recall@10 / median latency.* **Recall is the result.** Under a correlated
+filter Brindle finds more of the true neighbours than either pgvector strategy
+at every selectivity — at 1%, eight times as many as iterative scan, in about
+the same time. Even given its best scan budget, pgvector's iterative scan stays
+below Brindle's recall at about three times its latency.
+
+**Latency is a known regression.** Moving the index into Postgres pages turned
+each predicate check into a buffer read, and the filtered traversal checks
+neighbours of neighbours, re-reading nodes it has already seen: a typical 1%
+query now touches about 233 000 cached pages. On the earlier in-memory format
+the 1% query took about 3 ms and beat the exact scan eightfold; today it is
+three and a half times slower than that scan, and under a correlated filter
+Brindle loses to the exact scan everywhere below 50% selectivity. Recall is untouched — same graph, same
+traversal — and the fixes are in how the scan reads pages, not in the search;
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#why-filtered-latency-regressed) has the
+mechanism.
 
 **Where it does not win.** With an *uncorrelated* filter — matching rows
-sprinkled through every neighbourhood — Brindle is hard to separate from pgvector: against iterative scan it wins four of the eight cells and loses four.
-Iterative scan is ahead at 1% with the default beam, and both pgvector arms reach
-a perfect score at the wide beam where Brindle sits a hair below. It should lose there; with
-matches everywhere there is nothing for predicate-aware traversal to be clever
-about. Post-filtering is the cheapest arm at every tight point while answering a
-different, wrong question at 0.030<!--local,1,64,pgv_post,recall--> recall. And these are **warm** figures, measured
-before paged storage, when a freshly connected backend paid about 58 ms to decode
-the index before its first query (see below). pgvector's build is
-randomised, so its columns move between builds while Brindle's do not.
+sprinkled through every neighbourhood — pgvector's iterative scan matches or
+beats Brindle's recall in five of the eight measured cells and is faster in all
+of them. It should win there: with matches everywhere there is nothing for
+predicate-aware traversal to be clever about. Under either filter,
+post-filtering is the cheapest arm at every tight point with the default beam,
+while answering a different, wrong question — 0.030<!--local,1,64,pgv_post,recall--> recall at 1% correlated. pgvector's build is randomised, so its columns move between builds while
+Brindle's do not.
 
 The method, the full sweep at two `ef_search` points, the build-to-build range,
 and the caveats are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), regenerated by
@@ -163,27 +196,23 @@ one command.
 
 ## Where it stands
 
-Measured on 100 000 rows × 128 dimensions, clustered, against pgvector 0.8.0 on
-the same rows, queries and ground truth at matched `m`/`ef_construction`
-([docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the method and the caveats):
+Unfiltered, on the same 100 000 rows × 128 dimensions (clustered), against
+pgvector 0.8.0 on the same rows, queries and ground truth at matched
+`m`/`ef_construction` ([docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the method
+and the caveats):
 
 | `ef_search` = 64 | Brindle | pgvector |
 |---|---|---|
-| query latency p50 | **0.34 ms** warm · **57.9 ms** cold | 0.60 ms |
-| recall@10 | 0.966 | 0.978 |
-| index size | 77 MB | 79 MB |
-| build (single-threaded both sides) | 106 s | 39 s |
+| query latency p50 | 0.69 ms | **0.56 ms** |
+| recall@10 | 0.966 | 0.954 – 0.990 across 14 builds |
+| index size | **73 MB** | 79 MB |
+| build (single-threaded both sides) | 108 s | **39 s** |
 
-**These figures predate paged storage.** They were measured when a backend
-decoded the whole index into memory on its first scan — the cold figure — and
-answered later queries from that private ~89 MB copy — the warm one, faster than
-pgvector partly because of memory pgvector does not spend. The index now lives
-in Postgres pages ([docs/STORAGE.md](docs/STORAGE.md)) and is read through the
-shared buffer cache, as pgvector's is, so there is no longer a cold first query
-or a per-connection copy. Recall should not move: the search and the graph are
-the same, and the storage tests check that a paged index returns the in-memory
-graph's results exactly. Latency, build time and index size have not been
-re-measured on the new format.
+Both indexes are read through the shared buffer cache, so this is like storage
+against like: no cold first query and no per-connection copy on either side.
+Brindle is within about a quarter of pgvector's latency at the same recall —
+pgvector's randomised build lands anywhere in that range, Brindle's seeded one
+at 0.966 every time — and builds about 2.8× slower, single-threaded.
 
 ### What works
 
@@ -199,22 +228,30 @@ re-measured on the new format.
   of the same query, including for rows whose vector is `NULL` — those cannot be
   ranked, so they are stored beside the graph rather than in it. A *ranked* scan
   omits them, and returns at most `brindle.ef_search` rows in any case.
-- Writes are WAL-logged, so the index survives a crash and reaches replicas.
+- Hybrid vector + full-text ranking with `brindle_hybrid()`.
+- The index lives in Postgres pages and is read through the shared buffer
+  cache, as pgvector's is. Every page change is WAL-logged, so the index
+  survives a crash and reaches replicas.
 
 ### What does not
 
+- **Filtered queries are slow since paged storage** whenever the search has to
+  leave the query's neighbourhood — tens of milliseconds at tight correlated
+  filters, slower than an exact scan. See
+  [Does it actually work?](#does-it-actually-work).
 - **Writes to one index are serialized.** Concurrent `INSERT`s into the same
   indexed table queue behind each other for the length of each row's insert;
   reads are never blocked. A bulk load is far faster as `COPY` followed by
   `CREATE INDEX` than as inserts into an existing index.
 - **`VACUUM` does not reclaim space.** It tombstones deleted rows in place, so an
   index under heavy churn grows until it is rebuilt with `REINDEX`.
-- **No hybrid SQL surface yet** — the RRF core is implemented and tested, but
-  `brindle_hybrid()` is not built.
-- **No quantization**, so vectors are stored at full `float4` width.
+- **Quantization is not in the index yet.** RaBitQ 1-bit codes with exact
+  re-rank are implemented and tested in the core crate
+  (`crates/brindle-core/src/quantize.rs`), but the index still stores vectors at
+  full `float4` width.
 - Recall is a property of the dataset as much as the index: on a *uniform*
   128-dimensional fixture, recall@10 is 0.375 at `ef_search = 64` — and pgvector
-  scores the same on the same data, because distances concentrate and a greedy
+  scores 0.363 on the same data, because distances concentrate and a greedy
   graph walk has no gradient to follow. `docs/BENCHMARKS.md` measures this
   directly rather than quietly picking a friendlier fixture.
 

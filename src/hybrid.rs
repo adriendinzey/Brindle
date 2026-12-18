@@ -1,6 +1,6 @@
 //! Hybrid search: fuse vector similarity and full-text relevance with RRF.
 //!
-//! [`brindle_hybrid`] is the SQL surface over [`brindle_core::fusion`]. It runs
+//! `brindle_hybrid()` is the SQL surface over [`brindle_core::fusion`]. It runs
 //! two ranked searches over one table — nearest-neighbour by the Brindle index
 //! and lexical relevance by Postgres full-text search — and fuses their *ranks*
 //! (not their scores) with Reciprocal Rank Fusion, so a row that both signals
@@ -22,13 +22,13 @@
 //! interpolated. Every *identifier* — the table, the id/vector/text columns, and
 //! the distance operator's schema — is quoted by Postgres itself (`quote_ident`,
 //! and the operator is read from the catalog), so no caller string can alter the
-//! statement. See [`resolve`].
+//! statement. See `resolve`.
 //!
 //! # Choosing the distance operator
 //!
 //! The vector search must order by the *same* operator the index was built with,
 //! or the planner will not use the index. Rather than take a metric parameter
-//! that could disagree with the index, [`resolve`] reads the ordering operator
+//! that could disagree with the index, `resolve` reads the ordering operator
 //! straight off the Brindle index's operator class, and requires such an index.
 
 use std::collections::HashMap;
