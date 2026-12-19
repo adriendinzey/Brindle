@@ -136,15 +136,13 @@ in the order they landed.
 
   On 100 000 rows × 128 dimensions with a correlated filter at 1% selectivity,
   Brindle answers at recall@10 of 0.940 where pgvector's iterative scan reaches
-  0.117, at about the same latency (52.4 ms against 55.7 ms); given its best
-  scan budget pgvector reaches 0.800 at 163 ms. The exact sequential scan --
-  perfect by definition -- takes 15.2 ms, which is faster than either index at
-  that point. On the interim in-memory format the same Brindle query took
-  3.2 ms; see Known limitations.
+  0.113, in about an eighth of the time (6.71 ms against 55.2 ms); given its
+  best scan budget pgvector reaches 0.870 at 159 ms. The exact sequential scan
+  -- perfect by definition -- takes 14.5 ms, about twice Brindle's latency.
 
   It does not win everywhere, and the write-up says where. With an
   *uncorrelated* filter pgvector's iterative scan matches or beats Brindle's
-  recall in five of eight cells and is faster in all of them. Post-filtering is
+  recall in six of eight cells and is faster in all of them. Post-filtering is
   the cheapest arm at every tight point with the default beam while answering a
   different question at a recall near zero. pgvector's build is randomised, so
   its figures are reported as a range across rebuilds rather than as a number.
@@ -301,15 +299,26 @@ in the order they landed.
   about 1% at 768 and 1536, and a zero vector about 13% more. Only vectors near
   those extremes take a slower path, at about twice the cost.
 
+- **Filtered search reads each attribute row and neighbor list once per
+  search.** On paged storage every predicate check and neighbor-list read is a
+  buffer visit, and the filtered traversal repeated them: it tested the
+  predicate on a neighbor before checking whether it had already seen it, kept
+  no verdict, and re-read a bridge node's neighbor list from every expansion
+  that reached it. A typical 1% correlated query touched 233 419 shared buffers,
+  and the median one took 52.4 ms, slower than an exact scan. Each search now
+  keeps the verdicts and lists it has read: the same query touches 11 924
+  buffers, the median is 6.71 ms, and every query returns exactly the rows it
+  did before. Unfiltered scans also stop reading attribute rows they never
+  needed.
+
 ### Known limitations
 
-- **Filtered queries regressed in latency with paged storage.** Recall is
-  unchanged, but a filtered search that has to leave the query's neighbourhood
-  reads a page for every predicate check, including checks it has already made:
-  at 1% correlated selectivity a query takes about 52 ms where the in-memory
-  format took about 3 ms, slower than an exact scan. Under a correlated filter
-  Brindle is slower than an exact scan below 50% selectivity. The mechanism is in
-  `docs/BENCHMARKS.md`.
+- **Filtered queries are slower than on the interim in-memory format.** At 1%
+  correlated selectivity a query takes about 6.7 ms where the in-memory format
+  took about 3.2 ms; at `ef_search` 256 it is slower than an exact scan, and
+  under an uncorrelated filter pgvector's iterative scan is faster. Under that
+  filter most of the remaining cost is reading each candidate's attribute row
+  from its element page; `docs/BENCHMARKS.md` has the figures.
 - Inserts into an existing index cost about 6 ms a row at 32 dimensions whatever
   the index size, and no longer get cheaper when batched in one transaction.
 - A scan returns at most `brindle.ef_search` rows, so a larger `LIMIT` — or an
