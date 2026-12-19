@@ -30,9 +30,9 @@ that can actually be answers and recall stays high under selective filters.
 > full-text) ranking work end to end from SQL, on an index stored in Postgres
 > pages and WAL-logged, so it survives a crash and reaches replicas.
 > Quantization exists as a tested core module; the index does not use it yet.
-> Filtered queries got much slower when the index moved to paged storage, for a
-> known cause (see [Does it actually work?](#does-it-actually-work)) that does
-> not touch recall.
+> Filtered queries got much slower when the index moved to paged storage; a fix
+> has since recovered most of that, and
+> [Does it actually work?](#does-it-actually-work) has the numbers.
 > [docs/ROADMAP.md](docs/ROADMAP.md) tracks what is built,
 > [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the measured numbers, and the
 > honest caveats are in **[Where it stands](#where-it-stands)** below.
@@ -159,35 +159,35 @@ same rows and same ground truth on every side:
 
 | rows matching the filter | Brindle | pgvector iterative | pgvector post-filter | exact scan |
 |---|---|---|---|---|
-| 50% | **0.940** / 1.75 ms | 0.843 / 0.93 ms | 0.687 / 1.03 ms | 1.000 / 31.0 ms |
-| 10% | **0.770** / 36.3 ms | 0.660 / 6.24 ms | 0.170 / 1.08 ms | 1.000 / 18.3 ms |
-| 5% | **0.693** / 39.3 ms | 0.653 / 7.70 ms | 0.113 / 1.12 ms | 1.000 / 16.5 ms |
-| 1% | **0.940** / 52.4 ms | 0.117 / 55.7 ms | 0.030 / 1.11 ms | 1.000 / 15.2 ms |
+| 50% | **0.940** / 1.42 ms | 0.843 / 0.91 ms | 0.690 / 1.00 ms | 1.000 / 30.3 ms |
+| 10% | **0.770** / 3.97 ms | 0.663 / 5.61 ms | 0.173 / 1.04 ms | 1.000 / 17.7 ms |
+| 5% | **0.693** / 4.34 ms | 0.627 / 6.10 ms | 0.117 / 1.01 ms | 1.000 / 15.9 ms |
+| 1% | **0.940** / 6.71 ms | 0.113 / 55.2 ms | 0.033 / 1.04 ms | 1.000 / 14.5 ms |
 
 *recall@10 / median latency.* **Recall is the result.** Under a correlated
 filter Brindle finds more of the true neighbours than either pgvector strategy
-at every selectivity — at 1%, eight times as many as iterative scan, in about
-the same time. Even given its best scan budget, pgvector's iterative scan stays
-below Brindle's recall at about three times its latency.
+at every selectivity — at 1%, eight times as many as iterative scan, in about an
+eighth of the time — and from 10% down, at this default beam, it is also faster
+than both iterative scan and the exact scan. Even given its best scan budget, pgvector's iterative
+scan stays below Brindle's recall at more than twenty times its latency.
 
-**Latency is a known regression.** Moving the index into Postgres pages turned
-each predicate check into a buffer read, and the filtered traversal checks
-neighbours of neighbours, re-reading nodes it has already seen: a typical 1%
-query now touches about 233 000 cached pages. On the earlier in-memory format
-the 1% query took about 3 ms and beat the exact scan eightfold; today it is
-three and a half times slower than that scan, and under a correlated filter
-Brindle loses to the exact scan everywhere below 50% selectivity. Recall is untouched — same graph, same
-traversal — and the fixes are in how the scan reads pages, not in the search;
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md#why-filtered-latency-regressed) has the
-mechanism.
+**Latency, after a regression and a fix.** Moving the index into Postgres pages
+first made filtered search far slower: every predicate check became a buffer
+read, and the traversal re-read nodes it had already seen. A filtered search now
+reads each row and neighbour list at most once, which brought the latencies
+above back under the exact scan without changing a single result. It is still
+about twice what the earlier in-memory format measured at 1%, and with a wide
+beam (`ef_search` 256) the 1% query is slower than the exact scan;
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md#filtered-search-the-regression-and-the-fix)
+has the mechanism, the before-and-after figures and what is left.
 
 **Where it does not win.** With an *uncorrelated* filter — matching rows
 sprinkled through every neighbourhood — pgvector's iterative scan matches or
-beats Brindle's recall in five of the eight measured cells and is faster in all
+beats Brindle's recall in six of the eight measured cells and is faster in all
 of them. It should win there: with matches everywhere there is nothing for
 predicate-aware traversal to be clever about. Under either filter,
 post-filtering is the cheapest arm at every tight point with the default beam,
-while answering a different, wrong question — 0.030<!--local,1,64,pgv_post,recall--> recall at 1% correlated. pgvector's build is randomised, so its columns move between builds while
+while answering a different, wrong question — 0.033<!--local,1,64,pgv_post,recall--> recall at 1% correlated. pgvector's build is randomised, so its columns move between builds while
 Brindle's do not.
 
 The method, the full sweep at two `ef_search` points, the build-to-build range,
@@ -203,16 +203,17 @@ and the caveats):
 
 | `ef_search` = 64 | Brindle | pgvector |
 |---|---|---|
-| query latency p50 | 0.69 ms | **0.56 ms** |
-| recall@10 | 0.966 | 0.954 – 0.990 across 14 builds |
+| query latency p50 | 0.62 ms | **0.55 ms** |
+| recall@10 | 0.966 | 0.954 – 0.990 across 15 builds |
 | index size | **73 MB** | 79 MB |
 | build (single-threaded both sides) | 108 s | **39 s** |
 
 Both indexes are read through the shared buffer cache, so this is like storage
 against like: no cold first query and no per-connection copy on either side.
-Brindle is within about a quarter of pgvector's latency at the same recall —
-pgvector's randomised build lands anywhere in that range, Brindle's seeded one
-at 0.966 every time — and builds about 2.8× slower, single-threaded.
+Brindle is within about an eighth of pgvector's latency and builds about 2.8×
+slower, single-threaded. On recall, this run's pgvector build is ahead — 0.986
+against 0.966 at `ef_search` 64 — but pgvector's randomised build lands anywhere
+in the range above, while Brindle's seeded one gives 0.966 every time.
 
 ### What works
 
@@ -235,9 +236,9 @@ at 0.966 every time — and builds about 2.8× slower, single-threaded.
 
 ### What does not
 
-- **Filtered queries are slow since paged storage** whenever the search has to
-  leave the query's neighbourhood — tens of milliseconds at tight correlated
-  filters, slower than an exact scan. See
+- **Filtered queries are slower than before paged storage** — about twice the
+  earlier in-memory format's latency at a tight correlated filter, and slower
+  than pgvector's iterative scan under an uncorrelated one. See
   [Does it actually work?](#does-it-actually-work).
 - **Writes to one index are serialized.** Concurrent `INSERT`s into the same
   indexed table queue behind each other for the length of each row's insert;
@@ -251,7 +252,7 @@ at 0.966 every time — and builds about 2.8× slower, single-threaded.
   full `float4` width.
 - Recall is a property of the dataset as much as the index: on a *uniform*
   128-dimensional fixture, recall@10 is 0.375 at `ef_search = 64` — and pgvector
-  scores 0.363 on the same data, because distances concentrate and a greedy
+  scores 0.373 on the same data, because distances concentrate and a greedy
   graph walk has no gradient to follow. `docs/BENCHMARKS.md` measures this
   directly rather than quietly picking a friendlier fixture.
 
