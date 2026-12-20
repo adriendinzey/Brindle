@@ -22,7 +22,9 @@
 //! predicate stays navigable. γ = 1 is a standard HNSW.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::distance::DistanceError;
 use crate::filter::{AttrValue, Predicate};
@@ -1160,8 +1162,10 @@ struct Scratch {
     bridge_neighbors: Vec<NodeRef>,
     /// Non-matching neighbors collected to bridge over.
     bridges: Vec<NodeRef>,
-    /// A node's attribute row, for a predicate test.
-    attrs: Vec<AttrValue>,
+    /// The predicate verdicts this search has already reached.
+    verdicts: PredicateMemo,
+    /// The neighbor lists a filtered search has already read.
+    lists: NeighborMemo,
     /// A base node's vector, held for the node-to-node distances neighbor
     /// selection needs.
     base: Vec<f32>,
@@ -1169,6 +1173,162 @@ struct Scratch {
     cand_neighbors: Vec<NodeRef>,
     /// Scored candidates handed to the selection heuristic during a prune.
     pruning: Vec<Cand>,
+}
+
+/// Every predicate verdict one search has reached, so each node's attributes are
+/// read at most once per search.
+///
+/// The filtered traversal asks about the same node many times: as a neighbor, as
+/// a bridge's neighbor from every bridge that reaches it, and again when it is
+/// admitted to the results. Against the in-memory graph a repeat costs a slice
+/// copy; against the paged store each one is a buffer pin, a share lock and a
+/// page decode, and repeats outnumbered distance computations by a few hundred
+/// to one. A node's attributes do not change while a search runs, so the first
+/// verdict is the answer every time.
+///
+/// Holds verdicts for one predicate only. It lives in a [`Scratch`], which is
+/// built afresh for each search and never handed to a second one.
+///
+/// Holds at most [`MEMO_ENTRIES_CAP`] verdicts; past that a node's row is read
+/// each time it is asked about, as it was before the memo.
+#[derive(Default)]
+struct PredicateMemo {
+    /// A node's attribute row, read on a miss.
+    row: Vec<AttrValue>,
+    /// Verdicts reached so far.
+    known: HashMap<NodeRef, bool, BuildHasherDefault<NodeRefHasher>>,
+}
+
+/// The neighbor lists one filtered search has already read, so on each layer
+/// it filters, the search reads a list from the store at most once.
+///
+/// Bridging reads a non-matching neighbor's list from every expansion that
+/// reaches it, and the rescue pass re-reads the lists of nodes it already
+/// expanded. Under a correlated filter that came to about eleven reads per
+/// distinct list, and a paged store pays two buffer visits for each (the element
+/// for the chunk address, then the chunk). A reader is already entitled to a
+/// stale graph (`docs/STORAGE.md` § 8.2), so reusing the first read for the rest
+/// of the search shows it nothing a slower search could not have seen.
+///
+/// The unfiltered path expands each node once and reads no bridges, so it
+/// bypasses this. That includes the navigation walk a filtered search makes on
+/// each upper layer before probing it, so an upper-layer list can be read twice:
+/// once by that walk, once by the probe.
+#[derive(Default)]
+struct NeighborMemo {
+    /// The layer the held lists belong to. A search descends and never returns
+    /// to a layer, so moving to another one drops them.
+    layer: usize,
+    /// Where each held list sits in `lists`: `(start, end)`.
+    spans: HashMap<NodeRef, (usize, usize), BuildHasherDefault<NodeRefHasher>>,
+    /// Every held list, end to end, so caching one is an append rather than an
+    /// allocation of its own.
+    lists: Vec<NodeRef>,
+}
+
+/// How many node refs a [`NeighborMemo`] holds before it stops taking more:
+/// 8 MiB. Past it, lists are read from the store every time, as they were
+/// without the memo.
+const NEIGHBOR_MEMO_CAP: usize = 1 << 20;
+
+/// How many entries either memo's map holds before it stops taking more. A
+/// filtered search at `ef_search = 64` over this module's 10k-node test graphs
+/// reaches under ten thousand. The caps are there so a very large `ef_search`
+/// cannot grow one search's memory with the index.
+const MEMO_ENTRIES_CAP: usize = 1 << 18;
+
+impl Scratch {
+    /// Size the memos for a filtered search at `ef` over a graph of degree
+    /// `m`, so they rarely grow in the middle of the traversal. Grown past this
+    /// they reallocate as usual, up to their caps.
+    ///
+    /// The sizes follow what 1% filters reached at `ef_search = 64`, `m = 16`
+    /// over this module's 10k-node test graphs: about 750 verdicts per search
+    /// when the filter correlates with position and 8,400 when it does not, and
+    /// 550 to 1,100 lists of up to `2m` refs. Verdicts are reserved at
+    /// `2 * ef * m`, lists at `ef * m`, with room for `m` refs each.
+    fn reserve_for_filtered(&mut self, ef: usize, m: usize) {
+        let lists = ef.saturating_mul(m).min(MEMO_ENTRIES_CAP);
+        self.verdicts
+            .known
+            .reserve(lists.saturating_mul(2).min(MEMO_ENTRIES_CAP));
+        self.lists.spans.reserve(lists);
+        self.lists
+            .lists
+            .reserve(lists.saturating_mul(m).min(NEIGHBOR_MEMO_CAP));
+    }
+}
+
+impl NeighborMemo {
+    /// `node`'s neighbor list at `layer` into `out`: from the memo when this
+    /// search has read it already, otherwise from `store`.
+    fn read<S: GraphStore>(
+        &mut self,
+        store: &S,
+        node: NodeRef,
+        layer: usize,
+        out: &mut Vec<NodeRef>,
+    ) -> Result<(), S::Error> {
+        if layer != self.layer {
+            self.layer = layer;
+            self.spans.clear();
+            self.lists.clear();
+        }
+        if let Some(&(start, end)) = self.spans.get(&node) {
+            out.clear();
+            out.extend_from_slice(&self.lists[start..end]);
+            return Ok(());
+        }
+        store.neighbors(node, layer, out)?;
+        if self.spans.len() < MEMO_ENTRIES_CAP && self.lists.len() + out.len() <= NEIGHBOR_MEMO_CAP
+        {
+            let start = self.lists.len();
+            self.lists.extend_from_slice(out);
+            self.spans.insert(node, (start, self.lists.len()));
+        }
+        Ok(())
+    }
+}
+
+/// A hasher for a lone [`NodeRef`]. The default SipHash is built to resist
+/// keys chosen by an attacker, which node refs are not, and the memos look one
+/// up on every predicate test and list read — hundreds of thousands in a large
+/// filtered search. This does it in two multiplies.
+///
+/// A paged store packs `block << 16 | offset`, so the low bits hold a line
+/// pointer from a small range and the block lives in the high bits. The table
+/// picks a bucket from the low bits of the hash, so they must depend on every
+/// input bit, not just the low ones a plain multiply would leave them on. This
+/// is the 64-bit finalizer from MurmurHash3, which mixes every input bit into
+/// every output bit.
+#[derive(Default)]
+struct NodeRefHasher(u64);
+
+impl Hasher for NodeRefHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        // Only `write_u64` is reached for a `NodeRef` key; this keeps the
+        // hasher total for any other input.
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        let mut x = n;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^= x >> 33;
+        self.0 = x;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// Whether `predicate` requires the predicate-aware traversal path. Both `None`
@@ -1179,19 +1339,30 @@ fn predicate_is_filtered(predicate: Option<&Predicate>) -> bool {
     !matches!(predicate, None | Some(Predicate::All))
 }
 
-/// Whether `node` satisfies `predicate` — vacuously true without one.
+/// Whether `node` satisfies `predicate`: vacuously true without one or under
+/// the match-all predicate, neither of which needs the row, and otherwise
+/// answered from `memo` when this search has already asked.
 #[inline]
 fn store_node_matches<S: GraphStore>(
     store: &S,
     node: NodeRef,
     predicate: Option<&Predicate>,
-    attr_buf: &mut Vec<AttrValue>,
+    memo: &mut PredicateMemo,
 ) -> Result<bool, S::Error> {
-    match predicate {
-        None => Ok(true),
-        Some(p) => {
-            store.attrs(node, attr_buf)?;
-            Ok(p.matches(attr_buf.as_slice()))
+    let p = match predicate {
+        None | Some(Predicate::All) => return Ok(true),
+        Some(p) => p,
+    };
+    let full = memo.known.len() >= MEMO_ENTRIES_CAP;
+    match memo.known.entry(node) {
+        Entry::Occupied(seen) => Ok(*seen.get()),
+        Entry::Vacant(slot) => {
+            store.attrs(node, &mut memo.row)?;
+            let verdict = p.matches(memo.row.as_slice());
+            if !full {
+                slot.insert(verdict);
+            }
+            Ok(verdict)
         }
     }
 }
@@ -1203,9 +1374,9 @@ fn store_admissible<S: GraphStore>(
     store: &S,
     node: NodeRef,
     predicate: Option<&Predicate>,
-    attr_buf: &mut Vec<AttrValue>,
+    memo: &mut PredicateMemo,
 ) -> Result<bool, S::Error> {
-    Ok(!store.is_deleted(node)? && store_node_matches(store, node, predicate, attr_buf)?)
+    Ok(!store.is_deleted(node)? && store_node_matches(store, node, predicate, memo)?)
 }
 
 /// Score `node` and fold it into `beam`, unless it was already considered or is
@@ -1217,7 +1388,7 @@ fn visit<S: GraphStore>(
     node: NodeRef,
     predicate: Option<&Predicate>,
     beam: &mut Beam,
-    attr_buf: &mut Vec<AttrValue>,
+    memo: &mut PredicateMemo,
 ) -> Result<bool, S::Error> {
     if !beam.visited.insert(node) {
         return Ok(false);
@@ -1225,7 +1396,7 @@ fn visit<S: GraphStore>(
     let d = store.distance(query, node)?;
     beam.tr.cost.distances += 1;
     if beam.results.len() < beam.ef || d < beam.farthest() {
-        let admissible = store_admissible(store, node, predicate, attr_buf)?;
+        let admissible = store_admissible(store, node, predicate, memo)?;
         beam.push(Cand { dist: d, id: node }, admissible);
         return Ok(true);
     }
@@ -1263,15 +1434,18 @@ fn expand<S: GraphStore>(
     beam: &mut Beam,
     scratch: &mut Scratch,
 ) -> Result<bool, S::Error> {
-    store.neighbors(node, layer, &mut scratch.neighbors)?;
-
     if !predicate_is_filtered(predicate) {
+        store.neighbors(node, layer, &mut scratch.neighbors)?;
         for i in 0..scratch.neighbors.len() {
             let n = scratch.neighbors[i];
-            visit(store, query, n, predicate, beam, &mut scratch.attrs)?;
+            visit(store, query, n, predicate, beam, &mut scratch.verdicts)?;
         }
         return Ok(false);
     }
+
+    scratch
+        .lists
+        .read(store, node, layer, &mut scratch.neighbors)?;
 
     // Both bounds scale with the graph's own base degree, so bridging costs a
     // small multiple of the work an unfiltered expansion already does.
@@ -1282,9 +1456,9 @@ fn expand<S: GraphStore>(
     let mut matching = 0usize;
     for i in 0..scratch.neighbors.len() {
         let n = scratch.neighbors[i];
-        if store_node_matches(store, n, predicate, &mut scratch.attrs)? {
+        if store_node_matches(store, n, predicate, &mut scratch.verdicts)? {
             matching += 1;
-            visit(store, query, n, predicate, beam, &mut scratch.attrs)?;
+            visit(store, query, n, predicate, beam, &mut scratch.verdicts)?;
         } else if scratch.bridges.len() < max_bridges {
             scratch.bridges.push(n);
         }
@@ -1294,14 +1468,16 @@ fn expand<S: GraphStore>(
     while bi < scratch.bridges.len() && matching < target {
         let bridge = scratch.bridges[bi];
         bi += 1;
-        store.neighbors(bridge, layer, &mut scratch.bridge_neighbors)?;
+        scratch
+            .lists
+            .read(store, bridge, layer, &mut scratch.bridge_neighbors)?;
         let mut j = 0;
         while j < scratch.bridge_neighbors.len() && matching < target {
             let nn = scratch.bridge_neighbors[j];
             j += 1;
-            if store_node_matches(store, nn, predicate, &mut scratch.attrs)? {
+            if store_node_matches(store, nn, predicate, &mut scratch.verdicts)? {
                 matching += 1;
-                visit(store, query, nn, predicate, beam, &mut scratch.attrs)?;
+                visit(store, query, nn, predicate, beam, &mut scratch.verdicts)?;
             }
         }
     }
@@ -1316,7 +1492,7 @@ fn expand<S: GraphStore>(
             predicate,
             beam,
             &scratch.neighbors,
-            &mut scratch.attrs,
+            &mut scratch.verdicts,
         )?;
         return Ok(true);
     }
@@ -1334,14 +1510,14 @@ fn bridge_out<S: GraphStore>(
     predicate: Option<&Predicate>,
     beam: &mut Beam,
     neighbors: &[NodeRef],
-    attr_buf: &mut Vec<AttrValue>,
+    memo: &mut PredicateMemo,
 ) -> Result<bool, S::Error> {
     let mut queued = false;
     for &n in neighbors {
         if beam.tr.detours == 0 {
             break;
         }
-        if visit(store, query, n, predicate, beam, attr_buf)? {
+        if visit(store, query, n, predicate, beam, memo)? {
             beam.tr.detours -= 1;
             beam.tr.cost.detours += 1;
             queued = true;
@@ -1376,7 +1552,7 @@ fn search_layer<S: GraphStore>(
             beam.tr.cost.distances += 1;
             // A seed routes even when tombstoned or non-matching: it may be the
             // only way into the region that does match.
-            let admissible = store_admissible(store, ep, predicate, &mut scratch.attrs)?;
+            let admissible = store_admissible(store, ep, predicate, &mut scratch.verdicts)?;
             beam.push(Cand { dist: d, id: ep }, admissible);
         }
     }
@@ -1420,14 +1596,16 @@ fn search_layer<S: GraphStore>(
             if beam.tr.detours == 0 {
                 break;
             }
-            store.neighbors(cand.id, layer, &mut scratch.neighbors)?;
+            scratch
+                .lists
+                .read(store, cand.id, layer, &mut scratch.neighbors)?;
             progressed |= bridge_out(
                 store,
                 query,
                 predicate,
                 &mut beam,
                 &scratch.neighbors,
-                &mut scratch.attrs,
+                &mut scratch.verdicts,
             )?;
         }
         if !progressed {
@@ -1560,6 +1738,9 @@ pub fn search_generic<S: GraphStore>(
     };
     let mut scratch = Scratch::default();
     let m = params.m;
+    if filtered {
+        scratch.reserve_for_filtered(ef, m);
+    }
     let mut ep_ids = vec![entry];
     let mut seeds: Vec<NodeRef> = Vec::new();
     let mut probe: Vec<NodeRef> = Vec::new();
@@ -3952,5 +4133,133 @@ mod tests {
             }
             assert_eq!(rng, g.rng_state());
         }
+    }
+
+    // ---- what the filtered path reads from storage ------------------------
+
+    /// Counts what a search asks its store for: attribute rows per node, and
+    /// neighbor lists per node and layer. The in-memory graph makes a repeat
+    /// cheap enough that nothing else would notice one; a paged store pays a
+    /// buffer pin and lock for each.
+    struct ReadCountingStore<'a> {
+        inner: &'a Hnsw,
+        rows: std::cell::RefCell<HashMap<NodeRef, usize>>,
+        lists: std::cell::RefCell<HashMap<(NodeRef, usize), usize>>,
+    }
+
+    impl<'a> ReadCountingStore<'a> {
+        fn new(inner: &'a Hnsw) -> Self {
+            Self {
+                inner,
+                rows: std::cell::RefCell::new(HashMap::new()),
+                lists: std::cell::RefCell::new(HashMap::new()),
+            }
+        }
+
+        /// The most often read key and how many times it was read.
+        fn most_read<K: Copy + std::fmt::Debug>(counts: &HashMap<K, usize>) -> (K, usize) {
+            counts
+                .iter()
+                .max_by_key(|&(_, &n)| n)
+                .map(|(&k, &n)| (k, n))
+                .expect("the search read something")
+        }
+    }
+
+    // Each method names the trait: `Hnsw` has inherent methods of the same
+    // names and different signatures.
+    impl GraphStore for ReadCountingStore<'_> {
+        type Error = HnswError;
+        fn params(&self) -> GraphParams {
+            GraphStore::params(self.inner)
+        }
+        fn entry(&self) -> Option<(NodeRef, usize)> {
+            GraphStore::entry(self.inner)
+        }
+        fn is_deleted(&self, node: NodeRef) -> Result<bool, HnswError> {
+            GraphStore::is_deleted(self.inner, node)
+        }
+        fn neighbors(
+            &self,
+            node: NodeRef,
+            layer: usize,
+            out: &mut Vec<NodeRef>,
+        ) -> Result<(), HnswError> {
+            *self.lists.borrow_mut().entry((node, layer)).or_default() += 1;
+            GraphStore::neighbors(self.inner, node, layer, out)
+        }
+        fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, HnswError> {
+            GraphStore::distance(self.inner, query, node)
+        }
+        fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), HnswError> {
+            GraphStore::load_vector(self.inner, node, out)
+        }
+        fn attrs(&self, node: NodeRef, out: &mut Vec<AttrValue>) -> Result<(), HnswError> {
+            *self.rows.borrow_mut().entry(node).or_default() += 1;
+            GraphStore::attrs(self.inner, node, out)
+        }
+    }
+
+    #[test]
+    fn a_filtered_search_reads_each_row_and_list_once() {
+        // The correlated layout is the expensive one: the query sits outside
+        // the matching band, so the search bridges through a region it can
+        // never return and meets the same nodes from many directions. Before
+        // the memos, a 1% query read each touched node's row ~215 times and
+        // each neighbor list ~11 times, on average.
+        let h = build_correlated(10_000, 1.0);
+        for pct in [1i64, 10, 50] {
+            let pred = selectivity(pct);
+            for qx in (10..500).step_by(97) {
+                let q = [qx as f32, 10.0];
+                let store = ReadCountingStore::new(&h);
+                let (via_store, _) =
+                    search_generic(&store, &q, 10, 64, Some(&pred)).expect("filtered search");
+                let (node, n) = ReadCountingStore::most_read(&store.rows.borrow());
+                assert_eq!(
+                    n, 1,
+                    "{pct}%, query {q:?}: node {node}'s row read {n} times"
+                );
+                // Layer 0 only: the upper layers also run the unfiltered
+                // navigation walk, which reads lists the filtered probe on the
+                // same layer reads again. That walk is a handful of hops.
+                let lists = store.lists.borrow();
+                let layer0: HashMap<NodeRef, usize> = lists
+                    .iter()
+                    .filter(|&(&(_, layer), _)| layer == 0)
+                    .map(|(&(node, _), &n)| (node, n))
+                    .collect();
+                let (node, n) = ReadCountingStore::most_read(&layer0);
+                assert_eq!(
+                    n, 1,
+                    "{pct}%, query {q:?}: node {node}'s list read {n} times"
+                );
+                assert!(
+                    via_store
+                        .iter()
+                        .all(|&(_, id)| pred.matches(h.attrs(id as usize))),
+                    "{pct}%: a result fails the predicate"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_match_all_predicate_reads_no_rows() {
+        // The scan passes the match-all predicate for an unfiltered query; it
+        // needs no row to answer, so asking for one is a wasted page read on
+        // every admitted node.
+        let (h, mut rng) = build_labeled(2000, 16, 1.0);
+        let store = ReadCountingStore::new(&h);
+        for _ in 0..10 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            let (res, _) =
+                search_generic(&store, &q, 10, 64, Some(&Predicate::All)).expect("search");
+            assert_eq!(res.len(), 10);
+        }
+        assert!(
+            store.rows.borrow().is_empty(),
+            "the match-all predicate read attribute rows"
+        );
     }
 }
