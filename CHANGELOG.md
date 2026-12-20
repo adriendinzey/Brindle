@@ -8,7 +8,54 @@ versions may break).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-19
+
+The first release: a PostgreSQL 16 and 17 extension for filter-aware, hybrid
+vector search. What it provides:
+
+- **The `brindle` index access method** — HNSW over `real[]` or
+  `brindle_vector` columns, with L2 (`<->`), cosine (`<=>`) and inner-product
+  (`<#>`) operator classes; `m`, `ef_construction` and `gamma` as index options
+  and `brindle.ef_search` as a GUC; incremental `INSERT` and `VACUUM`.
+- **`brindle_vector`**, a vector type that reads and writes pgvector's text
+  format, so data moves over without pulling in another extension.
+- **Filtered search**: `WHERE` predicates on indexed attribute columns are
+  pushed into the graph traversal rather than applied afterwards.
+- **Hybrid search**: `brindle_hybrid()` fuses a vector search with Postgres
+  full-text search by Reciprocal Rank Fusion.
+- **Durable storage**: the index lives in Postgres pages, read through the
+  shared buffer cache and WAL-logged, so it survives a crash and reaches
+  replicas.
+
+Linux x86-64 packages for pg16 and pg17 are attached to the GitHub release.
+Each tarball mirrors its `pg_config` install paths, so it extracts at `/` over a
+PGDG-style install.
+
+The entries below describe the larger changes made on the way to this release,
+in the order they landed.
+
 ### Added
+
+- **Hybrid search: `brindle_hybrid()`.** One set-returning function runs a
+  Brindle vector search and a Postgres full-text search over the same table and
+  fuses their *ranks* with Reciprocal Rank Fusion, so a row both signals agree on
+  outranks a row only one of them ranks highly:
+
+  ```sql
+  SELECT * FROM brindle_hybrid('products', 'id', 'embedding', 'tsv',
+                               'wireless headphones', $1::brindle_vector,
+                               k => 5, config => 'english');
+  ```
+
+  It returns `(id, score, vector_rank, text_rank)`; a `NULL` rank means that
+  side did not surface the row. The distance operator is read from the vector
+  column's Brindle index rather than passed in, so the vector side always orders
+  the way the index does. The text column may be a `tsvector` or plain text;
+  the id column must be an integer type. Table and column names are quoted by
+  Postgres and every value is a bound parameter.
+- **A filtered + hybrid RAG walkthrough** in `examples/rag/`: a 16-row catalog
+  with checked-in embeddings that runs in `psql` with no model download, API key
+  or network, and shows the exact output of every query.
 
 - **Filtered vector search from SQL.** A `WHERE` clause on an indexed attribute
   column is pushed into the graph traversal, so the search returns *k* rows that
@@ -84,21 +131,19 @@ versions may break).
 
 - **A filtered-search benchmark against pgvector**, sweeping predicate
   selectivity for both an uncorrelated and a correlated label:
-  `SELECTIVITY=1 PGVECTOR=1 scripts/bench_index.sh`. Results, method and caveats
-  in `docs/BENCHMARKS.md`, with the chart in the README.
+  `SHARED_BUFFERS=1GB SELECTIVITY=1 PGVECTOR=1 scripts/bench_index.sh`. Results,
+  method and caveats in `docs/BENCHMARKS.md`, with the chart in the README.
 
   On 100 000 rows × 128 dimensions with a correlated filter at 1% selectivity,
-  Brindle answers at recall@10 of 0.940 in 3.2 ms. The exact sequential scan --
-  perfect by definition -- takes 25.9 ms, and pgvector's iterative scan reaches
-  0.117 in 60 ms, so at the tight end brute force beats the ANN index on both
-  axes and Brindle's real competition is the scan. Given its best scan budget
-  pgvector reaches 0.773 at 140 ms.
+  Brindle answers at recall@10 of 0.940 where pgvector's iterative scan reaches
+  0.113, in about an eighth of the time (6.71 ms against 55.2 ms); given its
+  best scan budget pgvector reaches 0.870 at 159 ms. The exact sequential scan
+  -- perfect by definition -- takes 14.5 ms, about twice Brindle's latency.
 
   It does not win everywhere, and the write-up says where. With an
-  *uncorrelated* filter the two indexes are hard to separate -- against
-  pgvector's iterative scan Brindle wins four of eight cells and loses four,
-  and iterative scan is ahead at 1% selectivity with the default beam.
-  Post-filtering is the cheapest arm at every tight point while answering a
+  *uncorrelated* filter pgvector's iterative scan matches or beats Brindle's
+  recall in six of eight cells and is faster in all of them. Post-filtering is
+  the cheapest arm at every tight point with the default beam while answering a
   different question at a recall near zero. pgvector's build is randomised, so
   its figures are reported as a range across rebuilds rather than as a number.
 
@@ -254,8 +299,28 @@ versions may break).
   about 1% at 768 and 1536, and a zero vector about 13% more. Only vectors near
   those extremes take a slower path, at about twice the cost.
 
+- **Filtered search reads each attribute row and neighbor list once per
+  search.** On paged storage every predicate check and neighbor-list read is a
+  buffer visit, and the filtered traversal repeated them: it tested the
+  predicate on a neighbor before checking whether it had already seen it, kept
+  no verdict, and re-read a bridge node's neighbor list from every expansion
+  that reached it. A typical 1% correlated query touched 233 419 shared buffers,
+  and the median one took 52.4 ms, slower than an exact scan. Each search now
+  keeps the verdicts and lists it has read: the same query touches 11 924
+  buffers, the median is 6.71 ms, and every query returns exactly the rows it
+  did before. Unfiltered scans also stop reading attribute rows they never
+  needed.
+
 ### Known limitations
 
+- **Filtered queries are slower than on the interim in-memory format.** At 1%
+  correlated selectivity a query takes about 6.7 ms where the in-memory format
+  took about 3.2 ms; at `ef_search` 256 it is slower than an exact scan, and
+  under an uncorrelated filter pgvector's iterative scan is faster. Under that
+  filter most of the remaining cost is reading each candidate's attribute row
+  from its element page; `docs/BENCHMARKS.md` has the figures.
+- Inserts into an existing index cost about 6 ms a row at 32 dimensions whatever
+  the index size, and no longer get cheaper when batched in one transaction.
 - A scan returns at most `brindle.ef_search` rows, so a larger `LIMIT` — or an
   `ORDER BY` with none — comes back short. Raise the setting to see further. The
   ceiling is what makes the ordering guarantee hold.
@@ -265,6 +330,11 @@ versions may break).
   `CREATE INDEX` than as inserts into an existing index.
 - `VACUUM` tombstones deleted rows but does not reclaim their space, so an index
   under heavy churn grows until it is rebuilt with `REINDEX`.
-- Filter-aware search exists in the index core but has no SQL surface yet: a
-  `WHERE` clause alongside `ORDER BY embedding <-> $1` is applied by the
-  executor after the index has already spent its candidate budget.
+- Quantization is not in the index: RaBitQ 1-bit codes with exact re-rank are
+  implemented and tested in the `brindle-core` crate, but the index stores every
+  vector at full `float4` width.
+- `brindle_hybrid()` needs a `brindle_vector` column with a Brindle index on it;
+  a `real[]` column can be indexed and searched with `ORDER BY`, but not used by
+  `brindle_hybrid()`.
+- At most 2000 dimensions can be indexed, fewer with attribute columns (see the
+  storage entry above).
