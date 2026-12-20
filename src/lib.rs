@@ -1,16 +1,22 @@
 //! Brindle — filter-aware, hybrid vector search for PostgreSQL.
 //!
-//! Current surface: the `brindle_vector` type and distance functions over it
-//! and over `real[]`, plus the `brindle` index access method, which builds an
-//! HNSW graph, answers `ORDER BY embedding <-> $1 LIMIT k` from it, and keeps
-//! it current as rows are inserted and vacuumed. The remaining work —
-//! ACORN-style filtering, hybrid RRF — lands in later phases, see
-//! `docs/ROADMAP.md`.
+//! The SQL surface:
+//!
+//! - the `brindle_vector` type ([`pg_vector`]) and distance functions over it
+//!   and over `real[]`;
+//! - the `brindle` index access method ([`index_am`]), which stores an HNSW
+//!   graph in Postgres pages, answers `ORDER BY embedding <-> $1 LIMIT k` from
+//!   it with `WHERE` predicates on indexed attribute columns pushed into the
+//!   traversal, and stays current through WAL-logged inserts and `VACUUM`;
+//! - `brindle_hybrid()` ([`hybrid`]), which fuses a vector search with
+//!   Postgres full-text search via Reciprocal Rank Fusion.
+//!
+//! What is built and what is not is tracked in `docs/ROADMAP.md`.
 //!
 //! Layering: all algorithmic logic lives in the Postgres-free [`brindle_core`]
 //! crate (e.g. [`brindle_core::distance`], [`brindle_core::hnsw`]); this crate
-//! — this file, [`guc`], and [`index_am`] — is the thin pgrx boundary that
-//! adapts Postgres types and turns `Result::Err` into a Postgres `ERROR`.
+//! is the thin pgrx boundary that adapts Postgres types and turns
+//! `Result::Err` into a Postgres `ERROR`.
 
 use brindle_core::distance;
 use pgrx::prelude::*;

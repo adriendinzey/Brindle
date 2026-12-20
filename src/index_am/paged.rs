@@ -17,10 +17,10 @@
 //! valid index.
 //!
 //! Lock discipline (docs/STORAGE.md §8): every path holds at most one buffer
-//! content lock at a time, and [`LockedBuffer`] releases both the lock and the
+//! content lock at a time, and `LockedBuffer` releases both the lock and the
 //! pin on drop — including on an error unwind — so no path leaks either.
 //! Writers (insert, vacuum) are serialized by a heavyweight lock on
-//! [`WRITER_LOCK_BLOCK`]; readers take none.
+//! `WRITER_LOCK_BLOCK`; readers take none.
 
 use core::ffi::c_char;
 

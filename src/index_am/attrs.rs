@@ -3,7 +3,7 @@
 //!
 //! The vector is key column 1; every key column after it is a *filterable
 //! attribute*, stored inline beside the vector so traversal can test a predicate
-//! without touching the heap ([`docs/FILTERING.md`] Tier 1).
+//! without touching the heap (`docs/FILTERING.md` Tier 1).
 //!
 //! They are key columns rather than `INCLUDE` columns for one reason: Postgres
 //! matches a `WHERE` clause to an index column only if that column is part of

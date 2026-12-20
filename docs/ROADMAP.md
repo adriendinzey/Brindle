@@ -43,20 +43,25 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 - ✅ Selectivity sweep vs pgvector post-filter / iterative scan —
   [BENCHMARKS.md](BENCHMARKS.md), chart in the README
 
-## Phase 3 — Durable storage 🚧
-*"Crash-safe index in Postgres buffer pages + WAL."*
+## Phase 3 — Durable storage ✅
+*"Crash-safe index in Postgres buffer pages + WAL."* — see [STORAGE.md](STORAGE.md)
 
-- ✅ `ambulkdelete` / `amvacuumcleanup` (handle deletes/updates)
-- ✅ Index writes are WAL-logged, so the index survives a crash and reaches
-  replicas — as whole-fork page images, which is why WAL volume is O(index)
-  per write-back
-- ⬜ Page layout for graph nodes/edges in the buffer manager — designed in
-  [STORAGE.md](STORAGE.md), not built. This is what makes a write touch only
-  the pages it changes, and what removes the per-backend in-memory copy a scan
-  needs today.
-- ⬜ Fine-grained WAL records for inserts
+- ✅ Graph nodes and neighbor lists stored in Postgres buffer pages, laid out as
+  [STORAGE.md](STORAGE.md) specifies. Scans read through the shared buffer
+  cache; nothing is decoded into a per-backend copy, so there is no cold first
+  query
+- ✅ In-place `INSERT`: a new node touches only the pages it changes, and each
+  page change is its own generic-WAL record, so a crash at any point leaves a
+  valid index and replicas receive every write
+- ✅ `ambulkdelete` / `amvacuumcleanup`: dead rows are tombstoned in place,
+  WAL-logged, with the vacuum's buffer strategy and cost delay
+- ⬜ Space reclaim: vacuum tombstones but never compacts, so an index under
+  heavy churn grows until `REINDEX`. The page format already reserves the
+  free-list fields compaction would use
+- ⬜ Concurrent writers: inserts into one index are serialized behind a
+  heavyweight lock today (reads are never blocked)
 
-## Phase 4 — Hybrid search 🚧
+## Phase 4 — Hybrid search ✅
 *"Unified lexical + semantic ranking with RRF."*
 
 - ✅ Reciprocal Rank Fusion in the pure core, with tests
@@ -66,7 +71,8 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
   vector index's operator class (so the ORDER BY matches the index), the lexical
   side takes a `tsvector` or a raw text column, and results come back as
   `(id, score, vector_rank, text_rank)`.
-- ⬜ Worked RAG example in `examples/`
+- ✅ Worked filtered + hybrid RAG walkthrough in
+  [`examples/rag/`](../examples/rag/README.md), runnable with no model or network
 - ⬜ (stretch) better lexical scoring than `ts_rank`
 
 ## Phase 5 — Quantization + benchmarks 🚧
