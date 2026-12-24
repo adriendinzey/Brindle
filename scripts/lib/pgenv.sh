@@ -22,6 +22,10 @@ pgenv_load() {
   # Outside a task worktree PGRX_HOME is unset, and `set -u` would kill the
   # caller with "unbound variable" instead of the clearer errors below.
   : "${PGRX_HOME:=$HOME/.pgrx}"
+  # A benchmark runs on its own Postgres, built without assertions
+  # (scripts/bench_postgres.sh). It has to win over worktree-env above, which has
+  # just pointed PGRX_HOME at the sandbox the tests use.
+  PGRX_HOME="${BENCH_PGRX_HOME:-$PGRX_HOME}"
   export PGRX_HOME
 
   pg_config="$(cargo pgrx info pg-config "pg$major" 2>/dev/null || true)"
