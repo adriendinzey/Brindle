@@ -7,8 +7,10 @@ This document is the **contract** for the storage implementation. Everything the
 implementation needs to decide about *bytes on pages* is decided here; what is
 left open is listed in [§ 12](#12-left-to-the-implementation).
 
-Status: format version 4 is **implemented** (`src/index_am/page.rs` for the
-bytes, `src/index_am/paged.rs` for the pages); version 5, for quantized indexes
+Status: format version 4, and version 6 for indexes with attribute columns
+([§ 14](#14-attributes-in-neighbor-lists-format-version-6)), are **implemented**
+(`src/index_am/page.rs` for the bytes, `src/index_am/paged.rs` for the pages);
+version 5, for quantized indexes
 ([§ 13](#13-quantized-indexes-format-version-5)), is specification only. The
 interim blob format in [§ 2](#2-what-this-replaces) is gone.
 
@@ -161,7 +163,9 @@ never wrote.
 Fixed offsets, little-endian, exactly as the blob metapage and the graph codec
 already store their scalars.
 
-**The paged metapage is version 4.** The blob format took 2 when it grew a
+**The paged metapage is version 4, or 6 when neighbor lists carry attribute
+values** ([§ 14](#14-attributes-in-neighbor-lists-format-version-6)); 5 is the
+quantized layout ([§ 13](#13-quantized-indexes-format-version-5)). The blob format took 2 when it grew a
 generation counter and 3 when it grew the table of rows that have attributes but
 no vector, so a paged reader claiming either would find a 24-byte blob metapage
 announcing the version it was looking for and parse 80 bytes out of it — which
@@ -172,10 +176,10 @@ value; this design's number moves with the blob's until the blob is gone.
 ```
 offset size field                notes
   0     4   magic               0x4252_4E44 "BRND"   ─┐ same offsets as the blob
-  4     4   version             4                    ─┘ format, so the check works
+  4     4   version             4, or 6 (§ 14)       ─┘ format, so the check works
   8     1   metric              Metric::code()
   9     1   flags               reserved, zero
- 10     2   reserved
+ 10     2   inline_attrs        0 in version 4 (§ 14)
  12     4   dim                 fixed by the first indexed vector, 0 while empty
  16     4   m                   build parameter
  20     4   ef_construction     build parameter
@@ -281,7 +285,7 @@ so a hop costs one page read and no chain walk.
 ```
 offset size field
   0     1   kind          2 = neighbors
-  1     1   flags         reserved, zero
+  1     1   attr_count    0 in version 4 (§ 14)
   2     2   layer
   4     2   capacity      slots allocated: m0_cap at layer 0, m_cap above
   6     2   count         slots in use, count ≤ capacity
@@ -290,7 +294,8 @@ offset size field
 ```
 
 The chunk is allocated at full `capacity` and never grows, so adding a back-edge
-is a `count += 1` plus a 6-byte write inside one page, and pruning a full list
+is a `count += 1` plus a 6-byte write inside one page (and the neighbor's
+attribute values, in version 6), and pruning a full list
 rewrites entries in place. That is what makes an edge update a single-page,
 single-record change.
 
@@ -399,6 +404,13 @@ pub trait GraphStore {
 
     /// Replace `out` with `node`'s neighbors at `layer`.
     fn neighbors(&self, node: NodeRef, layer: usize, out: &mut Vec<NodeRef>)
+        -> Result<(), Self::Error>;
+
+    /// `neighbors`, and whether each one satisfies `predicate`, if the store can
+    /// tell without visiting them (§ 14). The default leaves `verdicts` empty,
+    /// and the search asks `attrs` instead.
+    fn neighbors_with_verdicts(&self, node: NodeRef, layer: usize, predicate: &Predicate,
+                               out: &mut Vec<NodeRef>, verdicts: &mut Vec<bool>)
         -> Result<(), Self::Error>;
 
     /// Distance from `query` to `node`'s vector.
@@ -511,8 +523,10 @@ mentions a buffer, a page or a relation.
    nothing is cached across scans.
 2. `amrescan` runs the layered search against the paged `GraphStore`. Each hop
    is: read the neighbor chunk (one page), then for each neighbor read its
-   element tuple (one page) to compute a distance — and, once filtering is
-   wired, to evaluate the predicate before the distance.
+   element tuple (one page) to compute a distance. A filtered search tests the
+   predicate before the distance, on the values beside the neighbor's address
+   where the index keeps them ([§ 14](#14-attributes-in-neighbor-lists-format-version-6))
+   and on the element tuple where it does not.
 3. `amgettuple` returns the heap TID stored inline in the element tuple the
    search already visited.
 
@@ -604,8 +618,9 @@ paged `GraphStore`:
    pointers, PRNG state. Assign the new node's level from the PRNG; write the
    advanced state back with the metapage update in step 6.
 2. Run the normal HNSW descent and layer searches to select the new node's
-   neighbors at every layer ≤ its level. This is page reads only. The vectors
-   and tombstones read here are kept until the insert ends, because steps 2 and
+   neighbors at every layer ≤ its level. This is page reads only. The vectors,
+   tombstones and (in version 6) attribute rows read here are kept until the
+   insert ends, because steps 2 and
    4 go on to compare the same nodes with each other many times over: about
    16 000 distances among 1 700 nodes at `m = 16`. The writer lock is what makes
    that safe — no tombstone can change under it — so a scan must not do the same.
@@ -859,7 +874,9 @@ storage tests should be written against.
   implementation for the same graph — the layout changes where bytes live, never
   which node is nearest.
 
-A quantized index restates I10 and adds I11–I13 ([§ 13.9](#139-invariants)).
+A quantized index restates I10 and adds I11–I13 ([§ 13.9](#139-invariants)). An
+index with attribute values in its neighbor lists adds I14 and I15
+([§ 14.4](#144-invariants)).
 
 ---
 
@@ -1275,6 +1292,92 @@ In addition, in a version-5 index:
 - The default `brindle.beam_factor`, from measurements on more than one kind
   of data.
 - The `NOTICE` threshold for a build on few rows.
+
+---
+
+## 14. Attributes in neighbor lists (format version 6)
+
+An index with attribute columns stores each neighbor's attribute values in the
+neighbor chunk, beside its address. Everything in §§ 3–12 still holds unless this
+section says otherwise.
+
+### 14.1 Why
+
+A filtered search tests the predicate on every neighbor of a node it expands,
+and on their neighbors when it bridges ([docs/FILTERING.md](FILTERING.md)). In
+version 4 the values are in the neighbor's element tuple, so each node the search
+meets for the first time costs an element page, whether or not it matches. When
+matches are scattered, that is most of what a filtered search reads: nearly every
+neighbor is new, and nearly every one is rejected.
+
+The search has just read the list that named the neighbor. With the values in it,
+testing a neighbor costs nothing more. An element page is still read for a node
+the search scores, and for one it bridges over, to find that node's own list.
+
+A copy cannot go stale. An element's attributes are written once: an `UPDATE`
+makes a new heap tuple, and so a new element.
+
+### 14.2 Layout
+
+The metapage's `inline_attrs` holds the number of attribute columns, and each
+chunk repeats it in `attr_count`. After the version-4 chunk's addresses:
+
+```
+offset size field
+  0     8   header          as § 3.4, with attr_count = n
+  8     6·capacity  entries[]    as § 3.4
+  ·     ·   padding to an 8-byte boundary
+  ·     8·n·capacity  payloads[]   entry 0's n values, then entry 1's, …
+                                   (Int i64 / Float f64 bits / Null zero)
+  ·     n·capacity    tags[]       one byte per value, in the same order;
+                                   the element tuple's tag values
+```
+
+Payloads and tags are separate arrays so that payloads stay 8-byte aligned at 9
+bytes a value instead of 16. Addresses come first and keep their offsets, so a
+reader that does not filter never touches the rest.
+
+Each attribute column adds 9 bytes to every slot: 288 bytes a row at `m = 16`,
+against a 552-byte element tuple at 128 dimensions and a 3 112-byte one at 768.
+Whole lists share a page, so the last few columns that still qualify cost more
+than that: at 13 columns a page holds two lists, about 4 kB a row.
+
+An unfiltered search on such an index reads the same number of pages but from a
+larger set, so fewer of them are in the processor's cache: about a quarter slower
+at 128 dimensions with two columns.
+
+### 14.3 Choosing the version, and living with both
+
+The build writes version 6 when the index has attribute columns, was not created
+`WITH (inline_attributes = off)`, **and** two layer-0 chunks still fit one page
+with their values. Otherwise it writes version 4. At the default degree that allows 13 columns, at `m = 64` two, and at the
+largest degree (1024 slots) none. An index past the bar is slower to filter, not
+refused. A list that spanned pages would cost every edge update its single-page,
+single-record change ([§ 5](#5-sizing-and-limits)), and one just over half a page
+would leave nearly half of every neighbor page empty.
+
+The choice is made once, at build, from the catalog and not from the rows, so an
+index built on an empty table gets the layout its first insert will need.
+Changing the option later does nothing until a `REINDEX`, and the layout never
+changes in between: scans, inserts and vacuum handle both, and an insert
+into a version-4 index writes version-4 chunks. **An index built by 0.1.0 keeps
+working after an upgrade**, and moves to version 6 at its next `REINDEX`.
+
+0.1.0 itself cannot read version 6. It refuses one by its version number, with
+the error that names `REINDEX`.
+
+Writing an edge now needs the row of the node it names. An insert has already
+read every node it links, or just written it, and keeps the row with the vector
+([§ 7.2](#72-insert)). A node past that cache's limit is read again. Either way
+every row is in hand before the chunk is locked, so the one-lock rule
+([§ 8.1](#81-the-rule)) stands.
+
+### 14.4 Invariants
+
+- **I14** Every chunk's `attr_count` equals the metapage's `inline_attrs`, which
+  is 0 exactly when the version is 4. Checked on read, not trusted.
+- **I15** The values beside an address equal the attribute row of the element it
+  names. A filtered search decides on them without looking at the element.
 
 ---
 

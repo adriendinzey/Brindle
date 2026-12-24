@@ -488,6 +488,25 @@ pub trait GraphStore {
         out: &mut Vec<NodeRef>,
     ) -> Result<(), Self::Error>;
 
+    /// [`GraphStore::neighbors`], and in `verdicts` whether each of them
+    /// satisfies `predicate`, in the same order.
+    ///
+    /// For a store that keeps attribute values beside the list, and so can
+    /// answer without visiting the neighbors. One that cannot leaves `verdicts`
+    /// empty, as this default does, and the search asks [`GraphStore::attrs`]
+    /// about each node it needs to.
+    fn neighbors_with_verdicts(
+        &self,
+        node: NodeRef,
+        layer: usize,
+        _predicate: &Predicate,
+        out: &mut Vec<NodeRef>,
+        verdicts: &mut Vec<bool>,
+    ) -> Result<(), Self::Error> {
+        verdicts.clear();
+        self.neighbors(node, layer, out)
+    }
+
     /// Distance from `query` to `node`'s vector, in the metric's internal form.
     fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, Self::Error>;
 
@@ -1197,6 +1216,38 @@ struct PredicateMemo {
     row: Vec<AttrValue>,
     /// Verdicts reached so far.
     known: NodeMap<bool>,
+    /// The verdicts that came with the neighbor list last read, in its order;
+    /// empty if the store gave none or the list came from a [`NeighborMemo`].
+    with_list: Vec<bool>,
+}
+
+impl PredicateMemo {
+    /// Keep the verdicts that arrived with `neighbors`.
+    fn learn(&mut self, neighbors: &[NodeRef]) {
+        for (&node, &verdict) in neighbors.iter().zip(&self.with_list) {
+            if self.known.len() >= MEMO_ENTRIES_CAP {
+                return;
+            }
+            self.known.insert(node, verdict);
+        }
+    }
+
+    /// Whether `node`, at position `i` of the neighbor list last read, satisfies
+    /// `predicate`. The verdict that came with the list is there however large
+    /// the search has grown; [`Self::known`] stops at its cap.
+    #[inline]
+    fn listed<S: GraphStore>(
+        &mut self,
+        store: &S,
+        i: usize,
+        node: NodeRef,
+        predicate: Option<&Predicate>,
+    ) -> Result<bool, S::Error> {
+        match self.with_list.get(i) {
+            Some(&verdict) => Ok(verdict),
+            None => store_node_matches(store, node, predicate, self),
+        }
+    }
 }
 
 /// The neighbor lists one filtered search has already read, so on each layer
@@ -1261,13 +1312,16 @@ impl Scratch {
 
 impl NeighborMemo {
     /// `node`'s neighbor list at `layer` into `out`: from the memo when this
-    /// search has read it already, otherwise from `store`.
+    /// search has read it already, otherwise from `store`, along with any
+    /// verdicts it has on them.
     fn read<S: GraphStore>(
         &mut self,
         store: &S,
         node: NodeRef,
         layer: usize,
+        predicate: &Predicate,
         out: &mut Vec<NodeRef>,
+        verdicts: &mut PredicateMemo,
     ) -> Result<(), S::Error> {
         if layer != self.layer {
             self.layer = layer;
@@ -1275,11 +1329,13 @@ impl NeighborMemo {
             self.lists.clear();
         }
         if let Some(&(start, end)) = self.spans.get(&node) {
+            verdicts.with_list.clear();
             out.clear();
             out.extend_from_slice(&self.lists[start..end]);
             return Ok(());
         }
-        store.neighbors(node, layer, out)?;
+        store.neighbors_with_verdicts(node, layer, predicate, out, &mut verdicts.with_list)?;
+        verdicts.learn(out);
         if self.spans.len() < MEMO_ENTRIES_CAP && self.lists.len() + out.len() <= NEIGHBOR_MEMO_CAP
         {
             let start = self.lists.len();
@@ -1340,7 +1396,13 @@ impl Hasher for NodeRefHasher {
 /// leaves unfiltered search bit-for-bit unchanged.
 #[inline]
 fn predicate_is_filtered(predicate: Option<&Predicate>) -> bool {
-    !matches!(predicate, None | Some(Predicate::All))
+    active_filter(predicate).is_some()
+}
+
+/// `predicate`, if it can reject anything.
+#[inline]
+fn active_filter(predicate: Option<&Predicate>) -> Option<&Predicate> {
+    predicate.filter(|p| !matches!(p, Predicate::All))
 }
 
 /// Whether `node` satisfies `predicate`: vacuously true without one or under
@@ -1438,18 +1500,23 @@ fn expand<S: GraphStore>(
     beam: &mut Beam,
     scratch: &mut Scratch,
 ) -> Result<bool, S::Error> {
-    if !predicate_is_filtered(predicate) {
+    let Some(filter) = active_filter(predicate) else {
         store.neighbors(node, layer, &mut scratch.neighbors)?;
         for i in 0..scratch.neighbors.len() {
             let n = scratch.neighbors[i];
             visit(store, query, n, predicate, beam, &mut scratch.verdicts)?;
         }
         return Ok(false);
-    }
+    };
 
-    scratch
-        .lists
-        .read(store, node, layer, &mut scratch.neighbors)?;
+    scratch.lists.read(
+        store,
+        node,
+        layer,
+        filter,
+        &mut scratch.neighbors,
+        &mut scratch.verdicts,
+    )?;
 
     // Both bounds scale with the graph's own base degree, so bridging costs a
     // small multiple of the work an unfiltered expansion already does.
@@ -1460,7 +1527,7 @@ fn expand<S: GraphStore>(
     let mut matching = 0usize;
     for i in 0..scratch.neighbors.len() {
         let n = scratch.neighbors[i];
-        if store_node_matches(store, n, predicate, &mut scratch.verdicts)? {
+        if scratch.verdicts.listed(store, i, n, predicate)? {
             matching += 1;
             visit(store, query, n, predicate, beam, &mut scratch.verdicts)?;
         } else if scratch.bridges.len() < max_bridges {
@@ -1472,14 +1539,20 @@ fn expand<S: GraphStore>(
     while bi < scratch.bridges.len() && matching < target {
         let bridge = scratch.bridges[bi];
         bi += 1;
-        scratch
-            .lists
-            .read(store, bridge, layer, &mut scratch.bridge_neighbors)?;
+        scratch.lists.read(
+            store,
+            bridge,
+            layer,
+            filter,
+            &mut scratch.bridge_neighbors,
+            &mut scratch.verdicts,
+        )?;
         let mut j = 0;
         while j < scratch.bridge_neighbors.len() && matching < target {
             let nn = scratch.bridge_neighbors[j];
+            let matches = scratch.verdicts.listed(store, j, nn, predicate)?;
             j += 1;
-            if store_node_matches(store, nn, predicate, &mut scratch.verdicts)? {
+            if matches {
                 matching += 1;
                 visit(store, query, nn, predicate, beam, &mut scratch.verdicts)?;
             }
@@ -1587,7 +1660,10 @@ fn search_layer<S: GraphStore>(
         // found a match without bridging and bridge out of them, nearest first.
         // Layer 0 only — the layers above are navigation, whose unfilled heap
         // means nothing, and they share a detour allowance a rescue could drain.
-        if layer != 0 || !filtered || beam.results.len() >= ef || beam.tr.detours == 0 {
+        let Some(filter) = active_filter(predicate) else {
+            break;
+        };
+        if layer != 0 || beam.results.len() >= ef || beam.tr.detours == 0 {
             break;
         }
         let mut deferred = core::mem::take(&mut beam.deferred);
@@ -1600,9 +1676,14 @@ fn search_layer<S: GraphStore>(
             if beam.tr.detours == 0 {
                 break;
             }
-            scratch
-                .lists
-                .read(store, cand.id, layer, &mut scratch.neighbors)?;
+            scratch.lists.read(
+                store,
+                cand.id,
+                layer,
+                filter,
+                &mut scratch.neighbors,
+                &mut scratch.verdicts,
+            )?;
             progressed |= bridge_out(
                 store,
                 query,
@@ -4245,6 +4326,82 @@ mod tests {
                     "{pct}%: a result fails the predicate"
                 );
             }
+        }
+    }
+
+    /// A store that keeps attribute values beside its neighbor lists, and counts
+    /// the rows it is asked for anyway.
+    struct VerdictStore<'a>(ReadCountingStore<'a>);
+
+    impl GraphStore for VerdictStore<'_> {
+        type Error = HnswError;
+        fn params(&self) -> GraphParams {
+            self.0.params()
+        }
+        fn entry(&self) -> Option<(NodeRef, usize)> {
+            self.0.entry()
+        }
+        fn is_deleted(&self, node: NodeRef) -> Result<bool, HnswError> {
+            self.0.is_deleted(node)
+        }
+        fn neighbors(
+            &self,
+            node: NodeRef,
+            layer: usize,
+            out: &mut Vec<NodeRef>,
+        ) -> Result<(), HnswError> {
+            self.0.neighbors(node, layer, out)
+        }
+        fn neighbors_with_verdicts(
+            &self,
+            node: NodeRef,
+            layer: usize,
+            predicate: &Predicate,
+            out: &mut Vec<NodeRef>,
+            verdicts: &mut Vec<bool>,
+        ) -> Result<(), HnswError> {
+            self.0.neighbors(node, layer, out)?;
+            verdicts.clear();
+            for &n in out.iter() {
+                verdicts.push(predicate.matches(self.0.inner.attrs(n as usize)));
+            }
+            Ok(())
+        }
+        fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, HnswError> {
+            self.0.distance(query, node)
+        }
+        fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), HnswError> {
+            self.0.load_vector(node, out)
+        }
+        fn attrs(&self, node: NodeRef, out: &mut Vec<AttrValue>) -> Result<(), HnswError> {
+            self.0.attrs(node, out)
+        }
+    }
+
+    #[test]
+    fn verdicts_that_come_with_a_list_replace_row_reads() {
+        // Scattered matches are the case that costs rows: nearly every neighbor
+        // is new and nearly every one is rejected.
+        let (h, mut rng) = build_labeled(5000, 16, 1.0);
+        let pred = selectivity(2);
+        for _ in 0..10 {
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            let without = ReadCountingStore::new(&h);
+            let with = VerdictStore(ReadCountingStore::new(&h));
+            let expected = search_generic(&without, &q, 10, 64, Some(&pred)).expect("search");
+            let got = search_generic(&with, &q, 10, 64, Some(&pred)).expect("search");
+            assert_eq!(got.0, expected.0, "same nodes, same order");
+            // Only a node the search starts from arrives without a list, and so
+            // without a verdict.
+            let (asked, before) = (with.0.rows.borrow().len(), without.rows.borrow().len());
+            assert!(
+                asked <= 8,
+                "asked for {asked} rows; {before} without verdicts"
+            );
+            assert!(
+                before > 500,
+                "the comparison needs a search that reads rows"
+            );
         }
     }
 

@@ -244,9 +244,9 @@ under an uncorrelated 1% filter pgvector's iterative scan is still faster. Under
 that filter almost every neighbour fails the predicate and nearly every node the
 search meets is new, so row reads are most of what is left: an out-of-band
 count on the core crate's 10 000-node test graph, averaged over 40 queries,
-found about 8 400 row reads per such search against about 1 100 list reads. Keeping attribute values in the
-neighbour lists, where the traversal already is, would remove them. That is an
-on-disk format change and has not been built.
+found about 8 400 row reads per such search against about 1 100 list reads.
+On-disk format version 6 removes them by keeping attribute values in the
+neighbour lists, where the traversal already is. The figures here predate it.
 
 ## What the search itself costs
 
@@ -727,8 +727,8 @@ and § 2(d).
   the 1% correlated query from 52.4 ms to 6.71 ms, against 3.20 ms on the
   interim format, and under an uncorrelated 1% filter Brindle is still slower
   than pgvector's iterative scan. Under that filter most of what remains is each
-  candidate's row read; keeping attribute values in the neighbour lists would
-  remove it, at the price of an on-disk format change. See
+  candidate's row read, which on-disk format version 6 removes; these figures
+  predate it and are due to be re-measured. See
   [Filtered search: the regression, and the fix](#filtered-search-the-regression-and-the-fix).
 - **Insert cost.** About 6 ms a row at 32 dimensions, flat in index size —
   against about 0.27 ms a row for the same graph built in memory. The work per

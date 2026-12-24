@@ -1,7 +1,7 @@
 //! The durable page byte-layout for a Brindle index — the on-disk format from
 //! `docs/STORAGE.md` §3–§5.
 //!
-//! Pure byte (de)serialization: the 8-byte special space, the version-4
+//! Pure byte (de)serialization: the 8-byte special space, the
 //! metapage, element tuples and neighbor chunks, plus node addressing and the
 //! sizing limits. There is no buffer manager and no `unsafe` here — the index
 //! access method wires these onto real buffer pages in a following change; this
@@ -92,9 +92,15 @@ impl std::fmt::Display for PageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PageError::BadMagic(m) => write!(f, "not a brindle index (magic {m:#010x})"),
+            PageError::UnsupportedVersion(v) if *v > META_VERSION_INLINE_ATTRS => write!(
+                f,
+                "brindle index was written by a newer version of brindle (on-disk format \
+                 {v}); install that version again, or REINDEX to rebuild the index with this one"
+            ),
             PageError::UnsupportedVersion(v) => write!(
                 f,
-                "brindle index is an older on-disk format (version {v}); REINDEX to rebuild it"
+                "brindle index has an on-disk format this version cannot read (version {v}); \
+                 REINDEX to rebuild it"
             ),
             PageError::BadPageId(id) => write!(f, "not a brindle page (page_id {id:#06x})"),
             PageError::BadPageKind(k) => write!(f, "unexpected brindle page kind {k}"),
@@ -167,9 +173,13 @@ const META_MAGIC: u32 = 0x4252_4E44; // "BRND"
 /// paged reader claiming 2 or 3 would misparse a blob metapage — so the number
 /// moves with either format and only one layout ever holds a given value.
 pub(crate) const META_VERSION: u32 = 4;
+/// Version 6: version 4 with each neighbor's attribute values stored beside its
+/// address (§14). Both are read and written; which one an index uses is fixed
+/// when it is built. 5 belongs to the quantized layout (§13).
+pub(crate) const META_VERSION_INLINE_ATTRS: u32 = 6;
 pub(crate) const META_SIZE: usize = 80;
 
-/// The version-4 metapage, written into the page content area (offset 24, right
+/// The metapage, written into the page content area (offset 24, right
 /// after the standard header) so `magic` and `version` land at the same page
 /// offsets the interim format and pgvector use — which is what lets the version
 /// check reject an older index cleanly rather than misparse it.
@@ -177,6 +187,9 @@ pub(crate) const META_SIZE: usize = 80;
 pub(crate) struct Meta {
     pub metric: Metric,
     pub flags: u8,
+    /// Attribute values stored beside each neighbor address: every attribute
+    /// column in version 6, 0 in version 4, which is what tells them apart.
+    pub inline_attrs: u16,
     /// Fixed by the first indexed vector; 0 while the index is empty.
     pub dim: u32,
     pub m: u32,
@@ -206,13 +219,22 @@ impl Meta {
         self.entry_block == INVALID_BLOCK
     }
 
+    /// The format version this index is written in.
+    pub(crate) fn version(&self) -> u32 {
+        if self.inline_attrs == 0 {
+            META_VERSION
+        } else {
+            META_VERSION_INLINE_ATTRS
+        }
+    }
+
     pub(crate) fn encode(&self) -> [u8; META_SIZE] {
         let mut b = [0u8; META_SIZE];
         b[0..4].copy_from_slice(&META_MAGIC.to_le_bytes());
-        b[4..8].copy_from_slice(&META_VERSION.to_le_bytes());
+        b[4..8].copy_from_slice(&self.version().to_le_bytes());
         b[8] = self.metric.code();
         b[9] = self.flags;
-        // [10..12] reserved, zero.
+        b[10..12].copy_from_slice(&self.inline_attrs.to_le_bytes());
         b[12..16].copy_from_slice(&self.dim.to_le_bytes());
         b[16..20].copy_from_slice(&self.m.to_le_bytes());
         b[20..24].copy_from_slice(&self.ef_construction.to_le_bytes());
@@ -239,13 +261,22 @@ impl Meta {
             return Err(PageError::BadMagic(magic));
         }
         let version = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-        if version != META_VERSION {
-            return Err(PageError::UnsupportedVersion(version));
+        let inline_attrs = u16::from_le_bytes([b[10], b[11]]);
+        match version {
+            META_VERSION if inline_attrs == 0 => {}
+            META_VERSION_INLINE_ATTRS if inline_attrs > 0 => {}
+            META_VERSION | META_VERSION_INLINE_ATTRS => {
+                return Err(PageError::Corrupt(
+                    "metapage version disagrees with its attribute count",
+                ));
+            }
+            _ => return Err(PageError::UnsupportedVersion(version)),
         }
         let metric = Metric::from_code(b[8]).ok_or(PageError::Corrupt("unknown metric code"))?;
         Ok(Self {
             metric,
             flags: b[9],
+            inline_attrs,
             dim: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
             m: u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
             ef_construction: u32::from_le_bytes([b[20], b[21], b[22], b[23]]),
@@ -288,32 +319,37 @@ fn element_attrs_offset(level: usize) -> usize {
     maxalign(ELEMENT_HEADER_LEN + NEIGHBOR_PTR_LEN * (level + 1))
 }
 
-fn write_attr_slot(slot: &mut [u8], v: &AttrValue) {
-    slot[..ATTR_SLOT_LEN].fill(0);
+/// An attribute value as its stored tag and payload.
+fn attr_parts(v: &AttrValue) -> (u8, [u8; 8]) {
     match v {
-        AttrValue::Null => slot[0] = ATTR_NULL,
-        AttrValue::Int(i) => {
-            slot[0] = ATTR_INT;
-            slot[8..16].copy_from_slice(&i.to_le_bytes());
-        }
-        AttrValue::Float(f) => {
-            slot[0] = ATTR_FLOAT;
-            slot[8..16].copy_from_slice(&f.to_bits().to_le_bytes());
-        }
+        AttrValue::Null => (ATTR_NULL, [0; 8]),
+        AttrValue::Int(i) => (ATTR_INT, i.to_le_bytes()),
+        AttrValue::Float(f) => (ATTR_FLOAT, f.to_bits().to_le_bytes()),
     }
 }
 
-fn read_attr_slot(slot: &[u8]) -> AttrValue {
-    let payload = u64::from_le_bytes([
-        slot[8], slot[9], slot[10], slot[11], slot[12], slot[13], slot[14], slot[15],
-    ]);
-    match slot[0] {
-        ATTR_INT => AttrValue::Int(payload as i64),
-        ATTR_FLOAT => AttrValue::Float(f64::from_bits(payload)),
+/// Inverse of [`attr_parts`].
+fn attr_from_parts(tag: u8, payload: [u8; 8]) -> AttrValue {
+    match tag {
+        ATTR_INT => AttrValue::Int(i64::from_le_bytes(payload)),
+        ATTR_FLOAT => AttrValue::Float(f64::from_bits(u64::from_le_bytes(payload))),
         // ATTR_NULL and any unknown tag read as Null: predicate evaluation stays
         // a subscript, and a missing/absent value matches no atom anyway.
         _ => AttrValue::Null,
     }
+}
+
+fn write_attr_slot(slot: &mut [u8], v: &AttrValue) {
+    let (tag, payload) = attr_parts(v);
+    slot[..8].fill(0);
+    slot[0] = tag;
+    slot[8..ATTR_SLOT_LEN].copy_from_slice(&payload);
+}
+
+fn read_attr_slot(slot: &[u8]) -> AttrValue {
+    let mut payload = [0u8; 8];
+    payload.copy_from_slice(&slot[8..ATTR_SLOT_LEN]);
+    attr_from_parts(slot[0], payload)
 }
 
 /// Serialize an element tuple onto the end of `out` (§3.3). `neighbor_ptrs` holds
@@ -424,11 +460,13 @@ impl<'a> ElementRef<'a> {
         let off = element_attrs_offset(self.level()) + ATTR_SLOT_LEN * i;
         read_attr_slot(&self.bytes[off..off + ATTR_SLOT_LEN])
     }
+    /// The attribute row, in column order.
+    pub(crate) fn attrs(&self) -> impl Iterator<Item = AttrValue> + '_ {
+        (0..self.attr_count()).map(|i| self.attr(i))
+    }
     pub(crate) fn read_attrs(&self, out: &mut Vec<AttrValue>) {
         out.clear();
-        for i in 0..self.attr_count() {
-            out.push(self.attr(i));
-        }
+        out.extend(self.attrs());
     }
     fn vector_offset(&self) -> usize {
         element_attrs_offset(self.level()) + ATTR_SLOT_LEN * self.attr_count()
@@ -458,39 +496,61 @@ impl<'a> ElementRef<'a> {
 
 pub(crate) const NEIGHBOR_HEADER_LEN: usize = 8;
 
-/// Byte length of a neighbor chunk holding `capacity` slots (§3.4).
-pub(crate) fn neighbor_chunk_len(capacity: usize) -> usize {
-    NEIGHBOR_HEADER_LEN + NEIGHBOR_PTR_LEN * capacity
+/// Bytes one attribute value takes beside a neighbor address: an 8-byte payload
+/// and a tag, kept in separate arrays so the payloads stay aligned (§14).
+const INLINE_ATTR_LEN: usize = 9;
+
+/// Offset of the attribute payloads in a chunk of `capacity` slots.
+#[inline]
+fn inline_attrs_offset(capacity: usize) -> usize {
+    maxalign(NEIGHBOR_HEADER_LEN + NEIGHBOR_PTR_LEN * capacity)
+}
+
+/// Byte length of a neighbor chunk holding `capacity` slots, each with
+/// `attr_count` attribute values beside its address (§3.4, §14).
+pub(crate) fn neighbor_chunk_len(capacity: usize, attr_count: usize) -> usize {
+    if attr_count == 0 {
+        NEIGHBOR_HEADER_LEN + NEIGHBOR_PTR_LEN * capacity
+    } else {
+        inline_attrs_offset(capacity) + INLINE_ATTR_LEN * attr_count * capacity
+    }
 }
 
 /// Serialize a neighbor chunk onto the end of `out` with `capacity` slots — the
 /// first `entries.len()` filled, the rest left zero (§3.4). The chunk is written
 /// at full capacity and never grows, so a later back-edge is a `count += 1` plus
-/// one 6-byte write inside the page.
+/// one entry written inside the page.
+///
+/// `attrs` holds the entries' attribute rows end to end, `attr_count` values
+/// each; it is empty when `attr_count` is 0.
 pub(crate) fn write_neighbor_chunk(
     out: &mut Vec<u8>,
     layer: usize,
     capacity: usize,
+    attr_count: usize,
     entries: &[TidPair],
+    attrs: &[AttrValue],
 ) {
     debug_assert!(entries.len() <= capacity);
-    let total = neighbor_chunk_len(capacity);
+    debug_assert_eq!(attrs.len(), attr_count * entries.len());
+    let total = neighbor_chunk_len(capacity, attr_count);
     let base = out.len();
     out.resize(base + total, 0);
     let buf = &mut out[base..base + total];
     buf[0] = ITEM_KIND_NEIGHBOR;
-    // [1] flags, reserved zero.
+    // At most INDEX_MAX_KEYS (32) columns, so it fits the byte version 4 leaves
+    // zero.
+    buf[1] = attr_count as u8;
     buf[2..4].copy_from_slice(&(layer as u16).to_le_bytes());
     buf[4..6].copy_from_slice(&(capacity as u16).to_le_bytes());
-    buf[6..8].copy_from_slice(&(entries.len() as u16).to_le_bytes());
-    for (i, &(block, offset)) in entries.iter().enumerate() {
-        let off = NEIGHBOR_HEADER_LEN + NEIGHBOR_PTR_LEN * i;
-        buf[off..off + 4].copy_from_slice(&block.to_le_bytes());
-        buf[off + 4..off + 6].copy_from_slice(&offset.to_le_bytes());
+    neighbor_set_count(buf, entries.len());
+    for (i, &entry) in entries.iter().enumerate() {
+        let row = &attrs[attr_count * i..attr_count * (i + 1)];
+        neighbor_set_entry(buf, i, entry, row);
     }
 }
 
-/// A read view over a neighbor chunk's bytes (§3.4).
+/// A read view over a neighbor chunk's bytes (§3.4, §14).
 #[derive(Clone, Copy)]
 pub(crate) struct NeighborChunkRef<'a> {
     bytes: &'a [u8],
@@ -507,13 +567,17 @@ impl<'a> NeighborChunkRef<'a> {
             return Err(PageError::BadItemKind(bytes[0]));
         }
         let c = Self { bytes };
-        if bytes.len() < neighbor_chunk_len(c.capacity()) {
+        if bytes.len() < neighbor_chunk_len(c.capacity(), c.attr_count()) {
             return Err(PageError::Truncated);
         }
         if c.count() > c.capacity() {
             return Err(PageError::Corrupt("neighbor count exceeds capacity"));
         }
         Ok(c)
+    }
+    /// Attribute values held beside each address; 0 in version 4.
+    pub(crate) fn attr_count(&self) -> usize {
+        self.bytes[1] as usize
     }
     pub(crate) fn layer(&self) -> usize {
         u16::from_le_bytes([self.bytes[2], self.bytes[3]]) as usize
@@ -544,6 +608,19 @@ impl<'a> NeighborChunkRef<'a> {
             out.push(pack_node(block, offset));
         }
     }
+    /// Replace `out` with neighbor `i`'s attribute row; empty in version 4.
+    pub(crate) fn read_attrs(&self, i: usize, out: &mut Vec<AttrValue>) {
+        out.clear();
+        let (n, capacity) = (self.attr_count(), self.capacity());
+        let payloads = inline_attrs_offset(capacity) + 8 * n * i;
+        let tags = inline_attrs_offset(capacity) + 8 * n * capacity + n * i;
+        for a in 0..n {
+            let off = payloads + 8 * a;
+            let mut payload = [0u8; 8];
+            payload.copy_from_slice(&self.bytes[off..off + 8]);
+            out.push(attr_from_parts(self.bytes[tags + a], payload));
+        }
+    }
 }
 
 /// Set a live-slot count in a neighbor chunk in place — the back-edge primitive
@@ -552,11 +629,22 @@ pub(crate) fn neighbor_set_count(bytes: &mut [u8], count: usize) {
     bytes[6..8].copy_from_slice(&(count as u16).to_le_bytes());
 }
 
-/// Write one neighbor entry in place at slot `i`.
-pub(crate) fn neighbor_set_entry(bytes: &mut [u8], i: usize, entry: TidPair) {
+/// Write one neighbor in place at slot `i`: its address, and its attribute row
+/// when the chunk keeps one. `attrs` must be as long as the chunk's own
+/// attribute count.
+pub(crate) fn neighbor_set_entry(bytes: &mut [u8], i: usize, entry: TidPair, attrs: &[AttrValue]) {
     let off = NEIGHBOR_HEADER_LEN + NEIGHBOR_PTR_LEN * i;
     bytes[off..off + 4].copy_from_slice(&entry.0.to_le_bytes());
     bytes[off + 4..off + 6].copy_from_slice(&entry.1.to_le_bytes());
+    let n = attrs.len();
+    let capacity = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let payloads = inline_attrs_offset(capacity) + 8 * n * i;
+    let tags = inline_attrs_offset(capacity) + 8 * n * capacity + n * i;
+    for (a, value) in attrs.iter().enumerate() {
+        let (tag, payload) = attr_parts(value);
+        bytes[payloads + 8 * a..payloads + 8 * (a + 1)].copy_from_slice(&payload);
+        bytes[tags + a] = tag;
+    }
 }
 
 // ---- unrankable row (§ 11) -----------------------------------------------
@@ -759,9 +847,18 @@ pub(crate) fn element_fits(level: usize, attr_count: usize, dim: usize) -> bool 
     maxalign(element_len(level, attr_count, dim)) <= max_item_len()
 }
 
-/// Whether a neighbor chunk of `capacity` slots fits one page (§5, invariant I7).
-pub(crate) fn neighbor_chunk_fits(capacity: usize) -> bool {
-    maxalign(neighbor_chunk_len(capacity)) <= max_item_len()
+/// Whether a neighbor chunk of `capacity` slots, with `attr_count` attribute
+/// values beside each address, fits one page (§5, invariant I7).
+pub(crate) fn neighbor_chunk_fits(capacity: usize, attr_count: usize) -> bool {
+    maxalign(neighbor_chunk_len(capacity, attr_count)) <= max_item_len()
+}
+
+/// Whether lists of `capacity` neighbors with their attribute values are small
+/// enough for two to share a page, the bar for storing the values at all (§14.3).
+/// A list just over half a page would leave the rest of its page empty.
+pub(crate) fn neighbor_chunks_share_a_page(capacity: usize, attr_count: usize) -> bool {
+    let two = 2 * maxalign(neighbor_chunk_len(capacity, attr_count));
+    two + size_of::<pg_sys::ItemIdData>() <= max_item_len()
 }
 
 #[cfg(test)]
@@ -799,6 +896,7 @@ mod tests {
         Meta {
             metric: Metric::Cosine,
             flags: 0,
+            inline_attrs: 0,
             dim: 128,
             m: 16,
             ef_construction: 200,
@@ -831,6 +929,32 @@ mod tests {
         assert_eq!(&b[0..4], &0x4252_4E44u32.to_le_bytes());
         assert_eq!(&b[4..8], &4u32.to_le_bytes());
         assert_eq!(b.len(), 80);
+    }
+
+    #[test]
+    fn meta_version_follows_the_inline_attribute_count() {
+        let mut m = sample_meta();
+        assert_eq!(m.encode()[4..8], 4u32.to_le_bytes());
+        m.inline_attrs = 3;
+        let mut b = m.encode();
+        assert_eq!(b[4..8], 6u32.to_le_bytes());
+        assert_eq!(Meta::decode(&b).unwrap(), m);
+        // Either half on its own is damage, not another version.
+        b[10] = 0;
+        assert!(matches!(Meta::decode(&b), Err(PageError::Corrupt(_))));
+        let mut b = sample_meta().encode();
+        b[10] = 1;
+        assert!(matches!(Meta::decode(&b), Err(PageError::Corrupt(_))));
+        // 5 is the quantized layout, which this build does not read.
+        b[4..8].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(Meta::decode(&b), Err(PageError::UnsupportedVersion(5)));
+        // The error says which side is behind.
+        assert!(PageError::UnsupportedVersion(7)
+            .to_string()
+            .contains("newer"));
+        assert!(!PageError::UnsupportedVersion(3)
+            .to_string()
+            .contains("newer"));
     }
 
     #[test]
@@ -929,8 +1053,8 @@ mod tests {
     fn neighbor_chunk_round_trips_with_spare_capacity() {
         let entries = [(10u32, 1u16), (20, 2)];
         let mut out = Vec::new();
-        write_neighbor_chunk(&mut out, 1, 5, &entries);
-        assert_eq!(out.len(), neighbor_chunk_len(5));
+        write_neighbor_chunk(&mut out, 1, 5, 0, &entries, &[]);
+        assert_eq!(out.len(), neighbor_chunk_len(5, 0));
         let c = NeighborChunkRef::new(&out).unwrap();
         assert_eq!(c.layer(), 1);
         assert_eq!(c.capacity(), 5);
@@ -945,13 +1069,48 @@ mod tests {
     #[test]
     fn neighbor_chunk_in_place_edits() {
         let mut out = Vec::new();
-        write_neighbor_chunk(&mut out, 0, 4, &[(1, 1)]);
+        write_neighbor_chunk(&mut out, 0, 4, 0, &[(1, 1)], &[]);
         // Add a back-edge in place: write slot 1, bump count.
-        neighbor_set_entry(&mut out, 1, (2, 2));
+        neighbor_set_entry(&mut out, 1, (2, 2), &[]);
         neighbor_set_count(&mut out, 2);
         let c = NeighborChunkRef::new(&out).unwrap();
         assert_eq!(c.count(), 2);
         assert_eq!(c.entry(1), (2, 2));
+    }
+
+    #[test]
+    fn neighbor_chunk_keeps_attribute_rows_beside_addresses() {
+        let rows = [
+            [AttrValue::Int(-7), AttrValue::Null],
+            [
+                AttrValue::Float(f64::MIN_POSITIVE),
+                AttrValue::Int(i64::MAX),
+            ],
+        ];
+        let mut out = Vec::new();
+        write_neighbor_chunk(&mut out, 0, 5, 2, &[(1, 1), (2, 2)], &rows.concat());
+        assert_eq!(out.len(), neighbor_chunk_len(5, 2));
+
+        // Added in place, into the last slot, as a back-edge is.
+        let last = [AttrValue::Null, AttrValue::Float(-0.5)];
+        neighbor_set_entry(&mut out, 4, (9, 9), &last);
+        neighbor_set_count(&mut out, 5);
+
+        let c = NeighborChunkRef::new(&out).unwrap();
+        assert_eq!((c.attr_count(), c.count()), (2, 5));
+        let row = |i| {
+            let mut row = Vec::new();
+            c.read_attrs(i, &mut row);
+            row
+        };
+        assert_eq!(
+            (c.entry(0), c.entry(1), c.entry(4)),
+            ((1, 1), (2, 2), (9, 9))
+        );
+        assert_eq!(row(0), rows[0]);
+        assert_eq!(row(1), rows[1]);
+        assert_eq!(row(4), last);
+        assert!(NeighborChunkRef::new(&out[..out.len() - 1]).is_err());
     }
 
     #[test]
@@ -978,7 +1137,7 @@ mod tests {
     #[test]
     fn a_truncated_or_overfull_chunk_is_an_error_not_a_panic() {
         let mut out = Vec::new();
-        write_neighbor_chunk(&mut out, 0, 3, &[(1, 1)]);
+        write_neighbor_chunk(&mut out, 0, 3, 0, &[(1, 1)], &[]);
         assert_eq!(
             NeighborChunkRef::new(&out[..out.len() - 1]).err(),
             Some(PageError::Truncated)
@@ -1069,8 +1228,20 @@ mod tests {
         assert!(element_fits(0, 0, MAX_INDEXABLE_DIM));
         assert!(!element_fits(0, 0, 2048));
         // The max layer-0 degree fits a chunk; a chunk past the page does not.
-        assert!(neighbor_chunk_fits(MAX_LAYER0_DEGREE));
-        assert!(!neighbor_chunk_fits(max_item_len())); // 6 bytes/slot => far too big
+        assert!(neighbor_chunk_fits(MAX_LAYER0_DEGREE, 0));
+        assert!(!neighbor_chunk_fits(max_item_len(), 0)); // 6 bytes/slot => far too big
+
+        // With attribute values beside each address (§14).
+        assert!(neighbor_chunk_fits(542, 1));
+        assert!(!neighbor_chunk_fits(543, 1));
+        // The default graph stores them for up to 13 columns, m = 64 for 2, and
+        // the densest graph for none.
+        assert!(neighbor_chunks_share_a_page(32, 13));
+        assert!(!neighbor_chunks_share_a_page(32, 14));
+        assert!(neighbor_chunks_share_a_page(128, 2));
+        assert!(!neighbor_chunks_share_a_page(128, 3));
+        assert!(!neighbor_chunks_share_a_page(MAX_LAYER0_DEGREE, 1));
+        assert!(!neighbor_chunk_fits(MAX_LAYER0_DEGREE, 1));
     }
 
     #[test]

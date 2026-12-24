@@ -39,6 +39,8 @@ use brindle_core::hnsw::{
     GraphParams, GraphStore, GraphStoreMut, Hnsw, HnswError, NodeMap, NodeRef,
 };
 
+use super::attrs;
+use super::options;
 use super::page::{
     self, ElementRef, Meta, NeighborChunkRef, PageError, PageLayout, Special, TidPair,
     UnrankableRef, UnrankableRow,
@@ -670,9 +672,17 @@ pub(crate) unsafe fn build(
             return Err(StoreError::TooLarge { dim });
         }
     }
-    if !page::neighbor_chunk_fits(params.degree_cap(0)) {
+    if !page::neighbor_chunk_fits(params.degree_cap(0), 0) {
         return Err(PageError::Corrupt("neighbor list does not fit a page").into());
     }
+    // Attribute values go beside each neighbor's address unless the index opts
+    // out or its lists would be too long with them (§14.3). Counted from
+    // the catalog rather than the rows, so an empty index gets the layout its
+    // first insert will need.
+    let attr_count = attrs::count(index);
+    let inline = options::inline_attributes(index)
+        && page::neighbor_chunks_share_a_page(params.degree_cap(0), attr_count);
+    let inline_attrs = if inline { attr_count } else { 0 };
     for (_, attrs) in unrankable {
         if page::maxalign(page::unrankable_len(attrs.len())) > page::max_item_len() {
             return Err(PageError::Corrupt("attribute row does not fit a page").into());
@@ -701,7 +711,10 @@ pub(crate) unsafe fn build(
     for id in 0..n {
         chunk_base.push(chunk_addr.len());
         for layer in 0..hnsw.levels(id) {
-            chunk_addr.push(chunks.place(page::neighbor_chunk_len(params.degree_cap(layer))));
+            chunk_addr.push(chunks.place(page::neighbor_chunk_len(
+                params.degree_cap(layer),
+                inline_attrs,
+            )));
         }
     }
     chunk_base.push(chunk_addr.len());
@@ -716,6 +729,7 @@ pub(crate) unsafe fn build(
     let meta = Meta {
         metric: hnsw.metric(),
         flags: 0,
+        inline_attrs: inline_attrs as u16,
         dim: dim as u32,
         m: hnsw.m() as u32,
         ef_construction: hnsw.ef_construction() as u32,
@@ -750,6 +764,7 @@ pub(crate) unsafe fn build(
     };
     let mut item = Vec::new();
     let mut ptrs = Vec::new();
+    let mut rows: Vec<AttrValue> = Vec::new();
     for id in 0..n {
         ptrs.clear();
         ptrs.extend_from_slice(&chunk_addr[chunk_base[id]..chunk_base[id + 1]]);
@@ -782,8 +797,14 @@ pub(crate) unsafe fn build(
             if ptrs.len() > capacity {
                 return Err(PageError::Corrupt("neighbor list exceeds its degree cap").into());
             }
+            rows.clear();
+            if inline_attrs > 0 {
+                for &nb in hnsw.neighbors(id, layer) {
+                    rows.extend_from_slice(hnsw.attrs(nb as usize));
+                }
+            }
             item.clear();
-            page::write_neighbor_chunk(&mut item, layer, capacity, &ptrs);
+            page::write_neighbor_chunk(&mut item, layer, capacity, inline_attrs, &ptrs, &rows);
             writer.put(
                 chunk_addr[chunk_base[id] + layer],
                 page::PAGE_KIND_NEIGHBOR,
@@ -799,6 +820,8 @@ pub(crate) unsafe fn build(
 
 // ---- the paged graph (docs/STORAGE.md §6.2, §7.2) -------------------------
 
+const ATTR_COUNT_DISAGREES: &str = "element attribute count disagrees with the metapage";
+
 /// Most vector components a [`NodeCache`] holds: 16 MiB of `f32`. An insert at
 /// the default `ef_construction` reads about 1 900 nodes, which fits even at
 /// [`page::MAX_INDEXABLE_DIM`]; the cap is for a much larger setting. Past it,
@@ -806,7 +829,7 @@ pub(crate) unsafe fn build(
 /// that far past the default gives back part of what the cache saves.
 const NODE_CACHE_CAP: usize = 4 << 20;
 
-/// The vectors one insert has read, so each comes off its page once.
+/// The nodes one insert has read, so each comes off its page once.
 ///
 /// Neighbor selection compares candidates with each other, and a full neighbor
 /// list is pruned the same way for every back-edge, so an insert asks for the
@@ -816,12 +839,15 @@ const NODE_CACHE_CAP: usize = 4 << 20;
 ///
 /// Only an insert may hold one. It has the writer lock from before its first
 /// read until after its last write, so no tombstone it has cached can change
-/// under it, and an element's vector never changes at all (docs/STORAGE.md
-/// § 8.3, I3).
+/// under it, and an element's vector and attributes never change at all
+/// (docs/STORAGE.md § 8.3, I3).
 struct NodeCache {
     nodes: NodeMap<CachedNode>,
     /// Every held vector, end to end, `dim` components each.
     data: Vec<f32>,
+    /// Every held attribute row, end to end, when the index keeps attributes in
+    /// its neighbor lists: linking a node writes its row beside its address.
+    attrs: Vec<AttrValue>,
     /// Most components `data` may hold: [`NODE_CACHE_CAP`], outside tests.
     cap: usize,
 }
@@ -837,6 +863,7 @@ impl NodeCache {
         let mut cache = Self {
             nodes: NodeMap::default(),
             data: Vec::new(),
+            attrs: Vec::new(),
             cap,
         };
         cache.nodes.reserve(nodes);
@@ -846,7 +873,15 @@ impl NodeCache {
         cache
     }
 
-    fn insert(&mut self, node: NodeRef, vector: &[f32], deleted: bool) {
+    /// Keep a node, if there is room for its vector. `row` is its attributes, or
+    /// nothing in an index that keeps none in its neighbor lists.
+    fn insert(
+        &mut self,
+        node: NodeRef,
+        vector: &[f32],
+        deleted: bool,
+        row: impl Iterator<Item = AttrValue>,
+    ) {
         let start = self.data.len();
         let end = start + vector.len();
         if end > self.cap {
@@ -858,7 +893,14 @@ impl NodeCache {
             self.data.reserve_exact(grown - start);
         }
         self.data.extend_from_slice(vector);
-        self.nodes.insert(node, CachedNode { start, deleted });
+        let attrs_start = self.attrs.len();
+        self.attrs.extend(row);
+        let held = CachedNode {
+            start,
+            attrs_start,
+            deleted,
+        };
+        self.nodes.insert(node, held);
     }
 }
 
@@ -866,6 +908,8 @@ impl NodeCache {
 struct CachedNode {
     /// Where the vector starts in [`NodeCache::data`].
     start: usize,
+    /// Where the row starts in [`NodeCache::attrs`].
+    attrs_start: usize,
     deleted: bool,
 }
 
@@ -885,6 +929,9 @@ pub(crate) struct PagedStore {
     /// Nodes already read, for an insert; `None` for a scan, which holds no lock
     /// that would keep a cached tombstone true.
     cache: Option<RefCell<NodeCache>>,
+    /// One attribute row, for testing a predicate against each neighbor in a
+    /// list.
+    row: RefCell<Vec<AttrValue>>,
 }
 
 impl PagedStore {
@@ -921,6 +968,7 @@ impl PagedStore {
             meta_dirty: false,
             item: Vec::new(),
             cache: None,
+            row: RefCell::default(),
         })
     }
 
@@ -940,6 +988,19 @@ impl PagedStore {
         Ok(store)
     }
 
+    /// View a neighbor chunk, checked against the metapage: every chunk in an
+    /// index holds the same number of attribute values beside each address
+    /// (I14).
+    fn checked_chunk<'a>(&self, bytes: &'a [u8]) -> Result<NeighborChunkRef<'a>, PageError> {
+        let chunk = NeighborChunkRef::new(bytes)?;
+        if chunk.attr_count() != usize::from(self.meta.inline_attrs) {
+            return Err(PageError::Corrupt(
+                "neighbor list attribute count disagrees with the metapage",
+            ));
+        }
+        Ok(chunk)
+    }
+
     /// Run `f` over `node`'s vector and tombstone, read in place on its page or
     /// out of the insert's cache.
     fn with_vector<R>(
@@ -950,8 +1011,8 @@ impl PagedStore {
         let dim = self.meta.dim as usize;
         if let Some(cache) = &self.cache {
             let cache = cache.borrow();
-            if let Some(&CachedNode { start, deleted }) = cache.nodes.get(&node) {
-                return f(&cache.data[start..start + dim], deleted);
+            if let Some(held) = cache.nodes.get(&node) {
+                return f(&cache.data[held.start..held.start + dim], held.deleted);
             }
         }
         let (blk, off) = page::unpack_node(node);
@@ -973,7 +1034,12 @@ impl PagedStore {
                 let v = core::slice::from_raw_parts(vb.as_ptr().cast::<f32>(), dim);
                 let deleted = e.is_deleted();
                 if let Some(cache) = &self.cache {
-                    cache.borrow_mut().insert(node, v, deleted);
+                    let inline = usize::from(self.meta.inline_attrs);
+                    if inline > 0 && e.attr_count() != inline {
+                        return Err(PageError::Corrupt(ATTR_COUNT_DISAGREES).into());
+                    }
+                    let row = e.attrs().take(inline);
+                    cache.borrow_mut().insert(node, v, deleted, row);
                 }
                 f(v, deleted)
             })
@@ -1090,7 +1156,38 @@ impl GraphStore for PagedStore {
         // SAFETY: `self.index` is open for the life of the store.
         unsafe {
             with_item(self.index, cblk, coff, page::PAGE_KIND_NEIGHBOR, |b| {
-                NeighborChunkRef::new(b)?.read_into(out);
+                self.checked_chunk(b)?.read_into(out);
+                Ok::<(), StoreError>(())
+            })
+        }
+    }
+
+    fn neighbors_with_verdicts(
+        &self,
+        node: NodeRef,
+        layer: usize,
+        predicate: &Predicate,
+        out: &mut Vec<NodeRef>,
+        verdicts: &mut Vec<bool>,
+    ) -> Result<(), StoreError> {
+        verdicts.clear();
+        if self.meta.inline_attrs == 0 {
+            return self.neighbors(node, layer, out);
+        }
+        out.clear();
+        let Some((cblk, coff)) = self.chunk_of(node, layer)? else {
+            return Ok(());
+        };
+        let mut row = self.row.borrow_mut();
+        // SAFETY: `self.index` is open for the life of the store.
+        unsafe {
+            with_item(self.index, cblk, coff, page::PAGE_KIND_NEIGHBOR, |b| {
+                let chunk = self.checked_chunk(b)?;
+                chunk.read_into(out);
+                for i in 0..chunk.count() {
+                    chunk.read_attrs(i, &mut row);
+                    verdicts.push(predicate.matches(&row));
+                }
                 Ok::<(), StoreError>(())
             })
         }
@@ -1110,6 +1207,15 @@ impl GraphStore for PagedStore {
     }
 
     fn attrs(&self, node: NodeRef, out: &mut Vec<AttrValue>) -> Result<(), StoreError> {
+        let inline = usize::from(self.meta.inline_attrs);
+        if let (Some(cache), true) = (&self.cache, inline > 0) {
+            let cache = cache.borrow();
+            if let Some(held) = cache.nodes.get(&node) {
+                out.clear();
+                out.extend_from_slice(&cache.attrs[held.attrs_start..held.attrs_start + inline]);
+                return Ok(());
+            }
+        }
         let (blk, off) = page::unpack_node(node);
         // SAFETY: `self.index` is open for the life of the store.
         unsafe {
@@ -1151,8 +1257,12 @@ impl GraphStoreMut for PagedStore {
             return Err(StoreError::TooLarge { dim });
         }
         let params = self.params();
-        if !page::neighbor_chunk_fits(params.degree_cap(0)) {
+        let inline_attrs = usize::from(self.meta.inline_attrs);
+        if !page::neighbor_chunk_fits(params.degree_cap(0), inline_attrs) {
             return Err(PageError::Corrupt("neighbor list does not fit a page").into());
+        }
+        if inline_attrs > 0 && attrs.len() != inline_attrs {
+            return Err(PageError::Corrupt("row has the wrong number of attributes").into());
         }
         // Empty chunks first, then the element naming them (§7.2 step 3): no
         // prefix of this leaves an element pointing at a chunk that is not there,
@@ -1160,7 +1270,14 @@ impl GraphStoreMut for PagedStore {
         let mut ptrs = Vec::with_capacity(level + 1);
         for layer in 0..=level {
             self.item.clear();
-            page::write_neighbor_chunk(&mut self.item, layer, params.degree_cap(layer), &[]);
+            page::write_neighbor_chunk(
+                &mut self.item,
+                layer,
+                params.degree_cap(layer),
+                inline_attrs,
+                &[],
+                &[],
+            );
             // SAFETY: open, writable relation; writer lock held; fits (checked).
             let addr = unsafe {
                 add_item(
@@ -1188,7 +1305,13 @@ impl GraphStoreMut for PagedStore {
         }
         self.meta.node_count += 1;
         self.meta_dirty = true;
-        Ok(page::pack_node(blk, off))
+        let node = page::pack_node(blk, off);
+        if let Some(cache) = &self.cache {
+            // Every back-edge writes this node's row and may score its vector.
+            let row = attrs.iter().take(inline_attrs).copied();
+            cache.borrow_mut().insert(node, vector, false, row);
+        }
+        Ok(node)
     }
 
     fn set_neighbors(
@@ -1200,6 +1323,21 @@ impl GraphStoreMut for PagedStore {
         let Some((cblk, coff)) = self.chunk_of(node, layer)? else {
             return Err(PageError::Corrupt("neighbor list above the node's level").into());
         };
+        // Every neighbor's row is read before the chunk is locked: one content
+        // lock at a time (§8.1).
+        let inline = usize::from(self.meta.inline_attrs);
+        let mut rows = Vec::new();
+        if inline > 0 {
+            rows.reserve(inline * neighbors.len());
+            let mut row = Vec::with_capacity(inline);
+            for &nb in neighbors {
+                self.attrs(nb, &mut row)?;
+                if row.len() != inline {
+                    return Err(PageError::Corrupt(ATTR_COUNT_DISAGREES).into());
+                }
+                rows.extend_from_slice(&row);
+            }
+        }
         // SAFETY: open, writable relation; writer lock held. One page, one
         // record (§9.2): a neighbor list only ever changes within its own page.
         unsafe {
@@ -1211,7 +1349,7 @@ impl GraphStoreMut for PagedStore {
             edit_page(self.index, &buf, false, |p| {
                 let bytes = item_bytes_mut(p, coff)?;
                 let (chunk_layer, capacity) = {
-                    let c = NeighborChunkRef::new(bytes)?;
+                    let c = self.checked_chunk(bytes)?;
                     (c.layer(), c.capacity())
                 };
                 if chunk_layer != layer {
@@ -1221,7 +1359,8 @@ impl GraphStoreMut for PagedStore {
                     return Err(PageError::Corrupt("neighbor list exceeds its chunk").into());
                 }
                 for (i, &nb) in neighbors.iter().enumerate() {
-                    page::neighbor_set_entry(bytes, i, page::unpack_node(nb));
+                    let row = &rows[inline * i..inline * (i + 1)];
+                    page::neighbor_set_entry(bytes, i, page::unpack_node(nb), row);
                 }
                 page::neighbor_set_count(bytes, neighbors.len());
                 Ok::<(), StoreError>(())
@@ -1562,6 +1701,15 @@ pub(crate) mod inspect {
         )
     }
 
+    /// A value as its exact bits, since a NaN does not equal itself.
+    fn bits(value: &AttrValue) -> (u8, u64) {
+        match *value {
+            AttrValue::Null => (0, 0),
+            AttrValue::Int(i) => (1, i as u64),
+            AttrValue::Float(f) => (2, f.to_bits()),
+        }
+    }
+
     impl Persisted {
         pub(crate) fn len(&self) -> usize {
             self.deleted.len()
@@ -1587,6 +1735,53 @@ pub(crate) mod inspect {
         pub(crate) fn metric(&self) -> Metric {
             self.meta.metric
         }
+        pub(crate) fn version(&self) -> u32 {
+            self.meta.version()
+        }
+
+        /// Compare the attribute values beside each address in every neighbor
+        /// list with the row of the element it names. Returns how many rows were
+        /// compared.
+        pub(crate) fn check_inline_attrs(&self) -> usize {
+            // SAFETY: `self.relation` is open for as long as `self` lives.
+            let store = unsafe { PagedStore::open(self.relation.as_ptr()) }.expect("open store");
+            let (mut beside, mut own) = (Vec::new(), Vec::new());
+            let mut compared = 0;
+            for &node in self.ids.keys() {
+                for layer in 0.. {
+                    let Some((blk, off)) = store.chunk_of(node, layer).expect("element") else {
+                        break;
+                    };
+                    // SAFETY: as above.
+                    let rows: Vec<(NodeRef, Vec<AttrValue>)> = unsafe {
+                        with_item(store.index, blk, off, page::PAGE_KIND_NEIGHBOR, |b| {
+                            let c = store.checked_chunk(b)?;
+                            Ok::<_, StoreError>(
+                                (0..c.count())
+                                    .map(|i| {
+                                        c.read_attrs(i, &mut beside);
+                                        let (b, o) = c.entry(i);
+                                        (page::pack_node(b, o), beside.clone())
+                                    })
+                                    .collect(),
+                            )
+                        })
+                    }
+                    .expect("chunk");
+                    for (neighbor, row) in rows {
+                        store.attrs(neighbor, &mut own).expect("attrs");
+                        assert_eq!(
+                            row.iter().map(bits).collect::<Vec<_>>(),
+                            own.iter().map(bits).collect::<Vec<_>>(),
+                            "node {node}'s layer-{layer} list"
+                        );
+                        compared += 1;
+                    }
+                }
+            }
+            compared
+        }
+
         /// Total edges stored across every node's neighbor lists.
         pub(crate) fn edges(&self) -> usize {
             self.edges
@@ -1625,7 +1820,11 @@ pub(crate) mod inspect {
                     .expect("chunk page");
                 let bytes = item_bytes_mut(buf.page(), off).expect("chunk");
                 assert!(NeighborChunkRef::new(bytes).expect("chunk").count() > 0);
-                page::neighbor_set_entry(bytes, 0, target);
+                let mut row = Vec::new();
+                NeighborChunkRef::new(bytes)
+                    .expect("chunk")
+                    .read_attrs(0, &mut row);
+                page::neighbor_set_entry(bytes, 0, target, &row);
                 buf.mark_dirty();
             }
         }

@@ -10,6 +10,20 @@ versions may break).
 
 ### Changed
 
+- **Filtered search no longer reads a row to test its attributes.** An index with
+  attribute columns now keeps each neighbor's values in the neighbor list, which
+  the search has just read. When matching rows are scattered through the table
+  this halves latency (1% of 100 000 rows: 5.9 to 2.9 ms); when they lie together
+  it saves about a tenth.
+  This is on-disk format version 6. **Indexes built by 0.1.0 keep working
+  without a rebuild**, and get the new layout from `REINDEX`; 0.1.0 cannot read
+  an index built by this version. The price is a larger index, by about 288 bytes
+  a row for each attribute column at the default `m`: 76 to 138 MB for 100 000 rows
+  of 128 dimensions with two columns. Unfiltered queries on that same index are
+  about a quarter slower. Create it `WITH (inline_attributes = off)` to
+  keep the old layout. Above 13 columns at the default `m`, or fewer with a larger
+  `m` × `gamma`, it is kept anyway.
+
 - **Distances are 3–10× faster to compute at 128 dimensions and up.** The
   kernels added one component at a time, because the compiler may not reorder a
   floating-point sum written as a plain loop. They now keep 16 running sums side
