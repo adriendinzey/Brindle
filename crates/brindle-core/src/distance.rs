@@ -5,9 +5,12 @@
 //! `brindle` extension crate wraps them and converts errors into Postgres
 //! `ERROR`s at the boundary.
 //!
-//! Loops are written to be autovectorization-friendly (simple `zip` folds) and
-//! allocation-free — the hot path never allocates. Explicit SIMD
-//! (`std::arch` / `wide`) is a Phase 5 optimization, gated behind benchmarks.
+//! The hot path never allocates, and it is written so the compiler can vectorize
+//! it. A plain `sum += x * y` loop is not: floating-point addition does not
+//! associate, so the compiler must add in the order written, one term at a time.
+//! [`sum_chunks`] fixes a parallel order in the source instead. The result is the
+//! same on every machine, whatever vector width it has. Explicit SIMD
+//! (`std::arch`) would buy wider registers and is not used yet.
 
 use std::fmt;
 
@@ -41,10 +44,57 @@ fn check_dims(a: &[f32], b: &[f32]) -> Result<(), DistanceError> {
     Ok(())
 }
 
+/// Running totals kept side by side in [`sum_chunks`]. Sixteen fills four 128-bit
+/// registers, enough for the additions to overlap instead of waiting on each
+/// other, and two 256-bit ones, so a wider target would add in the same order.
+const LANES: usize = 16;
+
+/// Sum `term` over the pairs in two equally long runs of whole chunks. Each
+/// position in a chunk has its own total, and those are added together at the
+/// end.
+#[inline(always)]
+fn sum_chunks(a: &[[f32; LANES]], b: &[[f32; LANES]], term: impl Fn(f32, f32) -> f32) -> f32 {
+    if a.is_empty() {
+        return 0.0;
+    }
+    let mut lanes = [0.0f32; LANES];
+    for (x, y) in a.iter().zip(b) {
+        for i in 0..LANES {
+            lanes[i] += term(x[i], y[i]);
+        }
+    }
+    // Halve the lanes until one is left, so this vectorizes too.
+    let mut width = LANES;
+    while width > 1 {
+        width /= 2;
+        for i in 0..width {
+            lanes[i] += lanes[i + width];
+        }
+    }
+    lanes[0]
+}
+
+/// Sum `term` over the pairs of `a` and `b`: whole chunks through
+/// [`sum_chunks`], then what is left in order. Assumes equal length (callers
+/// check).
+#[inline(always)]
+fn sum_pairs(a: &[f32], b: &[f32], term: impl Fn(f32, f32) -> f32) -> f32 {
+    let (a_chunks, a_rest) = a.as_chunks();
+    let (b_chunks, b_rest) = b.as_chunks();
+    let mut sum = sum_chunks(a_chunks, b_chunks, &term);
+    for (&x, &y) in a_rest.iter().zip(b_rest) {
+        sum += term(x, y);
+    }
+    sum
+}
+
 /// Dot product. Assumes equal length (callers check). Allocation-free.
+///
+/// The sum is `f32`, so large components can overflow it even when the true
+/// value would fit; [`inner_product`] handles that.
 #[inline]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    sum_pairs(a, b, |x, y| x * y)
 }
 
 /// Squared Euclidean (L2²) distance. Avoids the `sqrt` for ranking, where
@@ -52,12 +102,10 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 pub fn l2_squared(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
     check_dims(a, b)?;
-    let mut acc = 0.0f32;
-    for (x, y) in a.iter().zip(b) {
+    Ok(sum_pairs(a, b, |x, y| {
         let d = x - y;
-        acc += d * d;
-    }
-    Ok(acc)
+        d * d
+    }))
 }
 
 /// Euclidean (L2) distance.
@@ -80,26 +128,31 @@ const MIN_TRUSTED_F32_NORM: f32 = 1e-30;
 /// legitimately-stored zero vectors.
 ///
 /// Nothing overflows or underflows for any finite `f32` component, from the
-/// smallest subnormal to `f32::MAX`. The usual case is one `f32` pass whose
-/// three sums are combined in `f64`: the product of the two squared lengths
-/// alone overflows `f32` for components above about 4e8 (at 128 dimensions)
-/// and loses precision below about 1e-11. When a sum itself overflows `f32` or
-/// is too small to trust, the pass is redone in `f64`; that costs about twice
-/// as much and only happens for such extreme vectors. As in pgvector, the
-/// similarity is clamped to `[-1, 1]`, so rounding cannot take the distance
-/// outside `[0, 2]`.
+/// smallest subnormal to `f32::MAX`. The usual case is three `f32` sums combined
+/// in `f64`: the product of the two squared lengths alone overflows `f32` for
+/// components above about 4e8 (at 128 dimensions) and loses precision below
+/// about 1e-11. When a sum itself overflows `f32` or is too small to trust, all
+/// three are redone in `f64`; that costs several times as much and only happens
+/// for such extreme vectors. As in pgvector, the similarity is clamped to
+/// `[-1, 1]`, so rounding cannot take the distance outside `[0, 2]`.
 #[inline]
 pub fn cosine_distance(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
     check_dims(a, b)?;
-    let mut dot = 0.0f32;
-    let mut norm_a = 0.0f32;
-    let mut norm_b = 0.0f32;
-    for (x, y) in a.iter().zip(b) {
-        dot += x * y;
+    // Three passes over the chunks, not one: the compiler vectorizes each of
+    // these, and none of the ways tried of taking all three sums in one loop.
+    // The remainder is scalar either way, so there one loop is cheaper.
+    let (a_chunks, a_rest) = a.as_chunks();
+    let (b_chunks, b_rest) = b.as_chunks();
+    let product = |x: f32, y: f32| x * y;
+    let mut ab = sum_chunks(a_chunks, b_chunks, product);
+    let mut norm_a = sum_chunks(a_chunks, a_chunks, product);
+    let mut norm_b = sum_chunks(b_chunks, b_chunks, product);
+    for (&x, &y) in a_rest.iter().zip(b_rest) {
+        ab += x * y;
         norm_a += x * x;
         norm_b += y * y;
     }
-    if !(dot.is_finite()
+    if !(ab.is_finite()
         && norm_a.is_finite()
         && norm_b.is_finite()
         && norm_a >= MIN_TRUSTED_F32_NORM
@@ -117,7 +170,7 @@ pub fn cosine_distance(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
     }
     // Both squared lengths are f32 values, so their f64 product is exact.
     let denom = (f64::from(norm_a) * f64::from(norm_b)).sqrt();
-    Ok(distance_from_similarity(f64::from(dot) / denom))
+    Ok(distance_from_similarity(f64::from(ab) / denom))
 }
 
 /// The same computation accumulated in `f64`, which holds the squares and
@@ -151,10 +204,32 @@ fn distance_from_similarity(similarity: f64) -> f32 {
 }
 
 /// Inner product (raw dot). Larger means more similar.
+///
+/// For finite components this is never `NaN`. Totals of opposite sign can each
+/// overflow `f32` and cancel to `NaN` when added, which would lose the row in a
+/// ranking, so a sum that is not finite is redone in `f64`. Only a result that
+/// is itself out of `f32` range comes back as an infinity.
 #[inline]
 pub fn inner_product(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
     check_dims(a, b)?;
-    Ok(dot(a, b))
+    let sum = dot(a, b);
+    if sum.is_finite() {
+        Ok(sum)
+    } else {
+        Ok(dot_f64(a, b) as f32)
+    }
+}
+
+/// The dot product accumulated in `f64`, which holds every product of two finite
+/// `f32`s and any sum of them this crate can index. Slow path for
+/// [`inner_product`].
+#[cold]
+#[inline(never)]
+fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum()
 }
 
 /// Negative inner product — pgvector's `<#>` operator semantics, so that
@@ -169,6 +244,71 @@ mod tests {
     use super::*;
 
     const EPS: f32 = 1e-5;
+
+    /// Every length from empty to past three full chunks, so each possible
+    /// remainder is covered, against a sum in `f64` — wide enough to be exact
+    /// here for comparison purposes.
+    #[test]
+    fn kernels_match_an_f64_reference_at_every_length() {
+        let component = |i: usize, k: f32| (i as f32 * k).sin() * 3.0;
+        for len in 0..=3 * LANES + 1 {
+            // Offsets keep either vector from being all zeros, where cosine is NaN.
+            let a: Vec<f32> = (0..len).map(|i| component(i + 1, 0.37)).collect();
+            let b: Vec<f32> = (0..len).map(|i| component(i + 5, 0.71)).collect();
+            let sum = |f: &dyn Fn(f64, f64) -> f64| -> f64 {
+                a.iter()
+                    .zip(&b)
+                    .map(|(&x, &y)| f(f64::from(x), f64::from(y)))
+                    .sum()
+            };
+            let close = |got: f32, want: f64, what: &str| {
+                assert!(
+                    (f64::from(got) - want).abs() <= 1e-5 * want.abs().max(1.0),
+                    "{what} at {len} components: got {got}, want {want}"
+                );
+            };
+            close(dot(&a, &b), sum(&|x, y| x * y), "dot");
+            close(
+                l2_squared(&a, &b).unwrap(),
+                sum(&|x, y| (x - y) * (x - y)),
+                "l2_squared",
+            );
+            if len > 0 {
+                let similarity =
+                    sum(&|x, y| x * y) / (sum(&|x, _| x * x) * sum(&|_, y| y * y)).sqrt();
+                close(cosine_distance(&a, &b).unwrap(), 1.0 - similarity, "cosine");
+            }
+        }
+    }
+
+    /// Building a graph takes the distance between two nodes from whichever end
+    /// it is working on, so the answer must not depend on which: exactly, not
+    /// just closely.
+    #[test]
+    fn inner_product_of_finite_vectors_is_never_nan() {
+        // Every product is finite in `f32`, but lanes of opposite sign overflow
+        // to opposite infinities.
+        for len in [32usize, 40] {
+            let a = vec![1.5e19f32; len];
+            let b: Vec<f32> = (0..len)
+                .map(|i| if i % 2 == 0 { 1.5e19 } else { -1.5e19 })
+                .collect();
+            assert!(dot(&a, &b).is_nan(), "the case this guards against");
+            assert_eq!(inner_product(&a, &b), Ok(0.0));
+            assert_eq!(negative_inner_product(&a, &b), Ok(0.0));
+            // Out of range is an infinity of the right sign, which still ranks.
+            assert_eq!(inner_product(&a, &a), Ok(f32::INFINITY));
+        }
+    }
+
+    #[test]
+    fn kernels_are_exactly_symmetric() {
+        let a: Vec<f32> = (0..53).map(|i| (i as f32 * 0.37).sin()).collect();
+        let b: Vec<f32> = (0..53).map(|i| (i as f32 * 0.71).cos()).collect();
+        assert_eq!(dot(&a, &b), dot(&b, &a));
+        assert_eq!(l2_squared(&a, &b), l2_squared(&b, &a));
+        assert_eq!(cosine_distance(&a, &b), cosine_distance(&b, &a));
+    }
 
     #[test]
     fn l2_known_value() {

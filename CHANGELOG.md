@@ -8,6 +8,25 @@ versions may break).
 
 ## [Unreleased]
 
+### Changed
+
+- **Distances are 3–10× faster to compute at 128 dimensions and up.** The
+  kernels added one component at a time, because the compiler may not reorder a
+  floating-point sum written as a plain loop. They now keep 16 running sums side
+  by side, which it can vectorize: at 768 dimensions L2 went from 638 to 75 ns,
+  cosine from 670 to 153 ns and inner product from 633 to 51 ns. Below 16
+  dimensions there is no gain. Index builds, searches and inserts all use them.
+  The result is the same on every machine, but can differ from 0.1.0 in the last
+  digits, so a rebuilt index may link a few rows differently. Existing indexes do
+  not need rebuilding.
+
+### Fixed
+
+- **An inner product whose terms overflow single precision is no longer wrong
+  when the true value fits.** Such a sum is redone in double precision, so for
+  finite vectors `<#>` is never `NaN`, and is infinite only when the result
+  itself is out of range.
+
 ## [0.1.0] - 2026-12-22
 
 The first release: a PostgreSQL 16 and 17 extension for filter-aware, hybrid
