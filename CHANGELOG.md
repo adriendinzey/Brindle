@@ -42,6 +42,13 @@ versions may break).
 
 ### Fixed
 
+- **The packages load on every PostgreSQL 16 and 17 minor release.** The 0.1.0
+  ones load only on 16.16, 17.12 and later, and only with glibc 2.38: anywhere
+  else `CREATE EXTENSION` fails with an undefined symbol or a missing `GLIBC`
+  version. They are now built against the oldest minor of each major, on Ubuntu
+  22.04, so it and Debian 12 work too, and each one is loaded into the oldest and
+  newest official images before it is published.
+
 - **An inner product whose terms overflow single precision is no longer wrong
   when the true value fits.** Such a sum is redone in double precision, so for
   finite vectors `<#>` is never `NaN`, and is infinite only when the result

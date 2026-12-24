@@ -4,9 +4,16 @@ on:
   push:
     tags:
       - "v*"
+  # Build and load the packages without publishing them: by hand, and on a pull
+  # request that changes how they are made. A tag is a bad place to find out.
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/smoke_package.sh"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,7 +33,7 @@ jobs:
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           PKG_VERSION="$(cargo pkgid | sed -E 's/.*[#@]//')"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
             echo "::error::tag v$TAG_VERSION does not match Cargo.toml version $PKG_VERSION"
             exit 1
           fi
@@ -35,31 +42,47 @@ jobs:
   package:
     name: Package pg${{ matrix.pg }}
     needs: check-version
-    # Pinned with CI's pgrx jobs (see ci.yml for the libclang history). Also keeps
-    # the shipped .so built against 24.04's older glibc, so it loads on more hosts.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    # An older distribution than the runner's, because a library needs at least
+    # the glibc it was linked against: 2.34 from here, which Ubuntu 22.04 and
+    # Debian 12 have. From the runner's own it would need 2.38.
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
-        pg: [16, 17]
+        # The oldest minor release pgrx compiles against, from the archive. Postgres
+        # keeps binary compatibility forwards within a major, not backwards: built
+        # against 17.12, where a macro had become a function, the library would not
+        # load on 17.11. Do not raise these to get a newer header.
+        include:
+          - pg: 16
+            base: 16.1-1.pgdg22.04+1
+          - pg: 17
+            base: 17.0-1.pgdg22.04+1
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
-      - uses: actions/checkout@v7
-
-      # Duplicated from ci.yml rather than factored into a composite action (this
-      # workflow only runs on tags, so the duplication cost is low); keep both in
-      # sync if the PGDG setup ever changes.
-      - name: Install PostgreSQL ${{ matrix.pg }} + build deps
+      - name: Install PostgreSQL ${{ matrix.base }} + build deps
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          apt-get update
+          apt-get install -y --no-install-recommends curl ca-certificates git gnupg
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
-            | sudo gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
-          echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
-            | sudo tee /etc/apt/sources.list.d/pgdg.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} \
+            | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
+          cat > /etc/apt/sources.list.d/pgdg.list <<'EOF'
+          deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt jammy-pgdg main
+          deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt-archive.postgresql.org/pub/repos/apt jammy-pgdg-archive main
+          EOF
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            postgresql-${{ matrix.pg }}=${{ matrix.base }} \
+            postgresql-client-${{ matrix.pg }}=${{ matrix.base }} \
+            postgresql-server-dev-${{ matrix.pg }}=${{ matrix.base }} \
             build-essential clang libclang-dev pkg-config libssl-dev libreadline-dev zlib1g-dev
+
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -95,10 +118,33 @@ jobs:
           path: ${{ steps.tar.outputs.name }}
           if-no-files-found: error
 
+  # A package that builds is not yet one that loads. The first release's did not,
+  # on any minor but the newest.
+  smoke:
+    name: Load pg${{ matrix.pg }} package
+    needs: package
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [16, 17]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: brindle-*-pg${{ matrix.pg }}-*
+          merge-multiple: true
+      - run: |
+          scripts/smoke_package.sh brindle-*-pg${{ matrix.pg }}-*.tar.gz \
+            postgres:${{ matrix.pg }}.0 postgres:${{ matrix.pg }}
+
   release:
     name: Publish GitHub Release
-    needs: [check-version, package]
+    needs: [check-version, package, smoke]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
