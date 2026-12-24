@@ -2,10 +2,14 @@
 #
 # Brindle index performance baseline: build time, query latency, recall.
 #
-# Runs against the worktree's own Postgres data directory (the one scripts/pgx.sh
-# manages). Note the *install prefix* is still shared: `cargo pgrx install` writes
-# brindle.so into ~/.pgrx/<ver>/pgrx-install, which every worktree's Postgres
-# loads from — so do not run this while another task is installing or testing.
+# Set BENCH_PGRX_HOME to the directory scripts/bench_postgres.sh prepared. Without
+# it this runs on the worktree's own test Postgres (the one scripts/pgx.sh
+# manages), which has assertions compiled in: fine for trying the harness, wrong
+# for publishing a number. The header says which was used.
+#
+# The *install prefix* is shared either way: `cargo pgrx install` writes brindle.so
+# where every cluster on that Postgres loads it from — so do not run this while
+# another task is installing, testing or benchmarking.
 #
 # Usage:
 #   scripts/bench_index.sh                    # 100k x 128, 100 queries, k = 10
@@ -27,6 +31,7 @@
 #   SHAPE    set to "clustered" for 100 gaussian-ish clusters; unset means
 #            uniform random, which in high dimensions is the worst case a graph
 #            index can face and says more about the fixture than the index
+#   BENCH_PGRX_HOME  the assertion-free Postgres to run on; see above
 #   PG       Postgres major to use              (default 17)
 #   SHARED_BUFFERS  the server's shared_buffers, with a unit (e.g. 1GB).
 #            Applied with ALTER SYSTEM and a restart. It stays set in this
@@ -65,7 +70,7 @@ case "${SHAPE:-uniform}" in
   *) echo "error: SHAPE must be 'uniform' or 'clustered', got '$SHAPE'" >&2; exit 1 ;;
 esac
 
-pgenv_load "$repo_root" "$PG"
+pgenv_load "$repo_root" "$PG" "${BENCH_PGRX_HOME:-}"
 
 echo "==> installing the extension into pg$PG"
 cargo pgrx install --release --pg-config "$pg_config" >/dev/null
@@ -108,6 +113,15 @@ if [[ "$sb_ok" != "t" ]]; then
   fi
 fi
 
+assertions="$(pg_psql <<<'SHOW debug_assertions')"
+if [[ "$assertions" == "on" ]]; then
+  cat >&2 <<'EOF'
+warning: this Postgres was built with assertions, as cargo pgrx init builds it.
+         They slow every engine, by different amounts, so do not publish these
+         numbers. Run scripts/bench_postgres.sh once, then set BENCH_PGRX_HOME.
+EOF
+fi
+
 db="brindle_bench"
 "$bindir/dropdb" --host "$host" --port "$port" --if-exists "$db" >/dev/null 2>&1 || true
 "$bindir/createdb" --host "$host" --port "$port" "$db"
@@ -116,7 +130,7 @@ cat <<EOF
 
 Brindle index baseline
   commit   $(git rev-parse --short HEAD)$([[ -n "$(git status --porcelain)" ]] && echo ' (dirty tree)')
-  postgres $("$bindir/postgres" --version | awk '{print $3}'), shared_buffers $("$bindir/psql" --host "$host" --port "$port" --dbname "$db" -XAtqc 'SHOW shared_buffers')
+  postgres $("$bindir/postgres" --version | awk '{print $3}'), shared_buffers $("$bindir/psql" --host "$host" --port "$port" --dbname "$db" -XAtqc 'SHOW shared_buffers'), assertions $assertions
   rows     $ROWS x $DIMS dims
   queries  $QUERIES per ef_search point, k = $K
 EOF
@@ -179,4 +193,4 @@ fi
 
 echo
 echo "==> done. Postgres is still running; stop it with:"
-echo "    scripts/pgx.sh stop pg$PG"
+echo "    PGRX_HOME=$PGRX_HOME cargo pgrx stop pg$PG"
