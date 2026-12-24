@@ -202,6 +202,12 @@ single-threaded; pgvector can also build in parallel, and Brindle cannot. Recall
 level: pgvector's randomised build lands anywhere in that range, while Brindle's
 seeded one gives 0.966 every time.
 
+The same holds on a public dataset. On [SIFT1M](http://corpus-texmex.irisa.fr), a
+million real image descriptors, recall is the same to within half a point at every
+setting and Brindle is about a tenth slower:
+
+![recall against queries per second on SIFT1M](docs/assets/sift1m.svg)
+
 The figures published with 0.1.0 were measured on a Postgres with assertions
 compiled in, which hid part of that gap;
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) explains, and compares 0.1.0 with the

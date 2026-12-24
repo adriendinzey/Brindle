@@ -29,7 +29,7 @@ ENGINES = [
     ("exact", "#4a5568", "exact scan (the ceiling)"),
 ]
 
-W, H = 760, 592  # the wrapped legend row needs space for descenders
+W, H = 760, 640  # two panels, the axis title, then two legend rows clear of it
 PAD_L, PAD_R, PAD_T = 64, 18, 20
 PANEL_H, PANEL_GAP = 200, 76
 
@@ -62,8 +62,10 @@ def panel(out, rows, sels, top, title, value_of, fmt, ymax=None, ylog=False):
     )
     hi = ymax if ymax else max(value_of(r) for r in rows) * 1.15
     lo = 0.0
+    ticks = [hi * i / 4 for i in range(5)]
     if ylog:
         lo = min(value_of(r) for r in rows) * 0.8
+        ticks = [t for t in (0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200) if lo <= t <= hi]
         y_of = lambda v: top + PANEL_H - PANEL_H * (
             (log10(max(v, lo)) - log10(lo)) / (log10(hi) - log10(lo))
         )
@@ -72,8 +74,7 @@ def panel(out, rows, sels, top, title, value_of, fmt, ymax=None, ylog=False):
 
     out.append(f'<text x="{PAD_L}" y="{top - 8}" class="ttl">{esc(title)}</text>')
 
-    for i in range(5):
-        v = lo + (hi - lo) * i / 4 if not ylog else lo * (hi / lo) ** (i / 4)
+    for v in ticks:
         y = y_of(v)
         out.append(
             f'<line x1="{PAD_L}" y1="{y:.1f}" x2="{W - PAD_R}" y2="{y:.1f}" class="grid"/>'
@@ -127,25 +128,24 @@ def main():
         f'<text x="{PAD_L}" y="26" class="ttl" style="font-size:15px">'
         f"Filtered vector search as the predicate tightens</text>",
         f'<text x="{PAD_L}" y="44" class="sub">'
-        f"{esc(subtitle)} &#183; ef_search {ef} &#183; label correlated with vector position"
-        f" &#183; higher is better above, lower is better below</text>",
+        f"{esc(subtitle)} &#183; ef_search {ef} &#183; filter correlated with vector position</text>",
     ]
 
     top1 = PAD_T + 58
-    panel(out, data, sels, top1, "recall@10 (1.0 = the exact answer)",
-          lambda r: r["recall"], lambda v: f"{v:.2f}", ymax=1.05)
+    panel(out, data, sels, top1, "recall@10, higher is better (1.0 = the exact answer)",
+          lambda r: r["recall"], lambda v: f"{v:.2f}", ymax=1.0)
 
     top2 = top1 + PANEL_H + PANEL_GAP
-    panel(out, data, sels, top2, "median latency, ms (log scale)",
-          lambda r: r["p50_ms"], lambda v: f"{v:.2f}", ylog=True)
+    panel(out, data, sels, top2, "median latency in ms, lower is better (log scale)",
+          lambda r: r["p50_ms"], lambda v: f"{v:g}", ylog=True)
 
     out.append(
         f'<text x="{PAD_L + (W - PAD_L - PAD_R) / 2:.0f}" y="{top2 + PANEL_H + 40}"'
         f' class="ax mid">share of rows matching the predicate</text>'
     )
 
-    # two legend rows: start high enough that the wrapped one clears the edge
-    lx, ly = PAD_L, H - 36
+    # two legend rows: below the axis title, and high enough to clear the edge
+    lx, ly = PAD_L, H - 24
     # four entries do not fit on one row at this width
     for key, colour, label in ENGINES:
         out.append(f'<line x1="{lx}" y1="{ly - 4}" x2="{lx + 22}" y2="{ly - 4}" stroke="{colour}" stroke-width="2.4"/>')

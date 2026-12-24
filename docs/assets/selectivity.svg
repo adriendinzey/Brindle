@@ -1,54 +1,56 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 592" width="760" height="592" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 640" width="760" height="640" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
 <style>.ax{font-size:11px;fill:#4a5568}.ar{text-anchor:end}.mid{text-anchor:middle}.ttl{font-size:13px;fill:#1a202c;font-weight:600}.sub{font-size:11px;fill:#718096}.lg{font-size:12px;fill:#2d3748}.grid{stroke:#e2e8f0;stroke-width:1}</style>
-<rect width="760" height="592" fill="#ffffff"/>
+<rect width="760" height="640" fill="#ffffff"/>
 <text x="64" y="26" class="ttl" style="font-size:15px">Filtered vector search as the predicate tightens</text>
-<text x="64" y="44" class="sub">100000 x 128, clustered, k=10 &#183; ef_search 64 &#183; label correlated with vector position &#183; higher is better above, lower is better below</text>
-<text x="64" y="70" class="ttl">recall@10 (1.0 = the exact answer)</text>
+<text x="64" y="44" class="sub">100000 x 128, clustered, k=10 &#183; ef_search 64 &#183; filter correlated with vector position</text>
+<text x="64" y="70" class="ttl">recall@10, higher is better (1.0 = the exact answer)</text>
 <line x1="64" y1="278.0" x2="742" y2="278.0" class="grid"/>
 <text x="56" y="282.0" class="ax ar">0.00</text>
 <line x1="64" y1="228.0" x2="742" y2="228.0" class="grid"/>
-<text x="56" y="232.0" class="ax ar">0.26</text>
+<text x="56" y="232.0" class="ax ar">0.25</text>
 <line x1="64" y1="178.0" x2="742" y2="178.0" class="grid"/>
-<text x="56" y="182.0" class="ax ar">0.53</text>
+<text x="56" y="182.0" class="ax ar">0.50</text>
 <line x1="64" y1="128.0" x2="742" y2="128.0" class="grid"/>
-<text x="56" y="132.0" class="ax ar">0.79</text>
+<text x="56" y="132.0" class="ax ar">0.75</text>
 <line x1="64" y1="78.0" x2="742" y2="78.0" class="grid"/>
-<text x="56" y="82.0" class="ax ar">1.05</text>
+<text x="56" y="82.0" class="ax ar">1.00</text>
 <text x="64.0" y="296" class="ax mid">50%</text>
 <text x="342.9" y="296" class="ax mid">10%</text>
 <text x="463.1" y="296" class="ax mid">5%</text>
 <text x="742.0" y="296" class="ax mid">1%</text>
-<polyline points="64.0,99.0 342.9,131.3 463.1,146.0 742.0,99.0" fill="none" stroke="#2b6cb0" stroke-width="2.4"/>
-<circle cx="64.0" cy="99.0" r="3.4" fill="#2b6cb0"/>
-<circle cx="342.9" cy="131.3" r="3.4" fill="#2b6cb0"/>
-<circle cx="463.1" cy="146.0" r="3.4" fill="#2b6cb0"/>
-<circle cx="742.0" cy="99.0" r="3.4" fill="#2b6cb0"/>
-<polyline points="64.0,119.9 342.9,156.7 463.1,165.0 742.0,260.9" fill="none" stroke="#b7791f" stroke-width="2.4"/>
-<circle cx="64.0" cy="119.9" r="3.4" fill="#b7791f"/>
-<circle cx="342.9" cy="156.7" r="3.4" fill="#b7791f"/>
-<circle cx="463.1" cy="165.0" r="3.4" fill="#b7791f"/>
-<circle cx="742.0" cy="260.9" r="3.4" fill="#b7791f"/>
-<polyline points="64.0,146.6 342.9,245.6 463.1,256.5 742.0,272.3" fill="none" stroke="#c53030" stroke-width="2.4"/>
-<circle cx="64.0" cy="146.6" r="3.4" fill="#c53030"/>
-<circle cx="342.9" cy="245.6" r="3.4" fill="#c53030"/>
-<circle cx="463.1" cy="256.5" r="3.4" fill="#c53030"/>
-<circle cx="742.0" cy="272.3" r="3.4" fill="#c53030"/>
-<polyline points="64.0,87.5 342.9,87.5 463.1,87.5 742.0,87.5" fill="none" stroke="#4a5568" stroke-width="2.4"/>
-<circle cx="64.0" cy="87.5" r="3.4" fill="#4a5568"/>
-<circle cx="342.9" cy="87.5" r="3.4" fill="#4a5568"/>
-<circle cx="463.1" cy="87.5" r="3.4" fill="#4a5568"/>
-<circle cx="742.0" cy="87.5" r="3.4" fill="#4a5568"/>
-<text x="64" y="346" class="ttl">median latency, ms (log scale)</text>
-<line x1="64" y1="554.0" x2="742" y2="554.0" class="grid"/>
-<text x="56" y="558.0" class="ax ar">0.51</text>
-<line x1="64" y1="504.0" x2="742" y2="504.0" class="grid"/>
-<text x="56" y="508.0" class="ax ar">1.64</text>
-<line x1="64" y1="454.0" x2="742" y2="454.0" class="grid"/>
-<text x="56" y="458.0" class="ax ar">5.29</text>
-<line x1="64" y1="404.0" x2="742" y2="404.0" class="grid"/>
-<text x="56" y="408.0" class="ax ar">17.02</text>
-<line x1="64" y1="354.0" x2="742" y2="354.0" class="grid"/>
-<text x="56" y="358.0" class="ax ar">54.78</text>
+<polyline points="64.0,90.0 342.9,124.0 463.1,139.4 742.0,90.0" fill="none" stroke="#2b6cb0" stroke-width="2.4"/>
+<circle cx="64.0" cy="90.0" r="3.4" fill="#2b6cb0"/>
+<circle cx="342.9" cy="124.0" r="3.4" fill="#2b6cb0"/>
+<circle cx="463.1" cy="139.4" r="3.4" fill="#2b6cb0"/>
+<circle cx="742.0" cy="90.0" r="3.4" fill="#2b6cb0"/>
+<polyline points="64.0,112.0 342.9,150.6 463.1,159.4 742.0,260.0" fill="none" stroke="#b7791f" stroke-width="2.4"/>
+<circle cx="64.0" cy="112.0" r="3.4" fill="#b7791f"/>
+<circle cx="342.9" cy="150.6" r="3.4" fill="#b7791f"/>
+<circle cx="463.1" cy="159.4" r="3.4" fill="#b7791f"/>
+<circle cx="742.0" cy="260.0" r="3.4" fill="#b7791f"/>
+<polyline points="64.0,140.0 342.9,244.0 463.1,255.4 742.0,272.0" fill="none" stroke="#c53030" stroke-width="2.4"/>
+<circle cx="64.0" cy="140.0" r="3.4" fill="#c53030"/>
+<circle cx="342.9" cy="244.0" r="3.4" fill="#c53030"/>
+<circle cx="463.1" cy="255.4" r="3.4" fill="#c53030"/>
+<circle cx="742.0" cy="272.0" r="3.4" fill="#c53030"/>
+<polyline points="64.0,78.0 342.9,78.0 463.1,78.0 742.0,78.0" fill="none" stroke="#4a5568" stroke-width="2.4"/>
+<circle cx="64.0" cy="78.0" r="3.4" fill="#4a5568"/>
+<circle cx="342.9" cy="78.0" r="3.4" fill="#4a5568"/>
+<circle cx="463.1" cy="78.0" r="3.4" fill="#4a5568"/>
+<circle cx="742.0" cy="78.0" r="3.4" fill="#4a5568"/>
+<text x="64" y="346" class="ttl">median latency in ms, lower is better (log scale)</text>
+<line x1="64" y1="525.2" x2="742" y2="525.2" class="grid"/>
+<text x="56" y="529.2" class="ax ar">1</text>
+<line x1="64" y1="495.6" x2="742" y2="495.6" class="grid"/>
+<text x="56" y="499.6" class="ax ar">2</text>
+<line x1="64" y1="456.4" x2="742" y2="456.4" class="grid"/>
+<text x="56" y="460.4" class="ax ar">5</text>
+<line x1="64" y1="426.7" x2="742" y2="426.7" class="grid"/>
+<text x="56" y="430.7" class="ax ar">10</text>
+<line x1="64" y1="397.1" x2="742" y2="397.1" class="grid"/>
+<text x="56" y="401.1" class="ax ar">20</text>
+<line x1="64" y1="357.9" x2="742" y2="357.9" class="grid"/>
+<text x="56" y="361.9" class="ax ar">50</text>
 <text x="64.0" y="572" class="ax mid">50%</text>
 <text x="342.9" y="572" class="ax mid">10%</text>
 <text x="463.1" y="572" class="ax mid">5%</text>
@@ -74,17 +76,17 @@
 <circle cx="463.1" cy="411.4" r="3.4" fill="#4a5568"/>
 <circle cx="742.0" cy="414.7" r="3.4" fill="#4a5568"/>
 <text x="403" y="594" class="ax mid">share of rows matching the predicate</text>
-<line x1="64" y1="552" x2="86" y2="552" stroke="#2b6cb0" stroke-width="2.4"/>
-<circle cx="75" cy="552" r="3.4" fill="#2b6cb0"/>
-<text x="92" y="556" class="lg">Brindle (predicate in traversal)</text>
-<line x1="314" y1="552" x2="336" y2="552" stroke="#b7791f" stroke-width="2.4"/>
-<circle cx="325" cy="552" r="3.4" fill="#b7791f"/>
-<text x="342" y="556" class="lg">pgvector iterative scan</text>
-<line x1="507" y1="552" x2="529" y2="552" stroke="#c53030" stroke-width="2.4"/>
-<circle cx="518" cy="552" r="3.4" fill="#c53030"/>
-<text x="535" y="556" class="lg">pgvector post-filter</text>
-<line x1="64" y1="568" x2="86" y2="568" stroke="#4a5568" stroke-width="2.4"/>
-<circle cx="75" cy="568" r="3.4" fill="#4a5568"/>
-<text x="92" y="572" class="lg">exact scan (the ceiling)</text>
+<line x1="64" y1="612" x2="86" y2="612" stroke="#2b6cb0" stroke-width="2.4"/>
+<circle cx="75" cy="612" r="3.4" fill="#2b6cb0"/>
+<text x="92" y="616" class="lg">Brindle (predicate in traversal)</text>
+<line x1="314" y1="612" x2="336" y2="612" stroke="#b7791f" stroke-width="2.4"/>
+<circle cx="325" cy="612" r="3.4" fill="#b7791f"/>
+<text x="342" y="616" class="lg">pgvector iterative scan</text>
+<line x1="507" y1="612" x2="529" y2="612" stroke="#c53030" stroke-width="2.4"/>
+<circle cx="518" cy="612" r="3.4" fill="#c53030"/>
+<text x="535" y="616" class="lg">pgvector post-filter</text>
+<line x1="64" y1="628" x2="86" y2="628" stroke="#4a5568" stroke-width="2.4"/>
+<circle cx="75" cy="628" r="3.4" fill="#4a5568"/>
+<text x="92" y="632" class="lg">exact scan (the ceiling)</text>
 <!-- plotted brindle:50:0.9400:1.034;brindle:10:0.7700:3.544;brindle:5:0.6930:3.861;brindle:1:0.9400:5.668;exact:50:1.0000:25.485;exact:10:1.0000:15.817;exact:5:1.0000:14.307;exact:1:1.0000:13.243;pgv_iter:50:0.8300:0.638;pgv_iter:10:0.6370:4.588;pgv_iter:5:0.5930:5.060;pgv_iter:1:0.0900:47.632;pgv_post:50:0.6900:0.813;pgv_post:10:0.1700:0.854;pgv_post:5:0.1130:0.860;pgv_post:1:0.0300:0.866 -->
 </svg>

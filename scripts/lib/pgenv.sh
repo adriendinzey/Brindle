@@ -54,3 +54,47 @@ pgenv_load() {
   # and reports the server as not running.
   host="$PGRX_HOME"
 }
+
+# A query on the maintenance database of the running server pgenv_load found.
+pgenv_psql() {
+  "$bindir/psql" --host "$host" --port "$port" --dbname postgres -XAtq -v ON_ERROR_STOP=1 "$@"
+}
+
+# Give the running server the shared_buffers a benchmark asked for, e.g. 1GB.
+#
+# The setting only changes at a restart, so restart only when the running value is
+# not the one asked for. Empty means "whatever the cluster's own config says":
+# reset any value an earlier run left in postgresql.auto.conf.
+pgenv_shared_buffers() {
+  local wanted="$1" ok sql
+  if [[ -n "$wanted" ]]; then
+    [[ "$wanted" =~ ^[0-9]+(kB|MB|GB|TB)$ ]] \
+      || { echo "error: SHARED_BUFFERS needs a unit, e.g. 1GB (got '$wanted')" >&2; return 1; }
+    ok="$(pgenv_psql -v sb="$wanted" <<'SQL'
+SELECT pg_size_bytes(current_setting('shared_buffers')) = pg_size_bytes(:'sb');
+SQL
+)"
+    sql="ALTER SYSTEM SET shared_buffers = :'sb';"
+  else
+    ok="$(pgenv_psql <<'SQL'
+SELECT NOT EXISTS (SELECT 1 FROM pg_file_settings
+                   WHERE name = 'shared_buffers' AND sourcefile LIKE '%postgresql.auto.conf');
+SQL
+)"
+    sql="ALTER SYSTEM RESET shared_buffers;"
+  fi
+  [[ "$ok" != "t" ]] || return 0
+
+  echo "==> setting shared_buffers = ${wanted:-the cluster default} (restart)"
+  pgenv_psql -v sb="$wanted" <<<"$sql" >/dev/null
+  cargo pgrx stop "pg$PG" >/dev/null
+  if ! cargo pgrx start "pg$PG" >/dev/null; then
+    # ALTER SYSTEM already wrote the value, so every later start would fail the
+    # same way -- including the run meant to reset it. Take it back out by hand.
+    sed -i '/^shared_buffers[[:space:]]*=/d' "$PGRX_HOME/data-$PG/postgresql.auto.conf"
+    cargo pgrx start "pg$PG" >/dev/null || true
+    echo "error: Postgres would not start with shared_buffers = $wanted;" \
+         "removed it from postgresql.auto.conf" >&2
+    return 1
+  fi
+}
