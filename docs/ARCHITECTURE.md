@@ -194,7 +194,7 @@ src/                # the extension: Postgres boundary only
   index_am/
     mod.rs          # IndexAmRoutine wiring, ambuild, aminsert, vacuum
     opclass.rs      # operator classes: metric + indexed type
-    options.rs      # per-index WITH (m, ef_construction, gamma)
+    options.rs      # per-index WITH (m, ef_construction, gamma, inline_attributes)
     scan.rs         # ambeginscan/amgettuple/amrescan/amendscan
     attrs.rs        # scan keys → predicate atoms; inline attribute rows
     page.rs         # the on-disk byte format: metapage, element tuples,

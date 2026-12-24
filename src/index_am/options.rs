@@ -30,11 +30,16 @@ struct BrindleOptions {
     m: i32,
     ef_construction: i32,
     gamma: f64,
+    inline_attributes: bool,
 }
 
 const M_OPT: &CStr = c"m";
 const EF_CONSTRUCTION_OPT: &CStr = c"ef_construction";
 const GAMMA_OPT: &CStr = c"gamma";
+const INLINE_ATTRIBUTES_OPT: &CStr = c"inline_attributes";
+
+/// Faster filtering for a larger index, which is the trade this index is for.
+const INLINE_ATTRIBUTES_DEFAULT: bool = true;
 
 /// `m` below 2 cannot form a navigable graph. The upper bound is well past the
 /// useful range (the HNSW paper's sweet spot is 5–48); the bound that actually
@@ -110,11 +115,18 @@ pub fn init() {
             HnswParams::MAX_GAMMA as f64,
             lockmode,
         );
+        pg_sys::add_bool_reloption(
+            kind,
+            INLINE_ATTRIBUTES_OPT.as_ptr(),
+            c"Keep attribute values in the neighbor lists: faster filters, larger index.".as_ptr(),
+            INLINE_ATTRIBUTES_DEFAULT,
+            lockmode,
+        );
     }
 }
 
 /// Where `build_reloptions` writes each parsed option.
-fn parse_table() -> [pg_sys::relopt_parse_elt; 3] {
+fn parse_table() -> [pg_sys::relopt_parse_elt; 4] {
     [
         parse_elt(
             M_OPT,
@@ -130,6 +142,11 @@ fn parse_table() -> [pg_sys::relopt_parse_elt; 3] {
             GAMMA_OPT,
             pg_sys::relopt_type::RELOPT_TYPE_REAL,
             core::mem::offset_of!(BrindleOptions, gamma),
+        ),
+        parse_elt(
+            INLINE_ATTRIBUTES_OPT,
+            pg_sys::relopt_type::RELOPT_TYPE_BOOL,
+            core::mem::offset_of!(BrindleOptions, inline_attributes),
         ),
     ]
 }
@@ -229,4 +246,18 @@ pub(super) unsafe fn build_params(index: pg_sys::Relation) -> HnswParams {
         gamma: options.gamma as f32,
         ..defaults
     }
+}
+
+/// Whether an index is to keep attribute values in its neighbor lists, where
+/// they fit (docs/STORAGE.md § 14). Like the build parameters, read only when it
+/// is built: from then on the metapage says which layout it has.
+///
+/// # Safety
+/// `index` must be a valid, open index relation.
+pub(super) unsafe fn inline_attributes(index: pg_sys::Relation) -> bool {
+    // SAFETY: as in `build_params`.
+    let options = (*index).rd_options.cast::<BrindleOptions>();
+    options
+        .as_ref()
+        .map_or(INLINE_ATTRIBUTES_DEFAULT, |o| o.inline_attributes)
 }

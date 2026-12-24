@@ -225,6 +225,9 @@ in the range above, while Brindle's seeded one gives 0.966 every time.
   executor rather than dropped.
 - Incremental `INSERT`, `VACUUM` integration, and `ef_search` / `m` /
   `ef_construction` / `gamma` as a GUC and index options.
+- `inline_attributes` (on by default) keeps filterable values beside each graph
+  edge, so testing a filter needs no extra page. `WITH (inline_attributes = off)`
+  gives a smaller index, slower filters and slightly faster unfiltered queries.
 - A scan that returns *every* row matching a qual agrees with a sequential scan
   of the same query, including for rows whose vector is `NULL` — those cannot be
   ranked, so they are stored beside the graph rather than in it. A *ranked* scan

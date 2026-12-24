@@ -1324,6 +1324,251 @@ mod tests {
         .expect("insert");
     }
 
+    /// Row `i`'s vector in the attribute fixture: 8 dimensions, no two rows alike
+    /// at the sizes used here.
+    fn attr_vector(i: i64) -> Vec<f32> {
+        (0..8i64)
+            .map(|d| ((i * (2 * d + 3) + d * d * 7) % 10_007) as f32)
+            .collect()
+    }
+
+    /// `rows` rows of [`attr_vector`] with two attributes, indexed together: an
+    /// integer that is sometimes NULL and a float that is sometimes NaN.
+    fn create_attr_fixture(table: &str, rows: i64, with: &str) {
+        Spi::run(&format!(
+            "CREATE TABLE {table} (id int, embedding real[], bucket int, price float8)"
+        ))
+        .expect("create");
+        insert_attr_rows(table, 1, rows);
+        Spi::run(&format!(
+            "CREATE INDEX {table}_idx ON {table} USING brindle (embedding, bucket, price) {with}"
+        ))
+        .expect("create index");
+    }
+
+    fn insert_attr_rows(table: &str, from: i64, to: i64) {
+        Spi::run(&format!(
+            "INSERT INTO {table}
+             SELECT i, ARRAY(SELECT ((i * (2 * d + 3) + d * d * 7) % 10007)::real
+                             FROM generate_series(0, 7) d ORDER BY d),
+                    CASE WHEN i % 17 = 0 THEN NULL ELSE i % 20 END,
+                    CASE WHEN i % 23 = 0 THEN 'NaN' ELSE i / 8.0 END
+             FROM generate_series({from}, {to}) i"
+        ))
+        .expect("insert");
+    }
+
+    /// The ids a few filtered top-10 queries return, in order, ranked by
+    /// `distance(query)`.
+    fn filtered_top_10(table: &str, distance: impl Fn(&str) -> String) -> Vec<Vec<i32>> {
+        let mut answers = Vec::new();
+        for filter in ["bucket = 3", "bucket < 2 AND price > 20", "price <= 30"] {
+            for q in 0..5 {
+                let query: Vec<String> = attr_vector(150 * q + 40)
+                    .iter()
+                    .map(f32::to_string)
+                    .collect();
+                let query = format!("ARRAY[{}]::real[]", query.join(","));
+                let sql = format!(
+                    "SELECT id FROM {table} WHERE {filter} ORDER BY {} LIMIT 10",
+                    distance(&query)
+                );
+                answers.push(
+                    Spi::get_one::<Vec<i32>>(&format!("SELECT array_agg(id) FROM ({sql}) s"))
+                        .expect("spi")
+                        .expect("rows"),
+                );
+            }
+        }
+        answers
+    }
+
+    /// [`filtered_top_10`] through the index, with the filter pushed into it.
+    fn filtered_answers(table: &str) -> Vec<Vec<i32>> {
+        Spi::run("SET LOCAL enable_seqscan = off").expect("set");
+        let ranked = |query: &str| format!("embedding <-> {query}");
+        let plan = plan_of(&format!(
+            "SELECT id FROM {table} WHERE bucket = 3 ORDER BY {} LIMIT 10",
+            ranked("ARRAY[1,2,3,4,5,6,7,8]::real[]")
+        ));
+        assert!(
+            plan.contains("Index Cond"),
+            "filter not pushed down:\n{plan}"
+        );
+        filtered_top_10(table, ranked)
+    }
+
+    /// The exact answers: a function call is not something the index can order by.
+    fn exact_answers(table: &str) -> Vec<Vec<i32>> {
+        filtered_top_10(table, |query| {
+            format!("brindle_l2_distance(embedding, {query})")
+        })
+    }
+
+    #[pg_test]
+    fn neighbor_lists_carry_their_neighbors_attributes() {
+        create_attr_fixture("t_inline", 300, "");
+        let (built, _, _) = load_persisted("t_inline_idx");
+        assert_eq!(built.version(), 6);
+        assert_eq!(built.check_inline_attrs(), built.edges());
+
+        // Inserts write rows beside new edges and rewrite pruned lists.
+        insert_attr_rows("t_inline", 301, 600);
+        let (grown, _, _) = load_persisted("t_inline_idx");
+        assert_eq!(grown.len(), 600);
+        assert_eq!(grown.check_inline_attrs(), grown.edges());
+
+        // An index built empty has to choose the layout before it has a row.
+        create_attr_fixture("t_inline_empty", 0, "");
+        insert_attr_rows("t_inline_empty", 1, 50);
+        let (empty, _, _) = load_persisted("t_inline_empty_idx");
+        assert_eq!(empty.version(), 6);
+        assert_eq!(empty.check_inline_attrs(), empty.edges());
+        assert!(empty.edges() > 0);
+
+        // The init fork an unlogged index is reset from after a crash has to
+        // name the same layout, or inserts after the reset would not match it.
+        Spi::run("CREATE UNLOGGED TABLE t_inline_unlogged (id int, embedding real[], bucket int)")
+            .expect("create");
+        Spi::run(
+            "CREATE INDEX t_inline_unlogged_idx ON t_inline_unlogged
+             USING brindle (embedding, bucket)",
+        )
+        .expect("create index");
+        assert_eq!(init_fork_version("t_inline_unlogged_idx"), 6);
+    }
+
+    /// The format version in an unlogged index's init fork.
+    fn init_fork_version(index: &str) -> u32 {
+        // SAFETY: the relation is open for as long as it is read, and its init
+        // fork has a metapage, whose version sits right after the magic
+        // (docs/STORAGE.md § 3.2).
+        unsafe {
+            let relation = PgRelation::open_with_name(index).expect("open index");
+            let buf = pg_sys::ReadBufferExtended(
+                relation.as_ptr(),
+                pg_sys::ForkNumber::INIT_FORKNUM,
+                0,
+                pg_sys::ReadBufferMode::RBM_NORMAL,
+                core::ptr::null_mut(),
+            );
+            let contents = pg_sys::PageGetContents(pg_sys::BufferGetPage(buf)).cast::<u8>();
+            let version = contents.add(4).cast::<u32>().read_unaligned();
+            pg_sys::ReleaseBuffer(buf);
+            u32::from_le(version)
+        }
+    }
+
+    #[pg_test]
+    fn an_index_from_0_1_0_still_answers_and_grows() {
+        // Turning the values off gives the layout 0.1.0 wrote, byte for byte. The
+        // graph is the same either way, so every answer must be too, before and
+        // after inserts.
+        create_attr_fixture("t_v6", 400, "");
+        create_attr_fixture("t_v4", 400, "WITH (inline_attributes = off)");
+
+        assert_eq!(load_persisted("t_v4_idx").0.version(), 4);
+        assert_eq!(filtered_answers("t_v4"), filtered_answers("t_v6"));
+
+        insert_attr_rows("t_v4", 401, 700);
+        insert_attr_rows("t_v6", 401, 700);
+        let (old, new) = (load_persisted("t_v4_idx").0, load_persisted("t_v6_idx").0);
+        assert_eq!(
+            (old.version(), old.len()),
+            (4, 700),
+            "an insert keeps the layout"
+        );
+        assert_eq!((new.version(), new.len()), (6, 700));
+        assert_eq!(old.edges(), new.edges());
+        assert_eq!(filtered_answers("t_v4"), filtered_answers("t_v6"));
+
+        // Only a rebuild moves an index between layouts. It needs the index
+        // closed.
+        drop((old, new));
+        Spi::run("ALTER INDEX t_v4_idx RESET (inline_attributes)").expect("alter");
+        assert_eq!(load_persisted("t_v4_idx").0.version(), 4);
+        Spi::run("REINDEX INDEX t_v4_idx").expect("reindex");
+        assert_eq!(load_persisted("t_v4_idx").0.version(), 6);
+    }
+
+    #[pg_test]
+    fn lists_too_long_for_attributes_are_kept_without_them() {
+        // Two lists of 512 neighbors with two values each do not fit a page; the
+        // addresses alone do, and the index must still build, grow and filter.
+        create_attr_fixture("t_dense", 200, "WITH (m = 64, gamma = 4)");
+        let (dense, _, _) = load_persisted("t_dense_idx");
+        assert_eq!(dense.version(), 4);
+        insert_attr_rows("t_dense", 201, 220);
+        // Sorted: rows equally near the query may come in either order.
+        let sorted = |mut answers: Vec<Vec<i32>>| {
+            answers.iter_mut().for_each(|ids| ids.sort_unstable());
+            answers
+        };
+        assert_eq!(
+            sorted(filtered_answers("t_dense")),
+            sorted(exact_answers("t_dense"))
+        );
+        // Nor does an index with no attribute columns have any to keep.
+        create_fixture("t_plain", 20);
+        Spi::run("CREATE INDEX t_plain_idx ON t_plain USING brindle (embedding)")
+            .expect("create index");
+        assert_eq!(load_persisted("t_plain_idx").0.version(), 4);
+    }
+
+    #[pg_test]
+    fn a_filtered_scan_reads_no_element_to_reject_it() {
+        // Most neighbors are rejected. With the values beside the addresses that
+        // costs nothing; without them it costs an element page for each node met.
+        // The rest is the lists themselves, which at this size is most of it.
+        create_attr_fixture("t_reads_v6", 1500, "");
+        create_attr_fixture("t_reads_v4", 1500, "WITH (inline_attributes = off)");
+        let touched = |table: &str| {
+            let answers = filtered_answers(table);
+            let before = buffers_touched();
+            assert_eq!(filtered_answers(table), answers);
+            buffers_touched() - before
+        };
+        let (with, without) = (touched("t_reads_v6"), touched("t_reads_v4"));
+        assert!(
+            4 * with < 3 * without,
+            "{with} buffers with values in the lists, {without} without"
+        );
+    }
+
+    #[pg_test]
+    fn an_insert_does_not_go_back_for_neighbors_attributes() {
+        // Linking a row writes its attributes and its neighbors' beside the new
+        // edges. The insert has read all of them already, so that costs nothing
+        // next to an index that keeps no attributes in its lists. Twice over:
+        // where every list has room and only gains an entry, and where every
+        // list is full and is pruned.
+        for rows in [25, 400] {
+            let touched = |layout: &str| {
+                let table = format!("t_ins_{layout}_{rows}");
+                create_attr_fixture(
+                    &table,
+                    rows,
+                    &format!("WITH (inline_attributes = {layout})"),
+                );
+                insert_attr_rows(&table, rows + 1, rows + 1);
+                let before = buffers_touched();
+                insert_attr_rows(&table, rows + 2, rows + 2);
+                buffers_touched() - before
+            };
+            let (with, without) = (touched("on"), touched("off"));
+            assert!(
+                with <= without + 5,
+                "{rows} rows: {with} buffers with attributes in the lists, {without} without"
+            );
+        }
+    }
+
+    /// Shared buffers this backend has touched so far.
+    fn buffers_touched() -> i64 {
+        // SAFETY: a counter this backend alone updates.
+        unsafe { pg_sys::pgBufferUsage.shared_blks_hit + pg_sys::pgBufferUsage.shared_blks_read }
+    }
+
     #[pg_test]
     fn an_insert_reads_each_node_about_once() {
         // Choosing neighbors compares the same few vectors with each other many
@@ -1338,13 +1583,9 @@ mod tests {
         // The first insert also pays for catalog lookups; measure the second.
         insert_spread_rows("t_ins_reads", rows + 1, rows + 1);
 
-        // SAFETY: a counter this backend alone updates.
-        let hits = || unsafe {
-            pg_sys::pgBufferUsage.shared_blks_hit + pg_sys::pgBufferUsage.shared_blks_read
-        };
-        let before = hits();
+        let before = buffers_touched();
         insert_spread_rows("t_ins_reads", rows + 2, rows + 2);
-        let touched = hits() - before;
+        let touched = buffers_touched() - before;
         // At most every element once, and two buffers for each of a few dozen
         // lists read or written: 520 as this was written. Reading just the
         // tombstones a second time makes it 642.
