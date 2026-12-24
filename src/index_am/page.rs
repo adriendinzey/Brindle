@@ -438,6 +438,7 @@ impl<'a> ElementRef<'a> {
         let base = self.vector_offset();
         &self.bytes[base..base + 4 * self.dim()]
     }
+    #[cfg(test)]
     pub(crate) fn read_vector(&self, out: &mut Vec<f32>) {
         out.clear();
         let base = self.vector_offset();

@@ -604,7 +604,11 @@ paged `GraphStore`:
    pointers, PRNG state. Assign the new node's level from the PRNG; write the
    advanced state back with the metapage update in step 6.
 2. Run the normal HNSW descent and layer searches to select the new node's
-   neighbors at every layer ≤ its level. This is page reads only.
+   neighbors at every layer ≤ its level. This is page reads only. The vectors
+   and tombstones read here are kept until the insert ends, because steps 2 and
+   4 go on to compare the same nodes with each other many times over: about
+   16 000 distances among 1 700 nodes at `m = 16`. The writer lock is what makes
+   that safe — no tombstone can change under it — so a scan must not do the same.
 3. Allocate and write the node (`add_node`): one **empty** neighbor chunk per
    layer, then the element tuple naming them (heap TID, attributes, vector,
    `neighbor_ptr[]`). Chunks before the element that points at them, so a write
