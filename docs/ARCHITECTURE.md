@@ -103,7 +103,7 @@ extension crate — touches Postgres. This is deliberate:
 | Language / framework | **Rust + pgrx** | Same stack as pgvectorscale & VectorChord; memory safety in unsafe DB territory |
 | Target Postgres | **16 / 17** (test matrix 14–17) | Current; pgrx supports all |
 | Vector type | **Brindle's own `brindle_vector`**, laid out and spelled like pgvector's `vector`; `real[]` also indexable | Zero external dependencies, with interop kept through a matching text form and casts |
-| Distance kernels | **Stable-Rust autovectorized loops** now; explicit SIMD (`std::arch`/`wide`) in Phase 5 | Avoid nightly; correctness first, then optimize with benchmarks |
+| Distance kernels | **Stable Rust the compiler can vectorize**: sums kept in 16 fixed lanes, since it may not reorder a plain float sum. Runtime-dispatched AVX is the next step | No nightly, no `unsafe`, and the same result on every machine |
 | Index storage | **In-memory first**, native buffer/WAL later | Don't block the interesting algorithms on the hardest systems work |
 | Filtering | **Indexed label + numeric-range predicates** first; arbitrary SQL pushdown is the research frontier | Achievable and honest; still a real improvement over post-filtering |
 | Error handling | `Result` everywhere; `ereport`/`error!` at the boundary; **no `unwrap()` in hot paths** | Production-grade habits; project coding standard |

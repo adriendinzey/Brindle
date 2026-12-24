@@ -1,8 +1,8 @@
 //! Criterion micro-benchmarks for the distance kernels.
 //!
-//! Establishes a repeatable baseline for the distance hot loop so the later
-//! SIMD work can be *measured*, not guessed (see `docs/ARCHITECTURE.md`
-//! § Testing & validation strategy). We bench L2², cosine, and inner product at
+//! A repeatable measurement of the distance hot loop, so a change to it is
+//! *measured*, not guessed (see `docs/ARCHITECTURE.md` § Testing & validation
+//! strategy). We bench L2², cosine, and inner product at
 //! embedding dimensions that match real workloads:
 //!
 //! - **128** — classic SIFT / older sentence encoders

@@ -87,7 +87,8 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 - ⬜ Extended B-bit RaBitQ
 - ⬜ `ann-benchmarks`-style harness: recall@k vs QPS on SIFT/GIST + a filtered set
 - ⬜ Results charts in README (vs pgvector); reproducible scripts
-- ⬜ SIMD distance kernels + runtime dispatch
+- ✅ Distance kernels the compiler can vectorize (portable, same result everywhere)
+- ⬜ AVX2/AVX-512 kernels behind runtime dispatch
 
 ---
 
