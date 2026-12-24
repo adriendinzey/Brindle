@@ -20,6 +20,12 @@ versions may break).
   digits, so a rebuilt index may link a few rows differently. Existing indexes do
   not need rebuilding.
 
+- **An insert into an existing index is about three times cheaper.** Choosing a
+  new row's neighbors compares the same few vectors many times over, and each
+  comparison went back to the index page: about 16 800 buffer visits a row at
+  the default settings, now about 2 000. The graph an insert builds is
+  unchanged.
+
 ### Fixed
 
 - **An inner product whose terms overflow single precision is no longer wrong

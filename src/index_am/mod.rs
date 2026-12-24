@@ -280,7 +280,7 @@ unsafe fn insert_node(
     row: &[AttrValue],
     heap_tid: TidPair,
 ) -> Result<(), StoreError> {
-    let mut store = PagedStore::open(index)?;
+    let mut store = PagedStore::open_for_insert(index)?;
     insert_into(&mut store, vector, row, heap_tid)?;
     store.finish()?;
     Ok(())
@@ -578,6 +578,7 @@ unsafe extern "C-unwind" fn amvalidate(_opclass_oid: pg_sys::Oid) -> bool {
 #[pg_schema]
 mod tests {
     use core::ffi::c_void;
+    use core::sync::atomic::Ordering;
 
     use pgrx::itemptr::item_pointer_get_both;
     use pgrx::prelude::*;
@@ -587,7 +588,7 @@ mod tests {
     use brindle_core::vector::Metric;
 
     use crate::index_am::page::{TidPair, UnrankableRow};
-    use crate::index_am::paged::inspect::{self, Persisted};
+    use crate::index_am::paged::inspect::{self, Persisted, NODE_CACHE_LIMIT};
 
     /// The deterministic 4-dim vector the SQL fixtures build for row `i`.
     fn fixture_vector(i: i64) -> Vec<f32> {
@@ -1324,6 +1325,36 @@ mod tests {
     }
 
     #[pg_test]
+    fn an_insert_reads_each_node_about_once() {
+        // Choosing neighbors compares the same few vectors with each other many
+        // times. An insert that went back to the page for each comparison would
+        // touch tens of buffers per node in the index; reading each vector once
+        // leaves about one, plus a couple for each neighbor list on the way.
+        let rows = 400;
+        Spi::run("CREATE TABLE t_ins_reads (id int, embedding real[])").expect("create");
+        insert_spread_rows("t_ins_reads", 1, rows);
+        Spi::run("CREATE INDEX t_ins_reads_idx ON t_ins_reads USING brindle (embedding)")
+            .expect("create index");
+        // The first insert also pays for catalog lookups; measure the second.
+        insert_spread_rows("t_ins_reads", rows + 1, rows + 1);
+
+        // SAFETY: a counter this backend alone updates.
+        let hits = || unsafe {
+            pg_sys::pgBufferUsage.shared_blks_hit + pg_sys::pgBufferUsage.shared_blks_read
+        };
+        let before = hits();
+        insert_spread_rows("t_ins_reads", rows + 2, rows + 2);
+        let touched = hits() - before;
+        // At most every element once, and two buffers for each of a few dozen
+        // lists read or written: 520 as this was written. Reading just the
+        // tombstones a second time makes it 642.
+        assert!(
+            touched <= 580,
+            "one insert into {rows} rows touched {touched} buffers"
+        );
+    }
+
+    #[pg_test]
     fn inserting_rows_builds_the_graph_a_build_would() {
         // Insert runs the same algorithm as the build, over pages instead of
         // memory, drawing levels from the PRNG state the build persisted. So
@@ -1343,7 +1374,11 @@ mod tests {
             "CREATE INDEX t_par_grown_idx ON t_par_grown USING brindle (embedding) {with}"
         ))
         .expect("create index");
-        insert_spread_rows("t_par_grown", 101, 400);
+        insert_spread_rows("t_par_grown", 101, 250);
+        // The rest with room for only ten vectors, so most reads miss: what an
+        // insert keeps must never decide what it links.
+        NODE_CACHE_LIMIT.store(80, Ordering::Relaxed);
+        insert_spread_rows("t_par_grown", 251, 400);
 
         let (built, _, _) = load_persisted("t_par_built_idx");
         let (grown, _, _) = load_persisted("t_par_grown_idx");

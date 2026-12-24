@@ -22,6 +22,7 @@
 //! Writers (insert, vacuum) are serialized by a heavyweight lock on
 //! `WRITER_LOCK_BLOCK`; readers take none.
 
+use core::cell::RefCell;
 use core::ffi::c_char;
 
 use pgrx::pg_sys;
@@ -34,7 +35,9 @@ compile_error!("brindle's page format reads vectors in place and needs a little-
 
 use brindle_core::distance::DistanceError;
 use brindle_core::filter::{AttrValue, Predicate};
-use brindle_core::hnsw::{GraphParams, GraphStore, GraphStoreMut, Hnsw, HnswError, NodeRef};
+use brindle_core::hnsw::{
+    GraphParams, GraphStore, GraphStoreMut, Hnsw, HnswError, NodeMap, NodeRef,
+};
 
 use super::page::{
     self, ElementRef, Meta, NeighborChunkRef, PageError, PageLayout, Special, TidPair,
@@ -796,6 +799,76 @@ pub(crate) unsafe fn build(
 
 // ---- the paged graph (docs/STORAGE.md §6.2, §7.2) -------------------------
 
+/// Most vector components a [`NodeCache`] holds: 16 MiB of `f32`. An insert at
+/// the default `ef_construction` reads about 1 900 nodes, which fits even at
+/// [`page::MAX_INDEXABLE_DIM`]; the cap is for a much larger setting. Past it,
+/// nodes not already held are read from their pages every time, so an insert
+/// that far past the default gives back part of what the cache saves.
+const NODE_CACHE_CAP: usize = 4 << 20;
+
+/// The vectors one insert has read, so each comes off its page once.
+///
+/// Neighbor selection compares candidates with each other, and a full neighbor
+/// list is pruned the same way for every back-edge, so an insert asks for the
+/// same few vectors many times over: about 16 000 reads of 1 700 distinct nodes
+/// at `m = 16`. Each read is a buffer lookup, a pin, a lock and a page check,
+/// which cost far more than the distance they were for.
+///
+/// Only an insert may hold one. It has the writer lock from before its first
+/// read until after its last write, so no tombstone it has cached can change
+/// under it, and an element's vector never changes at all (docs/STORAGE.md
+/// § 8.3, I3).
+struct NodeCache {
+    nodes: NodeMap<CachedNode>,
+    /// Every held vector, end to end, `dim` components each.
+    data: Vec<f32>,
+    /// Most components `data` may hold: [`NODE_CACHE_CAP`], outside tests.
+    cap: usize,
+}
+
+impl NodeCache {
+    /// A cache sized for one insert into an index with these parameters.
+    ///
+    /// The search visits up to `ef_construction` nodes' neighbors, so their
+    /// product is about how many nodes it reads: 2 048 at the defaults, where
+    /// 1 700 to 1 900 is typical. Memory that goes unused is never touched.
+    fn for_insert(meta: &Meta, params: &GraphParams, cap: usize) -> Self {
+        let nodes = (params.ef_construction * params.degree_cap(0)).min(meta.node_count as usize);
+        let mut cache = Self {
+            nodes: NodeMap::default(),
+            data: Vec::new(),
+            cap,
+        };
+        cache.nodes.reserve(nodes);
+        cache
+            .data
+            .reserve_exact(nodes.saturating_mul(params.dim).min(cap));
+        cache
+    }
+
+    fn insert(&mut self, node: NodeRef, vector: &[f32], deleted: bool) {
+        let start = self.data.len();
+        let end = start + vector.len();
+        if end > self.cap {
+            return;
+        }
+        if end > self.data.capacity() {
+            // Grown by hand: `Vec` would double past the cap.
+            let grown = (2 * self.data.capacity()).clamp(end, self.cap);
+            self.data.reserve_exact(grown - start);
+        }
+        self.data.extend_from_slice(vector);
+        self.nodes.insert(node, CachedNode { start, deleted });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedNode {
+    /// Where the vector starts in [`NodeCache::data`].
+    start: usize,
+    deleted: bool,
+}
+
 /// A paged index opened for one scan or one insert: the relation plus a copy of
 /// the metapage taken when it was opened (entry point and parameters).
 ///
@@ -809,6 +882,9 @@ pub(crate) struct PagedStore {
     meta_dirty: bool,
     /// Serialization scratch for the items an insert writes.
     item: Vec<u8>,
+    /// Nodes already read, for an insert; `None` for a scan, which holds no lock
+    /// that would keep a cached tombstone true.
+    cache: Option<RefCell<NodeCache>>,
 }
 
 impl PagedStore {
@@ -844,7 +920,64 @@ impl PagedStore {
             meta,
             meta_dirty: false,
             item: Vec::new(),
+            cache: None,
         })
+    }
+
+    /// Open the index for one insert, keeping the vectors it reads.
+    ///
+    /// # Safety
+    /// As [`PagedStore::open`], and the caller holds the writer lock until the
+    /// store is dropped or [finished](PagedStore::finish).
+    pub(crate) unsafe fn open_for_insert(index: pg_sys::Relation) -> Result<Self, PageError> {
+        #[cfg(not(any(test, feature = "pg_test")))]
+        let cap = NODE_CACHE_CAP;
+        #[cfg(any(test, feature = "pg_test"))]
+        let cap = inspect::NODE_CACHE_LIMIT.load(core::sync::atomic::Ordering::Relaxed);
+        let mut store = Self::open(index)?;
+        let cache = NodeCache::for_insert(&store.meta, &GraphStore::params(&store), cap);
+        store.cache = Some(RefCell::new(cache));
+        Ok(store)
+    }
+
+    /// Run `f` over `node`'s vector and tombstone, read in place on its page or
+    /// out of the insert's cache.
+    fn with_vector<R>(
+        &self,
+        node: NodeRef,
+        f: impl FnOnce(&[f32], bool) -> Result<R, StoreError>,
+    ) -> Result<R, StoreError> {
+        let dim = self.meta.dim as usize;
+        if let Some(cache) = &self.cache {
+            let cache = cache.borrow();
+            if let Some(&CachedNode { start, deleted }) = cache.nodes.get(&node) {
+                return f(&cache.data[start..start + dim], deleted);
+            }
+        }
+        let (blk, off) = page::unpack_node(node);
+        // SAFETY: `self.index` is open for the life of the store.
+        unsafe {
+            with_item(self.index, blk, off, page::PAGE_KIND_ELEMENT, |b| {
+                let e = ElementRef::new(b)?;
+                if e.dim() != dim {
+                    // I8b: checked on read, not trusted.
+                    return Err(PageError::Corrupt(
+                        "element dimension disagrees with the metapage",
+                    )
+                    .into());
+                }
+                let vb = e.vector_bytes();
+                // The vector is 8-byte aligned within the item and items are
+                // MAXALIGNed on the page, so reading it as `&[f32]` in place is
+                // sound and copy-free; ElementRef::new checked it is all there.
+                let v = core::slice::from_raw_parts(vb.as_ptr().cast::<f32>(), dim);
+                let deleted = e.is_deleted();
+                if let Some(cache) = &self.cache {
+                    cache.borrow_mut().insert(node, v, deleted);
+                }
+                f(v, deleted)
+            })
+        }
     }
 
     /// The heap tuple `node` answers with.
@@ -930,6 +1063,9 @@ impl GraphStore for PagedStore {
     }
 
     fn is_deleted(&self, node: NodeRef) -> Result<bool, StoreError> {
+        if self.cache.is_some() {
+            return self.with_vector(node, |_, deleted| Ok(deleted));
+        }
         let (blk, off) = page::unpack_node(node);
         // SAFETY: `self.index` is open for the life of the store.
         unsafe {
@@ -961,39 +1097,16 @@ impl GraphStore for PagedStore {
     }
 
     fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, StoreError> {
-        let (blk, off) = page::unpack_node(node);
         let metric = self.meta.metric;
-        let dim = self.meta.dim as usize;
-        // SAFETY: `self.index` is open for the life of the store.
-        unsafe {
-            with_item(self.index, blk, off, page::PAGE_KIND_ELEMENT, |b| {
-                let e = ElementRef::new(b)?;
-                if e.dim() != dim {
-                    // I8b: checked on read, not trusted.
-                    return Err(PageError::Corrupt(
-                        "element dimension disagrees with the metapage",
-                    )
-                    .into());
-                }
-                let vb = e.vector_bytes();
-                // The vector is 8-byte aligned within the item and items are
-                // MAXALIGNed on the page, so reading it as `&[f32]` in place is
-                // sound and copy-free; ElementRef::new checked it is all there.
-                let v = core::slice::from_raw_parts(vb.as_ptr().cast::<f32>(), e.dim());
-                Ok(metric.distance(query, v)?)
-            })
-        }
+        self.with_vector(node, |v, _| Ok(metric.distance(query, v)?))
     }
 
     fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), StoreError> {
-        let (blk, off) = page::unpack_node(node);
-        // SAFETY: `self.index` is open for the life of the store.
-        unsafe {
-            with_item(self.index, blk, off, page::PAGE_KIND_ELEMENT, |b| {
-                ElementRef::new(b)?.read_vector(out);
-                Ok::<(), StoreError>(())
-            })
-        }
+        self.with_vector(node, |v, _| {
+            out.clear();
+            out.extend_from_slice(v);
+            Ok(())
+        })
     }
 
     fn attrs(&self, node: NodeRef, out: &mut Vec<AttrValue>) -> Result<(), StoreError> {
@@ -1128,6 +1241,11 @@ impl GraphStoreMut for PagedStore {
     fn set_deleted(&mut self, node: NodeRef, deleted: bool) -> Result<(), StoreError> {
         // SAFETY: open, writable relation; writer lock held.
         if unsafe { self.write_tombstone(node, deleted)? } {
+            if let Some(cache) = &self.cache {
+                if let Some(held) = cache.borrow_mut().nodes.get_mut(&node) {
+                    held.deleted = deleted;
+                }
+            }
             self.meta.deleted_count = if deleted {
                 self.meta.deleted_count + 1
             } else {
@@ -1363,6 +1481,7 @@ pub(crate) unsafe fn bulk_delete(
 /// append — so a test can compare it id for id with an in-memory build.
 #[cfg(any(test, feature = "pg_test"))]
 pub(crate) mod inspect {
+    use core::sync::atomic::AtomicUsize;
     use std::collections::HashMap;
 
     use pgrx::PgRelation;
@@ -1371,6 +1490,10 @@ pub(crate) mod inspect {
     use brindle_core::vector::Metric;
 
     use super::*;
+
+    /// The cap an insert's [`NodeCache`] is given, so a test can fill it. Per
+    /// backend, and every test has its own.
+    pub(crate) static NODE_CACHE_LIMIT: AtomicUsize = AtomicUsize::new(NODE_CACHE_CAP);
 
     /// A persisted index as the tests see it.
     pub(crate) struct Persisted {

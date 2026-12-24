@@ -1196,7 +1196,7 @@ struct PredicateMemo {
     /// A node's attribute row, read on a miss.
     row: Vec<AttrValue>,
     /// Verdicts reached so far.
-    known: HashMap<NodeRef, bool, BuildHasherDefault<NodeRefHasher>>,
+    known: NodeMap<bool>,
 }
 
 /// The neighbor lists one filtered search has already read, so on each layer
@@ -1220,7 +1220,7 @@ struct NeighborMemo {
     /// to a layer, so moving to another one drops them.
     layer: usize,
     /// Where each held list sits in `lists`: `(start, end)`.
-    spans: HashMap<NodeRef, (usize, usize), BuildHasherDefault<NodeRefHasher>>,
+    spans: NodeMap<(usize, usize)>,
     /// Every held list, end to end, so caching one is an append rather than an
     /// allocation of its own.
     lists: Vec<NodeRef>,
@@ -1290,6 +1290,10 @@ impl NeighborMemo {
     }
 }
 
+/// A map keyed by node, on [`NodeRefHasher`]. For the memos here and for a store
+/// that keeps its own per-node state.
+pub type NodeMap<V> = HashMap<NodeRef, V, BuildHasherDefault<NodeRefHasher>>;
+
 /// A hasher for a lone [`NodeRef`]. The default SipHash is built to resist
 /// keys chosen by an attacker, which node refs are not, and the memos look one
 /// up on every predicate test and list read — hundreds of thousands in a large
@@ -1302,7 +1306,7 @@ impl NeighborMemo {
 /// is the 64-bit finalizer from MurmurHash3, which mixes every input bit into
 /// every output bit.
 #[derive(Default)]
-struct NodeRefHasher(u64);
+pub struct NodeRefHasher(u64);
 
 impl Hasher for NodeRefHasher {
     #[inline]
