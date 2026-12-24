@@ -8,7 +8,7 @@ versions may break).
 
 ## [Unreleased]
 
-## [0.1.0] - 2026-12-19
+## [0.1.0] - 2026-12-22
 
 The first release: a PostgreSQL 16 and 17 extension for filter-aware, hybrid
 vector search. What it provides:
