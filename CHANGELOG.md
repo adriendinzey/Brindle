@@ -42,6 +42,14 @@ versions may break).
 
 ### Fixed
 
+- **The published benchmark figures were measured on the wrong server.** The
+  Postgres that `cargo pgrx init` builds has assertions compiled in, which slowed
+  every engine and pgvector more than Brindle: 0.1.0 was published as 13% slower
+  than pgvector on an unfiltered query and was really about 40% slower. Recall was
+  not affected. `scripts/bench_postgres.sh` now sets up a normal
+  server, the benchmarks warn on any other, and `docs/BENCHMARKS.md` is measured
+  again from scratch, with 0.1.0 beside the current code.
+
 - **The packages load on every PostgreSQL 16 and 17 minor release.** The 0.1.0
   ones load only on 16.16, 17.12 and later, and only with glibc 2.38: anywhere
   else `CREATE EXTENSION` fails with an undefined symbol or a missing `GLIBC`

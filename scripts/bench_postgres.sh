@@ -38,9 +38,11 @@ prefix="$home/$version"
 build="$home/src-$version"
 mkdir -p "$home"
 
-if [[ ! -x "$prefix/bin/postgres" ]]; then
+# Marks a finished install: an interrupted one also leaves a bin/postgres behind.
+complete="$prefix/.brindle-bench-complete"
+if [[ ! -f "$complete" ]]; then
   echo "==> building Postgres $version without assertions into $prefix"
-  rm -rf "$build"
+  rm -rf "$build" "$prefix"
   mkdir -p "$build"
   tar -C "$source_dir" --exclude=./pgrx-install -cf - . | tar -C "$build" -xf -
   # The managed build's own options, less the debugging ones. pgrx passes no
@@ -52,13 +54,15 @@ if [[ ! -x "$prefix/bin/postgres" ]]; then
       *) flags+=("$flag") ;;
     esac
   done < <("$managed" --configure | xargs -n1)
+  # Joined with && because `set -e` does nothing inside a command tested by ||.
   (
-    cd "$build"
-    make distclean >/dev/null 2>&1 || true
-    ./configure --prefix="$prefix" "${flags[@]}" >"$home/configure.log" 2>&1
-    make -j"$(nproc)" >"$home/make.log" 2>&1
-    make install >"$home/install.log" 2>&1
+    cd "$build" &&
+      { make distclean >/dev/null 2>&1 || true; } &&
+      ./configure --prefix="$prefix" "${flags[@]}" >"$home/configure.log" 2>&1 &&
+      make -j"$(nproc)" >"$home/make.log" 2>&1 &&
+      make install >"$home/install.log" 2>&1
   ) || { echo "error: the build failed; see the logs in $home" >&2; exit 1; }
+  touch "$complete"
   rm -rf "$build"
 fi
 
@@ -73,19 +77,25 @@ if [[ "$assertions" != "off" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$("$prefix/bin/pg_config" --sharedir)/extension/vector.control" ]]; then
+# Written last, with the tag it was built from, so asking for another rebuilds it.
+pgvector_built="$prefix/.brindle-bench-pgvector"
+if [[ "$(cat "$pgvector_built" 2>/dev/null || true)" != "$PGVECTOR_REF" ]]; then
   echo "==> building pgvector $PGVECTOR_REF"
   rm -rf "$home/pgvector"
   git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$PGVECTOR_REF" \
     https://github.com/pgvector/pgvector "$home/pgvector"
   make -C "$home/pgvector" -j"$(nproc)" PG_CONFIG="$prefix/bin/pg_config" >"$home/pgvector.log" 2>&1
   make -C "$home/pgvector" install PG_CONFIG="$prefix/bin/pg_config" >>"$home/pgvector.log" 2>&1
+  echo "$PGVECTOR_REF" >"$pgvector_built"
 fi
 
-if [[ ! -f "$home/config.toml" ]]; then
-  # A port of its own, clear of pgrx's default and of the worktree sandboxes.
-  printf 'base_port = 47800\nbase_testing_port = 47900\n\n[configs]\npg%s = "%s"\n' \
-    "$PG" "$prefix/bin/pg_config" >"$home/config.toml"
+# Ports of its own, clear of pgrx's default and of the worktree sandboxes. Only
+# this major's line is replaced, so several can be set up side by side.
+config="$home/config.toml"
+if [[ ! -f "$config" ]]; then
+  printf 'base_port = 47800\nbase_testing_port = 47900\n\n[configs]\n' >"$config"
 fi
+sed -i "/^pg$PG = /d" "$config"
+echo "pg$PG = \"$prefix/bin/pg_config\"" >>"$config"
 
 echo "ready: BENCH_PGRX_HOME=$home scripts/bench_index.sh"

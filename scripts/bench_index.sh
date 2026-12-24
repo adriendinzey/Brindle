@@ -70,7 +70,7 @@ case "${SHAPE:-uniform}" in
   *) echo "error: SHAPE must be 'uniform' or 'clustered', got '$SHAPE'" >&2; exit 1 ;;
 esac
 
-pgenv_load "$repo_root" "$PG"
+pgenv_load "$repo_root" "$PG" "${BENCH_PGRX_HOME:-}"
 
 echo "==> installing the extension into pg$PG"
 cargo pgrx install --release --pg-config "$pg_config" >/dev/null
@@ -193,4 +193,4 @@ fi
 
 echo
 echo "==> done. Postgres is still running; stop it with:"
-echo "    scripts/pgx.sh stop pg$PG"
+echo "    PGRX_HOME=$PGRX_HOME cargo pgrx stop pg$PG"

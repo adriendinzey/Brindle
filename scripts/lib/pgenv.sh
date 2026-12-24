@@ -9,9 +9,11 @@
 # not expose, a stock config.toml omits that key entirely, and pgrx puts the
 # unix socket in PGRX_HOME rather than /tmp.
 
+# An optional third argument is a PGRX_HOME to use instead of the worktree's own.
 pgenv_load() {
   local repo_root="$1"
   local major="$2"
+  local other_home="${3:-}"
 
   # The worktree's isolated PGRX_HOME / CARGO_TARGET_DIR, exactly as
   # scripts/pgx.sh loads them, so a task uses its own Postgres and build dir.
@@ -22,10 +24,11 @@ pgenv_load() {
   # Outside a task worktree PGRX_HOME is unset, and `set -u` would kill the
   # caller with "unbound variable" instead of the clearer errors below.
   : "${PGRX_HOME:=$HOME/.pgrx}"
-  # A benchmark runs on its own Postgres, built without assertions
-  # (scripts/bench_postgres.sh). It has to win over worktree-env above, which has
-  # just pointed PGRX_HOME at the sandbox the tests use.
-  PGRX_HOME="${BENCH_PGRX_HOME:-$PGRX_HOME}"
+  # Applied last, because worktree-env above has just pointed PGRX_HOME at the
+  # sandbox. A parameter and not a variable read here: the SQL tests load this
+  # file too, and must not follow an exported BENCH_PGRX_HOME onto a Postgres
+  # that has no assertions.
+  PGRX_HOME="${other_home:-$PGRX_HOME}"
   export PGRX_HOME
 
   pg_config="$(cargo pgrx info pg-config "pg$major" 2>/dev/null || true)"
