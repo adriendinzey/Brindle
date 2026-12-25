@@ -8,6 +8,12 @@ versions may break).
 
 ## [Unreleased]
 
+### Added
+
+- **A benchmark on a public dataset.** `scripts/bench_ann.sh` measures recall
+  against queries per second on SIFT1M, beside pgvector. At equal `ef_search` recall
+  is the same to within half a point and Brindle's median latency is 13–18% higher.
+
 ### Changed
 
 - **Filtered search no longer reads a row to test its attributes.** An index with

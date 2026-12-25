@@ -126,7 +126,7 @@ control below scores the same on the same data.
 This is the number to hold onto when reading anyone's ANN benchmark, including
 this one: **recall is a property of the dataset at least as much as of the
 index.** Realistic recall against public datasets with published ground truth
-belongs to the ann-benchmarks-style harness, not to this file.
+is measured [further down](#on-a-public-dataset-sift1m).
 
 This fixture's vectors depend on the server, not only on the seed: they are
 generated inside a hash aggregate that spills, and what spills depends on how much
@@ -268,6 +268,13 @@ side, which makes a comparison partly a comparison of protocols.
 with the beam, so it is in the per-node work and not in a fixed cost. The obvious
 candidates are listed under the asymmetries below.
 
+**How large the gap is depends on how it is measured.** The table times each engine
+in a run of its own. With the two taking turns query by query, as the
+[SIFT1M comparison](#on-a-public-dataset-sift1m) does, Brindle took 4–7% longer at
+16, 8–11% at 64 and 11–14% at 256, in three repeats on these same indexes. Whether
+the query is planned each time or its plan reused makes no difference to that:
+planning costs either engine 0.03 to 0.04 ms.
+
 **Build: about 1.5× slower**, single-threaded against single-threaded. pgvector
 builds in parallel by default and Brindle cannot, so what a user sees is 32.7 s
 against 9.7 s. (The serial setting was verified to take effect rather than
@@ -347,6 +354,58 @@ Recorded because a comparison whose asymmetries are hidden is worse than none.
 - **Warm cache throughout.** Both sides, with `shared_buffers` large enough to
   hold both indexes. A comparison after a restart, or with an index larger than
   memory, would say more about storage and is not in this file.
+
+## On a public dataset: SIFT1M
+
+Everything above uses generated vectors. This is the standard comparison instead:
+[SIFT1M](http://corpus-texmex.irisa.fr), one million 128-dimensional image
+descriptors, 10 000 queries, and each query's exact neighbours as its authors
+published them.
+
+```bash
+BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh   # about 35 minutes, under 8 GB
+```
+
+![recall against queries per second on SIFT1M](assets/sift1m.svg)
+
+| `ef_search` | Brindle recall@10 | pgvector recall@10 | Brindle QPS | pgvector QPS | Brindle p50 | pgvector p50 |
+|---|---|---|---|---|---|---|
+| 16 | 0.825 | 0.829 | 1,798 | **2,103** | 0.55 ms | **0.48 ms** |
+| 32 | 0.914 | 0.916 | 1,196 | **1,399** | 0.85 ms | **0.74 ms** |
+| 64 | 0.965 | 0.967 | 703 | **812** | 1.48 ms | **1.28 ms** |
+| 128 | 0.989 | 0.989 | 393 | **453** | 2.63 ms | **2.28 ms** |
+| 256 | 0.997 | 0.997 | 219 | **252** | 4.71 ms | **4.09 ms** |
+| 512 | 0.999 | 0.999 | 120 | **135** | 8.59 ms | **7.62 ms** |
+
+| | Brindle | pgvector |
+|---|---|---|
+| build, single-threaded | 658 s | **531 s** |
+| build, two parallel workers | — | **223 s** |
+| index size | **726 MB** | 782 MB |
+
+**The same recall, about 15% slower.** At equal `ef_search` the two are within half
+a point of recall of each other everywhere, and Brindle's median latency is 13–18%
+higher at all eleven points measured. This is the job pgvector is built for, and
+Brindle's design does nothing extra for it. How much of the gap comes from that
+design is not known: pgvector is also compiled for this processor and Brindle is
+not ([the asymmetries](#ways-this-comparison-is-still-not-apples-to-apples) apply
+here too).
+
+How it was measured:
+
+- **Recall** is over all 10 000 queries. A returned row counts as right when it is
+  as near as the true tenth neighbour, not when its id is in the published list:
+  SIFT's vectors hold small integers and tie often. That is the ann-benchmarks rule.
+- **Speed** is one connection running 500 of the queries, the engines taking turns
+  query by query, with plans reused. Each query is timed in five passes about
+  half a minute apart and counts at its median, because the machine was in light
+  use at the time.
+  Queries per second is one second over the mean of those.
+- `shared_buffers` was 3 GB, enough for both indexes and both tables, and
+  `maintenance_work_mem` 2 GB, which pgvector's build did not outgrow.
+
+Not measured: more than one connection, other build parameters, and Brindle's
+quantized codes, which the index does not use yet.
 
 ## Filtered search across selectivity — the differentiator
 
@@ -578,8 +637,9 @@ and § 2(d).
 
 ## What this baseline does not show
 
-- Nothing about **real embeddings**. Synthetic vectors on one machine; public
-  datasets with published ground truth are a separate piece of work.
+- Nothing about **filters on real data**. SIFT1M is real but carries no attributes,
+  so every filtered figure is on generated vectors and labels. Nor about text
+  embeddings, which have more dimensions than either fixture.
 - Nothing about **concurrency**. Single session, single query at a time. Reads
   never block each other or writers, but writes to one index are serialized,
   and no figure here measures what that costs under load.

@@ -207,6 +207,12 @@ compiled in, which hid part of that gap;
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) explains, and compares 0.1.0 with the
 current code.
 
+On a public dataset the picture is the same. On [SIFT1M](http://corpus-texmex.irisa.fr),
+a million real image descriptors, recall is within half a point of pgvector's at
+every setting and Brindle takes 13–18% longer:
+
+![recall against queries per second on SIFT1M](docs/assets/sift1m.svg)
+
 ### What works
 
 - `CREATE INDEX ... USING brindle` over `real[]` or `brindle_vector`, with L2,

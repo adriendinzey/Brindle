@@ -85,8 +85,9 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
   re-rank, because codes are centred on a single global centroid
 - ⬜ Codes stored in the index and used during graph traversal
 - ⬜ Extended B-bit RaBitQ
-- ⬜ `ann-benchmarks`-style harness: recall@k vs QPS on SIFT/GIST + a filtered set
-- ⬜ Results charts in README (vs pgvector); reproducible scripts
+- ✅ Recall@k against QPS on SIFT1M and a filtered sweep, both against pgvector, with
+  charts in the README and one command each
+- ⬜ The same curves for quantized indexes, once the index uses the codes
 - ✅ Distance kernels the compiler can vectorize (portable, same result everywhere)
 - ⬜ AVX2/AVX-512 kernels behind runtime dispatch
 
