@@ -31,7 +31,7 @@ tar -C "$root" -xzf "$package"
 
 # Every release a user may be updating from. ALTER EXTENSION brindle UPDATE needs a
 # script in sql/ leading on from each.
-released=(0.1.0)
+released=(0.1.0 0.2.0)
 
 failed=0
 for image in "$@"; do

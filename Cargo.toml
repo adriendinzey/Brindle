@@ -5,7 +5,7 @@ members = ["crates/brindle-core"]
 
 # One version for both crates: the core has no life outside this extension.
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "PostgreSQL"
 repository = "https://github.com/adriendinzey/Brindle"

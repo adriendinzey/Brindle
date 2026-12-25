@@ -8,6 +8,23 @@ versions may break).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-25
+
+Two fixes for wrong or missing results. If you use a cosine index, check whether you
+are affected by the first.
+
+**Upgrading from 0.1.0 or 0.2.0:** install the new package, then run
+`ALTER EXTENSION brindle UPDATE;` in each database that uses it and reconnect.
+Then, for each cosine index, count the rows with an all-zero vector:
+
+```sql
+SELECT count(*) FROM items
+WHERE brindle_vector_cosine_distance(embedding, embedding) = 'NaN';
+```
+
+If there are any, or there have been since the index was built, `REINDEX` it. For a
+`real[]` column the function is `brindle_cosine_distance`. Nothing else needs a rebuild.
+
 ### Fixed
 
 - **All-zero vectors no longer ruin a cosine index.** A zero vector, which is what a
