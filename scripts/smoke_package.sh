@@ -29,9 +29,13 @@ cleanup() {
 trap cleanup EXIT
 tar -C "$root" -xzf "$package"
 
+# Every release a user may be updating from. ALTER EXTENSION brindle UPDATE needs a
+# script in sql/ leading on from each.
+released=(0.1.0)
+
 failed=0
 for image in "$@"; do
-  container="$(docker run --quiet --detach --env POSTGRES_HOST_AUTH_METHOD=trust "$image")"
+  container="$(docker run --quiet --detach --memory 1g --env POSTGRES_HOST_AUTH_METHOD=trust "$image")"
   psql() { docker exec -i "$container" psql -U postgres -h 127.0.0.1 -XAtq -v ON_ERROR_STOP=1 "$@"; }
   # The image starts a temporary server to initialize itself, on the socket only,
   # so a TCP connection means the real one is up.
@@ -54,6 +58,14 @@ SELECT string_agg(id::text, ',') FROM (
     SELECT id FROM t WHERE bucket = 0 ORDER BY embedding <-> '[50,1,1]' LIMIT 3) s;
 SQL
   )" && [[ "$answer" == "50,201,45" ]]; then
+    for old in "${released[@]}"; do
+      if [[ "$(psql -c "SELECT path IS NOT NULL FROM pg_extension_update_paths('brindle')
+                        WHERE source = '$old' AND target = (SELECT extversion FROM pg_extension
+                                                            WHERE extname = 'brindle')")" != "t" ]]; then
+        echo "FAIL  $image: no update path from $old"
+        failed=1
+      fi
+    done
     echo "ok    $image ($(psql -c 'SHOW server_version'))"
   else
     echo "FAIL  $image: $answer"
