@@ -20,38 +20,38 @@
 <text x="562.0" y="374" class="ax mid">0.95</text>
 <text x="728.0" y="374" class="ax mid">1.00</text>
 <text x="403" y="394" class="ax mid">recall@10 (1.0 = the exact answer)</text>
-<polyline points="148.1,99.3 335.2,120.4 441.1,135.5 553.6,162.1 612.7,182.7 666.5,213.5 690.3,234.4 710.2,264.9 717.8,286.2 723.6,316.1 725.6,339.8" fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round"/>
-<circle cx="148.1" cy="99.3" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 16</title></circle>
-<circle cx="335.2" cy="120.4" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 24</title></circle>
-<circle cx="441.1" cy="135.5" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 32</title></circle>
-<circle cx="553.6" cy="162.1" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 48</title></circle>
-<circle cx="612.7" cy="182.7" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 64</title></circle>
-<circle cx="666.5" cy="213.5" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 96</title></circle>
-<circle cx="690.3" cy="234.4" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 128</title></circle>
-<circle cx="710.2" cy="264.9" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 192</title></circle>
-<circle cx="717.8" cy="286.2" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 256</title></circle>
-<circle cx="723.6" cy="316.1" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 384</title></circle>
-<circle cx="725.6" cy="339.8" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 512</title></circle>
-<polyline points="159.0,85.4 344.6,106.0 450.0,121.6 562.0,148.1 617.8,169.9 668.0,199.7 691.2,221.7 710.6,252.1 717.8,273.7 722.8,303.0 724.5,329.6" fill="none" stroke="#b7791f" stroke-width="2" stroke-linejoin="round"/>
-<circle cx="159.0" cy="85.4" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 16</title></circle>
-<circle cx="344.6" cy="106.0" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 24</title></circle>
-<circle cx="450.0" cy="121.6" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 32</title></circle>
-<circle cx="562.0" cy="148.1" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 48</title></circle>
-<circle cx="617.8" cy="169.9" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 64</title></circle>
-<circle cx="668.0" cy="199.7" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 96</title></circle>
-<circle cx="691.2" cy="221.7" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 128</title></circle>
-<circle cx="710.6" cy="252.1" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 192</title></circle>
-<circle cx="717.8" cy="273.7" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 256</title></circle>
-<circle cx="722.8" cy="303.0" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 384</title></circle>
-<circle cx="724.5" cy="329.6" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 512</title></circle>
-<text x="144.1" y="123.3" class="ax">ef_search 16</text>
-<text x="604.7" y="198.7" class="ax ar">ef_search 64</text>
-<text x="709.8" y="302.2" class="ax ar">ef_search 256</text>
+<polyline points="148.1,101.4 335.2,124.6 441.1,139.4 553.6,165.3 612.7,184.9 666.5,214.4 690.3,236.5 710.2,269.2 717.8,288.4 723.6,315.6 725.6,337.6" fill="none" stroke="#2b6cb0" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="148.1" cy="101.4" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 16</title></circle>
+<circle cx="335.2" cy="124.6" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 24</title></circle>
+<circle cx="441.1" cy="139.4" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 32</title></circle>
+<circle cx="553.6" cy="165.3" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 48</title></circle>
+<circle cx="612.7" cy="184.9" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 64</title></circle>
+<circle cx="666.5" cy="214.4" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 96</title></circle>
+<circle cx="690.3" cy="236.5" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 128</title></circle>
+<circle cx="710.2" cy="269.2" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 192</title></circle>
+<circle cx="717.8" cy="288.4" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 256</title></circle>
+<circle cx="723.6" cy="315.6" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 384</title></circle>
+<circle cx="725.6" cy="337.6" r="4" fill="#2b6cb0" stroke="#ffffff" stroke-width="1.5"><title>brindle, ef_search 512</title></circle>
+<polyline points="159.0,89.6 344.6,113.8 450.0,130.0 562.0,155.4 617.8,175.3 668.0,204.5 691.2,227.3 710.6,258.9 717.8,278.8 722.8,305.3 724.5,329.8" fill="none" stroke="#b7791f" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="159.0" cy="89.6" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 16</title></circle>
+<circle cx="344.6" cy="113.8" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 24</title></circle>
+<circle cx="450.0" cy="130.0" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 32</title></circle>
+<circle cx="562.0" cy="155.4" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 48</title></circle>
+<circle cx="617.8" cy="175.3" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 64</title></circle>
+<circle cx="668.0" cy="204.5" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 96</title></circle>
+<circle cx="691.2" cy="227.3" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 128</title></circle>
+<circle cx="710.6" cy="258.9" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 192</title></circle>
+<circle cx="717.8" cy="278.8" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 256</title></circle>
+<circle cx="722.8" cy="305.3" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 384</title></circle>
+<circle cx="724.5" cy="329.8" r="4" fill="#b7791f" stroke="#ffffff" stroke-width="1.5"><title>pgvector, ef_search 512</title></circle>
+<text x="144.1" y="125.4" class="ax">ef_search 16</text>
+<text x="604.7" y="200.9" class="ax ar">ef_search 64</text>
+<text x="709.8" y="304.4" class="ax ar">ef_search 256</text>
 <line x1="64" y1="414" x2="86" y2="414" stroke="#2b6cb0" stroke-width="2"/>
 <circle cx="75" cy="414" r="4" fill="#2b6cb0"/>
 <text x="92" y="418" class="lg">Brindle</text>
 <line x1="184" y1="414" x2="206" y2="414" stroke="#b7791f" stroke-width="2"/>
 <circle cx="195" cy="414" r="4" fill="#b7791f"/>
 <text x="212" y="418" class="lg">pgvector</text>
-<!-- plotted brindle:16:0.8253:1798;brindle:24:0.8817:1418;brindle:32:0.9136:1196;brindle:48:0.9475:886;brindle:64:0.9653:703;brindle:96:0.9815:497;brindle:128:0.9887:393;brindle:192:0.9946:279;brindle:256:0.9969:219;brindle:384:0.9987:157;brindle:512:0.9993:120;pgvector:16:0.8286:2103;pgvector:24:0.8845:1667;pgvector:32:0.9163:1399;pgvector:48:0.9500:1038;pgvector:64:0.9668:812;pgvector:96:0.9819:581;pgvector:128:0.9889:453;pgvector:192:0.9948:322;pgvector:256:0.9969:252;pgvector:384:0.9984:182;pgvector:512:0.9990:135 -->
+<!-- plotted brindle:16:0.8253:1756;brindle:24:0.8817:1353;brindle:32:0.9136:1145;brindle:48:0.9475:855;brindle:64:0.9653:686;brindle:96:0.9815:492;brindle:128:0.9887:384;brindle:192:0.9946:266;brindle:256:0.9969:214;brindle:384:0.9987:158;brindle:512:0.9993:123;pgvector:16:0.8286:2004;pgvector:24:0.8845:1527;pgvector:32:0.9163:1273;pgvector:48:0.9500:956;pgvector:64:0.9668:764;pgvector:96:0.9819:550;pgvector:128:0.9889:425;pgvector:192:0.9948:298;pgvector:256:0.9969:238;pgvector:384:0.9984:177;pgvector:512:0.9990:134 -->
 </svg>

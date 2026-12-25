@@ -209,7 +209,7 @@ current code.
 
 On a public dataset the picture is the same. On [SIFT1M](http://corpus-texmex.irisa.fr),
 a million real image descriptors, recall is within half a point of pgvector's at
-every setting and Brindle takes 13–18% longer:
+every setting and Brindle takes 9–12% longer:
 
 ![recall against queries per second on SIFT1M](docs/assets/sift1m.svg)
 
