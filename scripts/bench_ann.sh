@@ -10,20 +10,23 @@
 #
 # Usage:
 #   scripts/bench_postgres.sh                                   # once
-#   BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh          # about an hour
+#   BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh          # about 35 minutes
 #
 # A full run redraws docs/assets/sift1m.svg from what it measured.
 #
 # Knobs (environment):
-#   QUERIES  how many of the 10 000 queries to run   (default 10000)
+#   QUERIES  how many of the 10 000 queries to measure recall over (default 10000)
+#   TIMED    how many of those to time, in each of three passes    (default 2000)
+#   JOBS     connections computing recall at once                  (default 4)
 #   ROWS     index only the first so many base vectors, to try the harness. The
 #            published neighbors do not apply to a subset, so the true ones are
 #            computed by brute force: keep QUERIES small  (default: all 1000000)
 #   K        neighbors requested per query, at most 100, which is how many the
 #            dataset's ground truth lists            (default 10)
 #   M, EFC   build parameters, given to both engines (default 16, 64)
-#   SHARED_BUFFERS  the server's shared_buffers      (default 4GB: both indexes
-#            and both tables, so neither engine reads from disk)
+#   SHARED_BUFFERS  the server's shared_buffers      (default 3GB: both indexes
+#            and both tables, so neither engine reads from disk). A build takes
+#            up to 2GB more; the whole run stays under 6GB.
 #   PG       Postgres major                          (default 17)
 #
 # This is unfiltered search, where Brindle does not claim an advantage. The
@@ -32,12 +35,14 @@
 set -euo pipefail
 
 QUERIES="${QUERIES:-10000}"
+TIMED="${TIMED:-2000}"
+JOBS="${JOBS:-4}"
 ROWS="${ROWS:-1000000}"
 K="${K:-10}"
 M="${M:-16}"
 EFC="${EFC:-64}"
 PG="${PG:-17}"
-SHARED_BUFFERS="${SHARED_BUFFERS:-4GB}"
+SHARED_BUFFERS="${SHARED_BUFFERS:-3GB}"
 
 url="ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz"
 sha256="92f1270c5e3a0cb46b89983e72b0511e4df065c31a9fa0276d8c9b1fca5bc81a"
@@ -104,7 +109,7 @@ SIFT1M, recall@$K against QPS
   postgres $("$bindir/postgres" --version | awk '{print $3}'), shared_buffers $SHARED_BUFFERS, assertions $assertions
   build    m = $M, ef_construction = $EFC on both sides
   rows     $ROWS x 128 dims
-  queries  $QUERIES, one connection
+  queries  $QUERIES for recall; 3 passes of $TIMED for speed, one connection
 INFO
 
 echo "==> loading"
@@ -129,10 +134,20 @@ FROM ann_query q;
 SQL
 fi
 
-echo "==> building and measuring"
+echo "==> building"
+run --dbname "$db" -v k="$K" -v m="$M" -v efc="$EFC" -f benches/sql/ann.sql
+
+# Recall is the same however busy the machine is, so this half can share it. The
+# widest beams go first, so the slowest calls do not end up alone at the end.
+echo "==> recall, $JOBS connections"
+run --dbname "$db" -XAtc "SELECT format('CALL recall_%s(%s)', engine, ef) FROM ann_points ORDER BY ef DESC" \
+  | xargs -P "$JOBS" -I{} "$bindir/psql" --host "$host" --port "$port" --dbname "$db" \
+      --no-psqlrc --quiet -v ON_ERROR_STOP=1 -c '{}'
+
+echo "==> speed, one connection"
 # Written by the server, so to a directory it can write to.
 chart_csv="$(mktemp -t brindle-ann-XXXXXX.csv)"
-run --dbname "$db" -v k="$K" -v m="$M" -v efc="$EFC" -v chart_csv="$chart_csv" -f benches/sql/ann.sql
+run --dbname "$db" -v timed="$TIMED" -v chart_csv="$chart_csv" -f benches/sql/ann_sweep.sql
 echo "    raw numbers: $chart_csv"
 # A trial on part of the data must not replace the published chart.
 if [[ "$ROWS" == 1000000 ]]; then
