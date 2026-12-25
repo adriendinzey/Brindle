@@ -8,6 +8,16 @@ versions may break).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-25
+
+Faster builds, inserts and filtered search, and packages that load on every
+PostgreSQL 16 and 17.
+
+**Upgrading from 0.1.0:** install the new package, then run
+`ALTER EXTENSION brindle UPDATE;` in each database that uses it and reconnect.
+Existing indexes keep working. `REINDEX` one that has filterable columns to give it
+the faster layout.
+
 ### Added
 
 - **A benchmark on a public dataset.** `scripts/bench_ann.sh` measures recall
