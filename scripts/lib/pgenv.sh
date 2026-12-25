@@ -103,6 +103,20 @@ pgenv_check_shared_buffers() {
   fi
 }
 
+# Start the server pgenv_load found, first dropping any shared_buffers this machine
+# cannot hold that an interrupted run left in its configuration.
+pgenv_start() {
+  local conf="$PGRX_HOME/data-$PG/postgresql.auto.conf" stored=""
+  if [[ -f "$conf" ]]; then
+    stored="$(sed -n "s/^shared_buffers[[:space:]]*=[[:space:]]*'\{0,1\}\([^']*\)'\{0,1\}[[:space:]]*$/\1/p" "$conf" | tail -1)"
+  fi
+  if ! pgenv_check_shared_buffers "$stored" 2>/dev/null; then
+    echo "==> removing shared_buffers = $stored, left in $conf" >&2
+    sed -i '/^shared_buffers[[:space:]]*=/d' "$conf"
+  fi
+  cargo pgrx start "pg$PG" >/dev/null
+}
+
 # Give the running server the shared_buffers a benchmark asked for, e.g. 1GB.
 #
 # The setting only changes at a restart, so restart only when the running value is

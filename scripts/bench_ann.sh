@@ -12,12 +12,13 @@
 #   scripts/bench_postgres.sh                                   # once
 #   BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh          # about 35 minutes
 #
-# A full run redraws docs/assets/sift1m.svg from what it measured.
+# A run at the default settings redraws docs/assets/sift1m.svg from what it measured.
 #
 # Knobs (environment):
 #   QUERIES  how many of the 10 000 queries to measure recall over (default 10000)
 #   TIMED    how many of those to time, in each of five passes     (default 500)
-#   REUSE    set to 1 to time again on what the last run built, about 3 minutes
+#   REUSE    set to 1 to time again on what the last run built, about 3 minutes.
+#            ROWS, QUERIES, K, M and EFC are then that run's
 #   JOBS     connections computing recall at once                  (default 4)
 #   ROWS     index only the first so many base vectors, to try the harness. The
 #            published neighbors do not apply to a subset, so the true ones are
@@ -89,7 +90,7 @@ pgenv_load "$repo_root" "$PG" "${BENCH_PGRX_HOME:-}"
 echo "==> installing the extension into pg$PG"
 cargo pgrx install --release --pg-config "$pg_config" >/dev/null
 echo "==> starting pg$PG (port $port)"
-cargo pgrx start "pg$PG" >/dev/null
+pgenv_start
 run() { "$bindir/psql" --host "$host" --port "$port" --no-psqlrc --quiet -v ON_ERROR_STOP=1 "$@"; }
 pgenv_shared_buffers "$SHARED_BUFFERS"
 
@@ -100,6 +101,11 @@ if [[ "$assertions" == "on" ]]; then
 fi
 
 db="brindle_ann"
+if [[ "${REUSE:-0}" == "1" ]]; then
+  IFS='|' read -r ROWS QUERIES K M EFC < <(
+    run --dbname "$db" -XAtc 'SELECT rows, queries, k, m, efc FROM ann_run'
+  ) || { echo "error: no finished build to reuse; run without REUSE first" >&2; exit 1; }
+fi
 
 cat <<INFO
 
@@ -145,6 +151,8 @@ SQL
   run --dbname "$db" -XAtc "SELECT format('CALL recall_%s(%s)', engine, ef) FROM ann_points ORDER BY ef DESC" \
     | xargs -P "$JOBS" -I{} "$bindir/psql" --host "$host" --port "$port" --dbname "$db" \
         --no-psqlrc --quiet -v ON_ERROR_STOP=1 -c '{}'
+  # Last, so that it marks a build REUSE can time again.
+  run --dbname "$db" -c "CREATE TABLE ann_run AS SELECT $ROWS AS rows, $QUERIES AS queries, $K AS k, $M AS m, $EFC AS efc"
 fi
 
 echo "==> speed, one connection"
@@ -152,8 +160,8 @@ echo "==> speed, one connection"
 chart_csv="$(mktemp -t brindle-ann-XXXXXX.csv)"
 run --dbname "$db" -v k="$K" -v timed="$TIMED" -v chart_csv="$chart_csv" -f benches/sql/ann_sweep.sql
 echo "    raw numbers: $chart_csv"
-# A trial on part of the data must not replace the published chart.
-if [[ "$ROWS" == 1000000 ]]; then
+# Only a run at the published settings may replace the published chart.
+if [[ "$ROWS $QUERIES $TIMED $K $M $EFC $assertions" == "1000000 10000 500 10 16 64 off" ]]; then
   python3 benches/ann/chart.py "$chart_csv" docs/assets/sift1m.svg "$K" \
     "SIFT1M, 1,000,000 x 128, m=$M, ef_construction=$EFC on both sides; each point is one ef_search, up to 512"
   echo "==> chart written to docs/assets/sift1m.svg"

@@ -197,8 +197,8 @@ and the caveats):
 | index size | **73 MB** | 79 MB |
 | build (single-threaded both sides) | 32.7 s | **22.1 s** |
 
-Brindle is about a fifth slower per query, or 30% if the statement is prepared and
-neither engine pays to plan it, and builds about 1.5× slower single-threaded; pgvector can also build in parallel, and Brindle cannot. Recall is
+Brindle is about a fifth slower per query and builds about 1.5× slower
+single-threaded; pgvector can also build in parallel, and Brindle cannot. Recall is
 level: pgvector's randomised build lands anywhere in that range, while Brindle's
 seeded one gives 0.966 every time.
 

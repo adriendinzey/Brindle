@@ -77,7 +77,7 @@ echo "==> installing the extension into pg$PG"
 cargo pgrx install --release --pg-config "$pg_config" >/dev/null
 
 echo "==> starting pg$PG (port $port)"
-cargo pgrx start "pg$PG" >/dev/null
+pgenv_start
 
 pgenv_shared_buffers "${SHARED_BUFFERS:-}"
 

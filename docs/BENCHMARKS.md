@@ -268,21 +268,12 @@ side, which makes a comparison partly a comparison of protocols.
 with the beam, so it is in the per-node work and not in a fixed cost. The obvious
 candidates are listed under the asymmetries below.
 
-**A prepared statement shows a wider gap.** Every latency on the generated fixtures,
-filtered ones included, counts planning the query, as a client that sends plain SQL
-pays it. That is the same
-0.1 to 0.2 ms for both engines, so it makes them look closer than their scans are.
-With the plan reused, the same queries on the same indexes, timed one after the
-other as a one-off:
-
-| `ef_search` | Brindle | pgvector | Brindle takes |
-|---|---|---|---|
-| 16 | 0.22 ms | **0.18 ms** | 27% longer |
-| 64 | 0.49 ms | **0.38 ms** | 29% longer |
-| 256 | 0.96 ms | **0.75 ms** | 29% longer |
-
-A repeat gave 24%, 31% and 30%. (Both engines ran slower in this session than in the
-table above; compare the ratios and not the milliseconds.)
+**How large the gap is depends on how it is measured.** The table times each engine
+in a run of its own. With the two taking turns query by query, as the
+[SIFT1M comparison](#on-a-public-dataset-sift1m) does, Brindle took 4–7% longer at
+16, 8–11% at 64 and 11–14% at 256, in three repeats on these same indexes. Whether
+the query is planned each time or its plan reused makes no difference to that:
+planning costs either engine 0.03 to 0.04 ms.
 
 **Build: about 1.5× slower**, single-threaded against single-threaded. pgvector
 builds in parallel by default and Brindle cannot, so what a user sees is 32.7 s
@@ -357,8 +348,6 @@ Recorded because a comparison whose asymmetries are hidden is worse than none.
   not just build speed, so it moves the recall column too. Brindle ignores the
   setting entirely and builds its graph in backend memory — a defect on
   Brindle's side, not an advantage.
-- **Planning.** Included in every latency here, the same for both engines; see
-  above for what that hides. The SIFT1M figures reuse the plan.
 - **Harness overhead.** The plpgsql timing loop has a floor of about 0.016 ms,
   measured separately (it is a property of the harness,
   not the index). That is roughly 4% of either engine's figure at `ef_search` 64. It cancels entirely from the paired search-cost table.
@@ -408,8 +397,9 @@ How it was measured:
   as near as the true tenth neighbour, not when its id is in the published list:
   SIFT's vectors hold small integers and tie often. That is the ann-benchmarks rule.
 - **Speed** is one connection running 500 of the queries, the engines taking turns
-  query by query, with plans reused. Each query is timed in five passes minutes
-  apart and counts at its median, because the machine was in light use at the time.
+  query by query, with plans reused. Each query is timed in five passes about
+  half a minute apart and counts at its median, because the machine was in light
+  use at the time.
   Queries per second is one second over the mean of those.
 - `shared_buffers` was 3 GB, enough for both indexes and both tables, and
   `maintenance_work_mem` 2 GB, which pgvector's build did not outgrow.

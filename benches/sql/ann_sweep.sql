@@ -4,8 +4,9 @@
 --
 -- Two things keep other work on the machine out of the result. The engines take
 -- turns query by query, so whatever slows one slows the other. And every query is
--- timed once in each of five passes over the whole sweep, minutes apart, and
--- counts at its median, so a burst of load that spoils a pass or two is dropped.
+-- timed once in each of five passes over the whole sweep, about half a minute
+-- apart, and counts at its median, so a burst of load that spoils one or two of
+-- them is dropped.
 
 \set ON_ERROR_STOP on
 
@@ -13,9 +14,8 @@ DROP TABLE IF EXISTS ann_times, ann_results;
 CREATE TABLE ann_times (engine text, ef int, pass int, query int, ms double precision);
 
 -- Generated so that each query's plan is made once and reused, as a prepared
--- statement's is. Planning takes 0.1 to 0.2 ms here, the same for both engines, and
--- would hide part of the difference between them. Two things are needed for the
--- reuse: the SQL written out in the body (EXECUTE plans every time), and k as a
+-- statement's is: this measures the scan and not the planner. Two things are needed
+-- for the reuse: the SQL written out in the body (EXECUTE plans every time), and k as a
 -- literal. With LIMIT a variable, Postgres costs the generic plan for a tenth of the
 -- table and never prefers it.
 SELECT format($make$
