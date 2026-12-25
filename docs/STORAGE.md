@@ -416,6 +416,12 @@ pub trait GraphStore {
     /// Distance from `query` to `node`'s vector.
     fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, Self::Error>;
 
+    /// `distance`, and whether `node` is deleted, if the store can tell from the
+    /// same read. The default says `None`, and the search asks `is_deleted` about
+    /// the nodes it keeps.
+    fn distance_and_tombstone(&self, query: &[f32], node: NodeRef)
+        -> Result<(f32, Option<bool>), Self::Error>;
+
     /// Copy `node`'s vector into `out`, for when it must outlive the page pin.
     fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), Self::Error>;
 
@@ -523,10 +529,11 @@ mentions a buffer, a page or a relation.
    nothing is cached across scans.
 2. `amrescan` runs the layered search against the paged `GraphStore`. Each hop
    is: read the neighbor chunk (one page), then for each neighbor read its
-   element tuple (one page) to compute a distance. A filtered search tests the
-   predicate before the distance, on the values beside the neighbor's address
-   where the index keeps them ([§ 14](#14-attributes-in-neighbor-lists-format-version-6))
-   and on the element tuple where it does not.
+   element tuple (one page) to compute a distance and see whether it is deleted,
+   both under one pin. A filtered search tests the predicate before the distance,
+   on the values beside the neighbor's address where the index keeps them
+   ([§ 14](#14-attributes-in-neighbor-lists-format-version-6)) and on the element
+   tuple where it does not.
 3. `amgettuple` returns the heap TID stored inline in the element tuple the
    search already visited.
 
@@ -724,7 +731,7 @@ locked.
 ### 8.2 Readers
 
 Scans take **no** heavyweight lock. They take a share content lock on one page,
-read what they need (a neighbor list, or a distance and a TID), and release it.
+read what they need (a neighbor list, or a distance and a tombstone), and release it.
 Every pointer they follow resolves (I3), and every list they read is internally
 consistent because it is written under an exclusive lock on the same page. What
 a reader may see is a *stale* graph — a node whose back-edges are still being

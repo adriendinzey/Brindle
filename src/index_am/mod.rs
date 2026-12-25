@@ -1296,6 +1296,7 @@ mod tests {
         let (hnsw, tids, _) = load_persisted("t_vac_idx");
         assert_eq!(hnsw.len(), 60, "tombstones keep their slot in the graph");
         assert_eq!(hnsw.live_len(), 57);
+        assert_eq!(hnsw.tombstones_seen_while_scoring(), 3);
         for row in 1..=3 {
             let hits = hnsw.search(&fixture_vector(row), 5, 128).expect("search");
             assert!(

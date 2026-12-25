@@ -8,6 +8,13 @@ versions may break).
 
 ## [Unreleased]
 
+### Changed
+
+- **Searches read each row once instead of twice.** The distance and the check for a
+  deleted row now come from the same page read. That is 7–16% fewer pages a query:
+  4–10% off the median filtered search and about 2% off an unfiltered one at the
+  default `ef_search`. Results are the same, and no index needs a rebuild.
+
 ## [0.2.1] - 2026-12-25
 
 Two fixes for wrong or missing results. If you use a cosine index, check whether you

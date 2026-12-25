@@ -73,6 +73,28 @@ instead of the graph. The one point below `k` — `ef_search = 1` — is a laten
 control that deliberately reports no recall, because a scan returning one row
 has recall@10 ≤ 0.100 by construction.
 
+### Since these runs
+
+A scan used to read each candidate's page once for its distance and again to see
+whether it was deleted. It now reads it once. The tables here were not remade for
+that, except the SIFT1M speeds. Its effect was measured on its own, by swapping the
+two builds of the library over the same indexes, twelve passes in alternating order,
+each query counting at its median:
+
+| Search, at `ef_search` 64 | pages read | p50 before | p50 after |
+|---|---|---|---|
+| SIFT1M, unfiltered | −11.5% | 1.58 ms | 1.54 ms (−2%) |
+| 100 000 rows, unfiltered | −16% | 0.81 ms | 0.80 ms (−2%) |
+| 100 000 rows, 1% filter, correlated | −12% | 5.80 ms | 5.52 ms (−5%) |
+| 100 000 rows, 10% filter, correlated | −13% | 3.49 ms | 3.36 ms (−4%) |
+| 100 000 rows, 1% filter, uncorrelated | −7% | 2.99 ms | 2.81 ms (−6%) |
+| 100 000 rows, 10% filter, uncorrelated | −12% | 0.81 ms | 0.73 ms (−10%) |
+
+Every query returned the same rows from both. pgvector, timed alongside on SIFT1M as
+a control, moved by 0.5% at that setting, so a difference of a percent or so is noise.
+The 100 000-row index in this comparison has two attribute columns even for the
+unfiltered row.
+
 ## Results
 
 ### Clustered fixture — the one worth comparing against later
@@ -370,12 +392,12 @@ BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh   # about 35 minutes, under 8
 
 | `ef_search` | Brindle recall@10 | pgvector recall@10 | Brindle QPS | pgvector QPS | Brindle p50 | pgvector p50 |
 |---|---|---|---|---|---|---|
-| 16 | 0.825 | 0.829 | 1,798 | **2,103** | 0.55 ms | **0.48 ms** |
-| 32 | 0.914 | 0.916 | 1,196 | **1,399** | 0.85 ms | **0.74 ms** |
-| 64 | 0.965 | 0.967 | 703 | **812** | 1.48 ms | **1.28 ms** |
-| 128 | 0.989 | 0.989 | 393 | **453** | 2.63 ms | **2.28 ms** |
-| 256 | 0.997 | 0.997 | 219 | **252** | 4.71 ms | **4.09 ms** |
-| 512 | 0.999 | 0.999 | 120 | **135** | 8.59 ms | **7.62 ms** |
+| 16 | 0.825 | 0.829 | 1,756 | **2,004** | 0.56 ms | **0.50 ms** |
+| 32 | 0.914 | 0.916 | 1,145 | **1,273** | 0.88 ms | **0.79 ms** |
+| 64 | 0.965 | 0.967 | 686 | **764** | 1.49 ms | **1.34 ms** |
+| 128 | 0.989 | 0.989 | 384 | **425** | 2.70 ms | **2.44 ms** |
+| 256 | 0.997 | 0.997 | 214 | **238** | 4.80 ms | **4.32 ms** |
+| 512 | 0.999 | 0.999 | 123 | **134** | 8.38 ms | **7.66 ms** |
 
 | | Brindle | pgvector |
 |---|---|---|
@@ -383,8 +405,8 @@ BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh   # about 35 minutes, under 8
 | build, two parallel workers | — | **223 s** |
 | index size | **726 MB** | 782 MB |
 
-**The same recall, about 15% slower.** At equal `ef_search` the two are within half
-a point of recall of each other everywhere, and Brindle's median latency is 13–18%
+**The same recall, about 11% slower.** At equal `ef_search` the two are within half
+a point of recall of each other everywhere, and Brindle's median latency is 9–12%
 higher at all eleven points measured. This is the job pgvector is built for, and
 Brindle's design does nothing extra for it. How much of the gap comes from that
 design is not known: pgvector is also compiled for this processor and Brindle is
@@ -393,6 +415,11 @@ here too).
 
 How it was measured:
 
+- **The speeds are newer than the rest of this file**: 0.2.1 plus the change that
+  reads each row once ([above](#since-these-runs)). The indexes, build times and
+  recall are from the first run, which put the latency gap at 13–18%. That change
+  explains only two or three points of the difference; both engines were also a
+  little slower in the later session, pgvector by more.
 - **Recall** is over all 10 000 queries. A returned row counts as right when it is
   as near as the true tenth neighbour, not when its id is in the published list:
   SIFT's vectors hold small integers and tie often. That is the ann-benchmarks rule.
@@ -653,8 +680,9 @@ and § 2(d).
 
 - **AVX2 distance kernels**, chosen at run time. pgvector has them by building for
   one machine. A prototype took about two thirds of the time of the current ones.
-- **The scan reads each candidate's page twice**, once for the distance and once to
-  see whether it is deleted. One read would do.
+- **Two smaller page re-reads in the scan.** It looks up the heap address of every
+  row it found before any is asked for, and reads a node again to learn where its
+  neighbor list is.
 - **A parallel build.** pgvector's default build uses three processes to Brindle's
   one, and finishes in under a third of the time.
 - **Smaller inline attributes.** Every value takes nine bytes beside every edge,
