@@ -916,10 +916,11 @@ debugging, and keeping or dropping it is the implementation's call.
 registered as partial, so PostgreSQL believes it covers every row in the table —
 and an unordered index scan that omits those rows returns fewer rows than a
 sequential scan of the same query. That is a wrong answer, not a recall trade.
-The blob format carries them in a third section beside the graph; this design
-must give them a home of its own (their own page chain is the obvious one, since
-nothing addresses them by node id). Where they live is the implementation's
-call; that they live somewhere is not.
+A zero vector under cosine is in the same position: it has no direction, so no
+distance to anything. The blob format carries such rows in a third section beside
+the graph; this design must give them a home of its own (their own page chain is
+the obvious one, since nothing addresses them by node id). Where they live is the
+implementation's call; that they live somewhere is not.
 
 **Where they live:** on element pages, as a third item kind (`3 = unrankable`)
 beside element tuples. Nothing addresses them, so they need no chain of their

@@ -28,7 +28,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::distance::{l2_distance, DistanceError};
 use crate::filter::{AttrValue, Predicate};
-use crate::vector::Metric;
+use crate::vector::{cmp_distance, is_nearer, Metric};
 
 /// Errors from index operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,8 +152,8 @@ impl Default for HnswParams {
     }
 }
 
-/// A scored candidate `(distance, node id)`. Ordered by distance then id (total
-/// order over `f32` via `total_cmp`) for deterministic tie-breaking.
+/// A scored candidate `(distance, node id)`. Ordered by distance, with `NaN`
+/// last, then by id for deterministic tie-breaking.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Cand {
     dist: f32,
@@ -163,9 +163,7 @@ struct Cand {
 impl Eq for Cand {}
 impl Ord for Cand {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.dist
-            .total_cmp(&other.dist)
-            .then(self.id.cmp(&other.id))
+        cmp_distance(self.dist, other.dist).then(self.id.cmp(&other.id))
     }
 }
 impl PartialOrd for Cand {
@@ -330,10 +328,13 @@ impl<'t> Beam<'t> {
         }
     }
 
-    /// Distance of the farthest result held, or infinity while none are held.
+    /// Distance of the farthest result held. `NaN`, which nothing is farther
+    /// than, while none are: infinity would not do, because a node with no
+    /// distance of its own is beyond even that, and a search that starts at one
+    /// would end there.
     #[inline]
     fn farthest(&self) -> f32 {
-        self.results.peek().map(|x| x.dist).unwrap_or(f32::INFINITY)
+        self.results.peek().map_or(f32::NAN, |x| x.dist)
     }
 
     /// Queue `cand` for expansion, recording it as a result only when
@@ -1461,7 +1462,7 @@ fn visit<S: GraphStore>(
     }
     let d = store.distance(query, node)?;
     beam.tr.cost.distances += 1;
-    if beam.results.len() < beam.ef || d < beam.farthest() {
+    if beam.results.len() < beam.ef || is_nearer(d, beam.farthest()) {
         let admissible = store_admissible(store, node, predicate, memo)?;
         beam.push(Cand { dist: d, id: node }, admissible);
         return Ok(true);
@@ -1638,8 +1639,12 @@ fn search_layer<S: GraphStore>(
         while let Some(Reverse(c)) = beam.frontier.pop() {
             // A filtered search admits only matching nodes, so a result set that
             // is not yet full means the budget is still unspent and its farthest
-            // entry is no cutoff. Unfiltered, the original rule stands.
-            if c.dist > beam.farthest() && (!filtered || beam.results.len() >= ef) {
+            // entry is no cutoff. Unfiltered, the original rule stands, except that
+            // a node with no distance is no reason to stop while there is room:
+            // what lies behind it may well have one.
+            if is_nearer(beam.farthest(), c.dist)
+                && (beam.results.len() >= ef || (!filtered && !c.dist.is_nan()))
+            {
                 break;
             }
             if filtered {
@@ -1730,7 +1735,7 @@ fn select_neighbors_heuristic<S: GraphStore>(
             store.load_vector(cand.id, base_buf)?;
             for &r in &selected {
                 let d = store.distance(base_buf, r)?;
-                if d < cand.dist {
+                if is_nearer(d, cand.dist) {
                     keep = false;
                     break;
                 }
@@ -3162,6 +3167,127 @@ mod tests {
         assert!(found.windows(2).all(|w| w[0].0 <= w[1].0));
         let distinct: HashSet<NodeRef> = found.iter().map(|&(_, id)| id).collect();
         assert_eq!(distinct.len(), found.len(), "a row was lost or repeated");
+    }
+
+    /// A cosine graph of `n` random vectors in which `is_zero` says which rows
+    /// are all zeros instead: rows with no direction, so no distance to anything.
+    fn cosine_graph(n: usize, dim: usize, is_zero: impl Fn(usize) -> bool) -> Hnsw {
+        let mut rng = 0x5EED_0064u64;
+        let mut h = Hnsw::new(HnswParams {
+            m: 16,
+            ef_construction: 64,
+            gamma: 1.0,
+            metric: Metric::Cosine,
+            seed: 7,
+        });
+        for i in 0..n {
+            // Drawn for a zero row too, so the other rows never move.
+            let v: Vec<f32> = (0..dim).map(|_| next_f64(&mut rng) as f32 - 0.5).collect();
+            h.insert_with_attrs(
+                if is_zero(i) { vec![0.0; dim] } else { v },
+                vec![AttrValue::Int((i % 5) as i64)],
+            )
+            .unwrap();
+        }
+        h
+    }
+
+    /// Mean recall@10 over 60 queries, asserting that nothing with a distance
+    /// is ever ranked behind something without one.
+    fn recall_with_nan_last(h: &Hnsw, predicate: &Predicate) -> f64 {
+        let (k, queries) = (10usize, 60usize);
+        let mut rng = 0x0DD_BA11u64;
+        let mut hits = 0usize;
+        for _ in 0..queries {
+            let q: Vec<f32> = (0..h.dim())
+                .map(|_| next_f64(&mut rng) as f32 - 0.5)
+                .collect();
+            let exact: HashSet<usize> = h
+                .brute_force(&q, h.len())
+                .unwrap()
+                .into_iter()
+                .map(|(_, id)| id)
+                .filter(|&id| predicate.matches(h.attrs(id)))
+                .take(k)
+                .collect();
+            let got = h.search_filtered(&q, k, 64, predicate).unwrap();
+            assert!(
+                got.windows(2).all(|w| w[1].0.is_nan() || w[0].0 <= w[1].0),
+                "results out of order: {got:?}"
+            );
+            hits += got.iter().filter(|(_, id)| exact.contains(id)).count();
+        }
+        hits as f64 / (queries * k) as f64
+    }
+
+    /// Zero vectors are what a failed embedding call leaves behind, so a table
+    /// has a few sooner or later. The index keeps them out of its graph, but one
+    /// built before it did has them in, and they must cost the other rows little.
+    #[test]
+    fn zero_vectors_do_not_lower_cosine_recall() {
+        type IsZero = fn(usize) -> bool;
+        let (n, dim) = (2000usize, 16usize);
+        let one_bucket = Predicate::And(vec![Atom::Eq {
+            col: 0,
+            value: AttrValue::Int(3),
+        }]);
+        for predicate in [Predicate::All, one_bucket] {
+            let clean = recall_with_nan_last(&cosine_graph(n, dim, |_| false), &predicate);
+            let cases: [(&str, IsZero); 3] = [
+                ("1% of rows", |i| i % 100 == 50),
+                ("half the rows", |i| i % 2 == 1),
+                ("the first row, where searches start", |i| i == 0),
+            ];
+            for (what, is_zero) in cases {
+                let recall = recall_with_nan_last(&cosine_graph(n, dim, is_zero), &predicate);
+                assert!(
+                    recall >= clean - 0.01,
+                    "{what} zero, {predicate:?}: recall@10 {recall:.3}, {clean:.3} without"
+                );
+            }
+        }
+    }
+
+    /// A deleted entry point still routes. With no distance of its own it must
+    /// not look farther than the results nobody holds yet, or the search ends
+    /// before its first step.
+    #[test]
+    fn search_starts_from_a_deleted_zero_vector() {
+        let mut h = cosine_graph(500, 16, |_| false);
+        let (entry, _) = GraphStore::entry(&h).unwrap();
+        h = cosine_graph(500, 16, |i| i == entry as usize);
+        assert_eq!(GraphStore::entry(&h).unwrap().0, entry);
+        h.delete(entry as usize).unwrap();
+        let recall = recall_with_nan_last(&h, &Predicate::All);
+        assert!(recall >= 0.95, "recall@10 {recall:.3}");
+    }
+
+    /// Deleted zero vectors take no place among the results but still have to be
+    /// walked through, even once something with a distance has been found. Wired
+    /// by hand so that one row's only way to the others is through them.
+    #[test]
+    fn search_continues_through_deleted_zero_vectors() {
+        let mut h = cosine_graph(12, 4, |i| i == 1 || i == 2);
+        h.set_neighbors(0, 0, &[1]);
+        h.set_neighbors(1, 0, &[0, 2]);
+        h.set_neighbors(2, 0, &[1, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        h.entry_point = Some(0);
+        h.max_layer = 0;
+        h.delete(1).unwrap();
+        h.delete(2).unwrap();
+        let found = h.search(&[0.3, -0.1, 0.2, 0.4], 10, 10).unwrap();
+        assert_eq!(found.len(), 10, "found only {found:?}");
+    }
+
+    #[test]
+    fn a_zero_query_and_an_all_zero_graph_still_answer() {
+        let h = cosine_graph(300, 16, |i| i % 10 == 0);
+        let got = h.search(&[0.0; 16], 10, 64).unwrap();
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|(d, _)| d.is_nan()));
+
+        let h = cosine_graph(300, 16, |_| true);
+        assert_eq!(h.search(&[1.0; 16], 10, 64).unwrap().len(), 10);
     }
 
     #[test]

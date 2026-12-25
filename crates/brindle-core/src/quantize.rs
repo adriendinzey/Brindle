@@ -26,7 +26,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 use std::fmt;
 
 use crate::distance::DistanceError;
-use crate::vector::Metric;
+use crate::vector::{cmp_distance, Metric};
 
 /// Errors from fitting, encoding, or searching quantized vectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -825,11 +825,7 @@ struct Scored {
 
 impl Ord for Scored {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.dist
-            .is_nan()
-            .cmp(&other.dist.is_nan())
-            .then(self.dist.total_cmp(&other.dist))
-            .then(self.id.cmp(&other.id))
+        cmp_distance(self.dist, other.dist).then(self.id.cmp(&other.id))
     }
 }
 
