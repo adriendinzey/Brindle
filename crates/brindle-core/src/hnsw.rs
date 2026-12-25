@@ -511,6 +511,21 @@ pub trait GraphStore {
     /// Distance from `query` to `node`'s vector, in the metric's internal form.
     fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, Self::Error>;
 
+    /// [`GraphStore::distance`], and whether `node` is deleted if reading its
+    /// vector showed that too.
+    ///
+    /// For a store that keeps the two together, so that the search need not read
+    /// the node again to learn whether it may be returned. One that keeps them
+    /// apart leaves the second `None`, as this default does, and the search asks
+    /// [`GraphStore::is_deleted`] about each node near enough to keep.
+    fn distance_and_tombstone(
+        &self,
+        query: &[f32],
+        node: NodeRef,
+    ) -> Result<(f32, Option<bool>), Self::Error> {
+        Ok((self.distance(query, node)?, None))
+    }
+
     /// Copy `node`'s vector into `out`, for when it must outlive a page pin — the
     /// neighbor-selection heuristic compares candidates to each other, so it
     /// needs one node's vector held while distances to others are computed.
@@ -1435,15 +1450,21 @@ fn store_node_matches<S: GraphStore>(
 }
 
 /// Whether `node` may be *returned*: live, and satisfying the predicate. Routing
-/// through it is a separate, laxer question.
+/// through it is a separate, laxer question. `deleted` is its tombstone, if
+/// [`GraphStore::distance_and_tombstone`] gave one.
 #[inline]
 fn store_admissible<S: GraphStore>(
     store: &S,
     node: NodeRef,
+    deleted: Option<bool>,
     predicate: Option<&Predicate>,
     memo: &mut PredicateMemo,
 ) -> Result<bool, S::Error> {
-    Ok(!store.is_deleted(node)? && store_node_matches(store, node, predicate, memo)?)
+    let deleted = match deleted {
+        Some(deleted) => deleted,
+        None => store.is_deleted(node)?,
+    };
+    Ok(!deleted && store_node_matches(store, node, predicate, memo)?)
 }
 
 /// Score `node` and fold it into `beam`, unless it was already considered or is
@@ -1460,10 +1481,10 @@ fn visit<S: GraphStore>(
     if !beam.visited.insert(node) {
         return Ok(false);
     }
-    let d = store.distance(query, node)?;
+    let (d, deleted) = store.distance_and_tombstone(query, node)?;
     beam.tr.cost.distances += 1;
     if beam.results.len() < beam.ef || is_nearer(d, beam.farthest()) {
-        let admissible = store_admissible(store, node, predicate, memo)?;
+        let admissible = store_admissible(store, node, deleted, predicate, memo)?;
         beam.push(Cand { dist: d, id: node }, admissible);
         return Ok(true);
     }
@@ -1626,11 +1647,12 @@ fn search_layer<S: GraphStore>(
 
     for &ep in entry_points {
         if beam.visited.insert(ep) {
-            let d = store.distance(query, ep)?;
+            let (d, deleted) = store.distance_and_tombstone(query, ep)?;
             beam.tr.cost.distances += 1;
             // A seed routes even when tombstoned or non-matching: it may be the
             // only way into the region that does match.
-            let admissible = store_admissible(store, ep, predicate, &mut scratch.verdicts)?;
+            let admissible =
+                store_admissible(store, ep, deleted, predicate, &mut scratch.verdicts)?;
             beam.push(Cand { dist: d, id: ep }, admissible);
         }
     }
@@ -4420,12 +4442,15 @@ mod tests {
 
     // ---- what the filtered path reads from storage ------------------------
 
-    /// Counts what a search asks its store for: attribute rows per node, and
-    /// neighbor lists per node and layer. The in-memory graph makes a repeat
-    /// cheap enough that nothing else would notice one; a paged store pays a
-    /// buffer pin and lock for each.
+    /// Counts what a search asks its store for: attribute rows per node,
+    /// neighbor lists per node and layer, and tombstones on their own. The
+    /// in-memory graph makes a repeat cheap enough that nothing else would notice
+    /// one; a paged store pays a buffer pin and lock for each.
     struct ReadCountingStore<'a> {
         inner: &'a Hnsw,
+        /// Whether a tombstone comes with a distance, as it does from a page.
+        together: bool,
+        tombstones: std::cell::Cell<usize>,
         rows: std::cell::RefCell<HashMap<NodeRef, usize>>,
         lists: std::cell::RefCell<HashMap<(NodeRef, usize), usize>>,
     }
@@ -4434,6 +4459,8 @@ mod tests {
         fn new(inner: &'a Hnsw) -> Self {
             Self {
                 inner,
+                together: false,
+                tombstones: std::cell::Cell::new(0),
                 rows: std::cell::RefCell::new(HashMap::new()),
                 lists: std::cell::RefCell::new(HashMap::new()),
             }
@@ -4460,6 +4487,7 @@ mod tests {
             GraphStore::entry(self.inner)
         }
         fn is_deleted(&self, node: NodeRef) -> Result<bool, HnswError> {
+            self.tombstones.set(self.tombstones.get() + 1);
             GraphStore::is_deleted(self.inner, node)
         }
         fn neighbors(
@@ -4473,6 +4501,14 @@ mod tests {
         }
         fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, HnswError> {
             GraphStore::distance(self.inner, query, node)
+        }
+        fn distance_and_tombstone(
+            &self,
+            query: &[f32],
+            node: NodeRef,
+        ) -> Result<(f32, Option<bool>), HnswError> {
+            let deleted = self.together.then(|| self.inner.deleted[node as usize]);
+            Ok((self.distance(query, node)?, deleted))
         }
         fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), HnswError> {
             GraphStore::load_vector(self.inner, node, out)
@@ -4600,6 +4636,33 @@ mod tests {
                 before > 500,
                 "the comparison needs a search that reads rows"
             );
+        }
+    }
+
+    #[test]
+    fn a_tombstone_that_comes_with_a_distance_is_not_read_again() {
+        let (mut h, mut rng) = build_labeled(3000, 16, 1.0);
+        for id in (0..h.len()).step_by(7) {
+            h.delete(id).unwrap();
+        }
+        // The entry point is scored apart from the rest, so have it deleted too.
+        let (entry, _) = GraphStore::entry(&h).unwrap();
+        let _ = h.delete(entry as usize);
+        assert!(h.deleted[entry as usize]);
+        for pred in [Predicate::All, selectivity(50), selectivity(5)] {
+            for _ in 0..10 {
+                let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+                let apart = ReadCountingStore::new(&h);
+                let mut together = ReadCountingStore::new(&h);
+                together.together = true;
+                let (expected, cost) = search_generic(&apart, &q, 10, 64, Some(&pred)).unwrap();
+                let (got, _) = search_generic(&together, &q, 10, 64, Some(&pred)).unwrap();
+                assert_eq!(got, expected, "{pred:?}: same nodes, same order");
+                assert_eq!(together.tombstones.get(), 0, "{pred:?}: read on their own");
+                assert!(got.iter().all(|&(_, id)| !h.deleted[id as usize]));
+                // Kept apart, they are read only for the nodes near enough to keep.
+                assert!((1..cost.distances).contains(&apart.tombstones.get()));
+            }
         }
     }
 

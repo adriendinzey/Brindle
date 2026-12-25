@@ -1217,6 +1217,18 @@ impl GraphStore for PagedStore {
         self.with_vector(node, |v, _| Ok(metric.distance(query, v)?))
     }
 
+    /// One page read for both: the tombstone is in the element's header.
+    fn distance_and_tombstone(
+        &self,
+        query: &[f32],
+        node: NodeRef,
+    ) -> Result<(f32, Option<bool>), StoreError> {
+        let metric = self.meta.metric;
+        self.with_vector(node, |v, deleted| {
+            Ok((metric.distance(query, v)?, Some(deleted)))
+        })
+    }
+
     fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), StoreError> {
         self.with_vector(node, |v, _| {
             out.clear();
@@ -1821,6 +1833,22 @@ pub(crate) mod inspect {
                 }
             }
             compared
+        }
+
+        /// How many nodes the read that scores a node finds tombstoned, after
+        /// checking each against the reads that ask for one thing at a time.
+        pub(crate) fn tombstones_seen_while_scoring(&self) -> usize {
+            // SAFETY: `self.relation` is open for as long as `self` lives.
+            let store = unsafe { PagedStore::open(self.relation.as_ptr()) }.expect("open store");
+            let query = vec![0.5; self.dim()];
+            let deleted = |&&node: &&NodeRef| {
+                let (dist, deleted) = store.distance_and_tombstone(&query, node).expect("score");
+                assert_eq!(dist, store.distance(&query, node).expect("distance"));
+                let deleted = deleted.expect("the tombstone is on the page just read");
+                assert_eq!(deleted, store.is_deleted(node).expect("tombstone"));
+                deleted
+            };
+            self.ids.keys().filter(deleted).count()
         }
 
         /// Total edges stored across every node's neighbor lists.
