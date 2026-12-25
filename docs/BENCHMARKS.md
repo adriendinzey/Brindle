@@ -268,6 +268,22 @@ side, which makes a comparison partly a comparison of protocols.
 with the beam, so it is in the per-node work and not in a fixed cost. The obvious
 candidates are listed under the asymmetries below.
 
+**A prepared statement shows a wider gap.** Every latency on the generated fixtures,
+filtered ones included, counts planning the query, as a client that sends plain SQL
+pays it. That is the same
+0.1 to 0.2 ms for both engines, so it makes them look closer than their scans are.
+With the plan reused, the same queries on the same indexes, timed one after the
+other as a one-off:
+
+| `ef_search` | Brindle | pgvector | Brindle takes |
+|---|---|---|---|
+| 16 | 0.22 ms | **0.18 ms** | 27% longer |
+| 64 | 0.49 ms | **0.38 ms** | 29% longer |
+| 256 | 0.96 ms | **0.75 ms** | 29% longer |
+
+A repeat gave 24%, 31% and 30%. (Both engines ran slower in this session than in the
+table above; compare the ratios and not the milliseconds.)
+
 **Build: about 1.5× slower**, single-threaded against single-threaded. pgvector
 builds in parallel by default and Brindle cannot, so what a user sees is 32.7 s
 against 9.7 s. (The serial setting was verified to take effect rather than
@@ -341,6 +357,8 @@ Recorded because a comparison whose asymmetries are hidden is worse than none.
   not just build speed, so it moves the recall column too. Brindle ignores the
   setting entirely and builds its graph in backend memory — a defect on
   Brindle's side, not an advantage.
+- **Planning.** Included in every latency here, the same for both engines; see
+  above for what that hides. The SIFT1M figures reuse the plan.
 - **Harness overhead.** The plpgsql timing loop has a floor of about 0.016 ms,
   measured separately (it is a property of the harness,
   not the index). That is roughly 4% of either engine's figure at `ef_search` 64. It cancels entirely from the paired search-cost table.
@@ -356,38 +374,45 @@ descriptors, 10 000 queries, and each query's exact neighbours as its authors
 published them.
 
 ```bash
-BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh   # about an hour
+BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh   # about 35 minutes, under 8 GB
 ```
 
 ![recall against queries per second on SIFT1M](assets/sift1m.svg)
 
 | `ef_search` | Brindle recall@10 | pgvector recall@10 | Brindle QPS | pgvector QPS | Brindle p50 | pgvector p50 |
 |---|---|---|---|---|---|---|
-| 16 | 0.825 | 0.829 | 1,708 | **1,841** | 0.57 ms | **0.53 ms** |
-| 32 | 0.914 | 0.917 | 1,072 | **1,229** | 0.90 ms | **0.81 ms** |
-| 64 | 0.965 | 0.967 | 665 | **719** | 1.49 ms | **1.35 ms** |
-| 128 | 0.989 | 0.989 | 377 | **411** | 2.58 ms | **2.35 ms** |
-| 256 | 0.997 | 0.997 | 212 | **238** | 4.60 ms | **4.16 ms** |
-| 512 | 0.999 | 0.999 | 120 | **130** | 8.15 ms | **7.40 ms** |
+| 16 | 0.825 | 0.829 | 1,798 | **2,103** | 0.55 ms | **0.48 ms** |
+| 32 | 0.914 | 0.916 | 1,196 | **1,399** | 0.85 ms | **0.74 ms** |
+| 64 | 0.965 | 0.967 | 703 | **812** | 1.48 ms | **1.28 ms** |
+| 128 | 0.989 | 0.989 | 393 | **453** | 2.63 ms | **2.28 ms** |
+| 256 | 0.997 | 0.997 | 219 | **252** | 4.71 ms | **4.09 ms** |
+| 512 | 0.999 | 0.999 | 120 | **135** | 8.59 ms | **7.62 ms** |
 
 | | Brindle | pgvector |
 |---|---|---|
-| build, single-threaded | 656 s | **530 s** |
-| build, parallel (as shipped) | — | **205 s** |
+| build, single-threaded | 658 s | **531 s** |
+| build, two parallel workers | — | **223 s** |
 | index size | **726 MB** | 782 MB |
 
-**The same recall, a tenth slower.** At equal `ef_search` the two are within half a
-point of recall of each other everywhere, and Brindle's median latency is 8–12%
-higher at every one of the eleven points measured. This is the job pgvector is
-built for and Brindle's design does nothing extra for. What it shows is that
-building for filters did not cost much here.
+**The same recall, about 15% slower.** At equal `ef_search` the two are within half
+a point of recall of each other everywhere, and Brindle's median latency is 13–18%
+higher at all eleven points measured. This is the job pgvector is built for, and
+Brindle's design does nothing extra for it. How much of the gap comes from that
+design is not known: pgvector is also compiled for this processor and Brindle is
+not ([the asymmetries](#ways-this-comparison-is-still-not-apples-to-apples) apply
+here too).
 
-Recall counts a returned row as right when it is as near as the true tenth
-neighbour, not when its id is in the published list: SIFT's vectors hold small
-integers and tie often. That is the ann-benchmarks rule. Queries per second is one
-connection running every query in turn, and each figure is the median of three
-passes. It is the noisier of the two speed columns: at `ef_search` 48 pgvector's
-passes ranged from 786 to 934, which is the dent in its line on the chart. `shared_buffers` was 4 GB, enough for both indexes and both tables.
+How it was measured:
+
+- **Recall** is over all 10 000 queries. A returned row counts as right when it is
+  as near as the true tenth neighbour, not when its id is in the published list:
+  SIFT's vectors hold small integers and tie often. That is the ann-benchmarks rule.
+- **Speed** is one connection running 500 of the queries, the engines taking turns
+  query by query, with plans reused. Each query is timed in five passes minutes
+  apart and counts at its median, because the machine was in light use at the time.
+  Queries per second is one second over the mean of those.
+- `shared_buffers` was 3 GB, enough for both indexes and both tables, and
+  `maintenance_work_mem` 2 GB, which pgvector's build did not outgrow.
 
 Not measured: more than one connection, other build parameters, and Brindle's
 quantized codes, which the index does not use yet.

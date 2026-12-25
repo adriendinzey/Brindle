@@ -197,21 +197,21 @@ and the caveats):
 | index size | **73 MB** | 79 MB |
 | build (single-threaded both sides) | 32.7 s | **22.1 s** |
 
-Brindle is about a fifth slower per query and builds about 1.5× slower
-single-threaded; pgvector can also build in parallel, and Brindle cannot. Recall is
+Brindle is about a fifth slower per query, or 30% if the statement is prepared and
+neither engine pays to plan it, and builds about 1.5× slower single-threaded; pgvector can also build in parallel, and Brindle cannot. Recall is
 level: pgvector's randomised build lands anywhere in that range, while Brindle's
 seeded one gives 0.966 every time.
-
-The same holds on a public dataset. On [SIFT1M](http://corpus-texmex.irisa.fr), a
-million real image descriptors, recall is the same to within half a point at every
-setting and Brindle is about a tenth slower:
-
-![recall against queries per second on SIFT1M](docs/assets/sift1m.svg)
 
 The figures published with 0.1.0 were measured on a Postgres with assertions
 compiled in, which hid part of that gap;
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) explains, and compares 0.1.0 with the
 current code.
+
+On a public dataset the picture is the same. On [SIFT1M](http://corpus-texmex.irisa.fr),
+a million real image descriptors, recall is within half a point of pgvector's at
+every setting and Brindle takes 13–18% longer:
+
+![recall against queries per second on SIFT1M](docs/assets/sift1m.svg)
 
 ### What works
 

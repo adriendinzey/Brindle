@@ -16,7 +16,8 @@
 #
 # Knobs (environment):
 #   QUERIES  how many of the 10 000 queries to measure recall over (default 10000)
-#   TIMED    how many of those to time, in each of three passes    (default 2000)
+#   TIMED    how many of those to time, in each of five passes     (default 500)
+#   REUSE    set to 1 to time again on what the last run built, about 3 minutes
 #   JOBS     connections computing recall at once                  (default 4)
 #   ROWS     index only the first so many base vectors, to try the harness. The
 #            published neighbors do not apply to a subset, so the true ones are
@@ -35,7 +36,7 @@
 set -euo pipefail
 
 QUERIES="${QUERIES:-10000}"
-TIMED="${TIMED:-2000}"
+TIMED="${TIMED:-500}"
 JOBS="${JOBS:-4}"
 ROWS="${ROWS:-1000000}"
 K="${K:-10}"
@@ -99,8 +100,6 @@ if [[ "$assertions" == "on" ]]; then
 fi
 
 db="brindle_ann"
-"$bindir/dropdb" --host "$host" --port "$port" --if-exists "$db" >/dev/null 2>&1 || true
-"$bindir/createdb" --host "$host" --port "$port" "$db"
 
 cat <<INFO
 
@@ -109,45 +108,49 @@ SIFT1M, recall@$K against QPS
   postgres $("$bindir/postgres" --version | awk '{print $3}'), shared_buffers $SHARED_BUFFERS, assertions $assertions
   build    m = $M, ef_construction = $EFC on both sides
   rows     $ROWS x 128 dims
-  queries  $QUERIES for recall; 3 passes of $TIMED for speed, one connection
+  queries  $QUERIES for recall; 5 passes of $TIMED for speed, one connection
 INFO
 
-echo "==> loading"
-run --dbname "$db" <<'SQL'
+if [[ "${REUSE:-0}" != "1" ]]; then
+  "$bindir/dropdb" --host "$host" --port "$port" --if-exists "$db" >/dev/null 2>&1 || true
+  "$bindir/createdb" --host "$host" --port "$port" "$db"
+  echo "==> loading"
+  run --dbname "$db" <<'SQL'
 CREATE EXTENSION brindle;
 CREATE EXTENSION vector;
 CREATE TABLE ann_base (id int, embedding brindle_vector);
 CREATE TABLE ann_query (id int, embedding brindle_vector);
 CREATE TABLE ann_truth (id int PRIMARY KEY, ids int[]);
 SQL
-fv() { python3 benches/ann/fvecs.py "$@"; }
-fv vectors "$cache/sift/sift_base.fvecs" "$ROWS" | run --dbname "$db" -c 'COPY ann_base FROM STDIN'
-fv vectors "$cache/sift/sift_query.fvecs" "$QUERIES" | run --dbname "$db" -c 'COPY ann_query FROM STDIN'
-if [[ "$ROWS" == 1000000 ]]; then
-  fv truth "$cache/sift/sift_groundtruth.ivecs" "$QUERIES" | run --dbname "$db" -c 'COPY ann_truth FROM STDIN'
-else
-  run --dbname "$db" -v k="$K" <<'SQL'
+  fv() { python3 benches/ann/fvecs.py "$@"; }
+  fv vectors "$cache/sift/sift_base.fvecs" "$ROWS" | run --dbname "$db" -c 'COPY ann_base FROM STDIN'
+  fv vectors "$cache/sift/sift_query.fvecs" "$QUERIES" | run --dbname "$db" -c 'COPY ann_query FROM STDIN'
+  if [[ "$ROWS" == 1000000 ]]; then
+    fv truth "$cache/sift/sift_groundtruth.ivecs" "$QUERIES" | run --dbname "$db" -c 'COPY ann_truth FROM STDIN'
+  else
+    run --dbname "$db" -v k="$K" <<'SQL'
 INSERT INTO ann_truth
 SELECT q.id, ARRAY(SELECT b.id FROM ann_base b
                    ORDER BY brindle_vector_l2_distance(b.embedding, q.embedding) LIMIT :k)
 FROM ann_query q;
 SQL
+  fi
+
+  echo "==> building"
+  run --dbname "$db" -v k="$K" -v m="$M" -v efc="$EFC" -f benches/sql/ann.sql
+
+  # Recall is the same however busy the machine is, so this half can share it. The
+  # widest beams go first, so the slowest calls do not end up alone at the end.
+  echo "==> recall, $JOBS connections"
+  run --dbname "$db" -XAtc "SELECT format('CALL recall_%s(%s)', engine, ef) FROM ann_points ORDER BY ef DESC" \
+    | xargs -P "$JOBS" -I{} "$bindir/psql" --host "$host" --port "$port" --dbname "$db" \
+        --no-psqlrc --quiet -v ON_ERROR_STOP=1 -c '{}'
 fi
-
-echo "==> building"
-run --dbname "$db" -v k="$K" -v m="$M" -v efc="$EFC" -f benches/sql/ann.sql
-
-# Recall is the same however busy the machine is, so this half can share it. The
-# widest beams go first, so the slowest calls do not end up alone at the end.
-echo "==> recall, $JOBS connections"
-run --dbname "$db" -XAtc "SELECT format('CALL recall_%s(%s)', engine, ef) FROM ann_points ORDER BY ef DESC" \
-  | xargs -P "$JOBS" -I{} "$bindir/psql" --host "$host" --port "$port" --dbname "$db" \
-      --no-psqlrc --quiet -v ON_ERROR_STOP=1 -c '{}'
 
 echo "==> speed, one connection"
 # Written by the server, so to a directory it can write to.
 chart_csv="$(mktemp -t brindle-ann-XXXXXX.csv)"
-run --dbname "$db" -v timed="$TIMED" -v chart_csv="$chart_csv" -f benches/sql/ann_sweep.sql
+run --dbname "$db" -v k="$K" -v timed="$TIMED" -v chart_csv="$chart_csv" -f benches/sql/ann_sweep.sql
 echo "    raw numbers: $chart_csv"
 # A trial on part of the data must not replace the published chart.
 if [[ "$ROWS" == 1000000 ]]; then

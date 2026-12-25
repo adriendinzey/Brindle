@@ -22,10 +22,6 @@ VACUUM ANALYZE ann_pgv;
 
 CREATE TABLE ann_builds (engine text, seconds double precision, bytes bigint);
 CREATE TABLE ann_recall (engine text, ef int, recall double precision);
-CREATE TABLE ann_passes (
-    engine text, ef int, qps double precision,
-    p50_ms double precision, p95_ms double precision
-);
 
 -- pgvector gets room to build in memory, as in the other comparisons here; it
 -- falls back to a slower and worse build otherwise, and says so. Brindle ignores
@@ -72,15 +68,8 @@ ALTER TABLE ann_base ADD PRIMARY KEY (id);
 ALTER TABLE ann_query ADD PRIMARY KEY (id);
 ALTER TABLE ann_pgv_query ADD PRIMARY KEY (id);
 
--- Two procedures per engine: recall_* runs every query and counts hits,
--- measure_* times the first so many.
---
--- They are generated so that each query's plan is made once and reused, as a
--- prepared statement's is. Planning takes 0.1 to 0.2 ms here, the same for both
--- engines, and would hide part of the difference between them. Two things are
--- needed for the reuse: the SQL written out in the body (EXECUTE plans every
--- time), and k as a literal. With LIMIT a variable, Postgres costs the generic plan
--- for a tenth of the table and never prefers it.
+-- prepare_* sets ef_search and checks that the index answers; recall_* runs every
+-- query and counts hits. Generated, so that k is a literal: see ann_sweep.sql.
 DO $do$
 DECLARE e record;
 BEGIN
@@ -134,29 +123,6 @@ BEGIN
         n := n + 1;
     END LOOP;
     INSERT INTO ann_recall VALUES ('%1$s', ef, hits::float8 / (n * %4$s));
-END $body$
-        $make$, e.column1, e.column2, e.column3, current_setting('bench.k')::int);
-
-        EXECUTE format($make$
-CREATE PROCEDURE measure_%1$s(ef int, queries int) LANGUAGE plpgsql AS $body$
-DECLARE
-    q record;
-    found int[];
-    started timestamptz;
-    ms double precision[] := '{}';
-BEGIN
-    CALL prepare_%1$s(ef);
-    FOR q IN SELECT embedding FROM %3$I ORDER BY id LIMIT queries LOOP
-        started := clock_timestamp();
-        SELECT array_agg(s.id) INTO found
-        FROM (SELECT id FROM %2$I ORDER BY embedding <-> q.embedding LIMIT %4$s) s;
-        ms := ms || (extract(epoch FROM clock_timestamp() - started) * 1000)::float8;
-    END LOOP;
-    INSERT INTO ann_passes
-    SELECT '%1$s', ef, 1000 * count(*) / sum(t),
-           percentile_cont(0.5) WITHIN GROUP (ORDER BY t),
-           percentile_cont(0.95) WITHIN GROUP (ORDER BY t)
-    FROM unnest(ms) t;
 END $body$
         $make$, e.column1, e.column2, e.column3, current_setting('bench.k')::int);
     END LOOP;
