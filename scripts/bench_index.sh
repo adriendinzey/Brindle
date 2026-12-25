@@ -70,6 +70,7 @@ case "${SHAPE:-uniform}" in
   *) echo "error: SHAPE must be 'uniform' or 'clustered', got '$SHAPE'" >&2; exit 1 ;;
 esac
 
+pgenv_check_shared_buffers "${SHARED_BUFFERS:-}"
 pgenv_load "$repo_root" "$PG" "${BENCH_PGRX_HOME:-}"
 
 echo "==> installing the extension into pg$PG"

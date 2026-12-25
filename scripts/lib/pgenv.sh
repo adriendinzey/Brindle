@@ -60,6 +60,49 @@ pgenv_psql() {
   "$bindir/psql" --host "$host" --port "$port" --dbname postgres -XAtq -v ON_ERROR_STOP=1 "$@"
 }
 
+# This machine's memory in kB; nothing if it cannot be told.
+pgenv_ram_kb() {
+  if [[ -r /proc/meminfo ]]; then
+    awk '/^MemTotal:/ { print $2 }' /proc/meminfo
+  else
+    local bytes
+    bytes="$(sysctl -n hw.memsize 2>/dev/null)" && echo "$((bytes / 1024))"
+  fi
+}
+
+# Refuse a shared_buffers this machine cannot hold. Touches no server, so call it
+# before starting one.
+#
+# Postgres cannot be left to refuse it: given a value far past the machine's memory
+# it does not fail cleanly, it fills that memory setting up, and has taken the whole
+# system down with it.
+pgenv_check_shared_buffers() {
+  local wanted="$1" ram_kb kb
+  [[ -n "$wanted" ]] || return 0
+  # Nine digits at most, so the arithmetic below cannot wrap around to something small.
+  if [[ ! "$wanted" =~ ^([0-9]{1,9})(kB|MB|GB|TB)$ ]]; then
+    echo "error: SHARED_BUFFERS must be up to nine digits and a unit, e.g. 1GB (got '$wanted')" >&2
+    return 1
+  fi
+  kb="$((10#${BASH_REMATCH[1]}))"
+  case "${BASH_REMATCH[2]}" in
+    MB) kb=$((kb * 1024)) ;;
+    GB) kb=$((kb * 1024 ** 2)) ;;
+    TB) kb=$((kb * 1024 ** 3)) ;;
+  esac
+  ram_kb="$(pgenv_ram_kb || true)"
+  if [[ ! "$ram_kb" =~ ^[0-9]+$ ]]; then
+    echo "error: cannot tell how much memory this machine has, so not setting" \
+         "SHARED_BUFFERS = $wanted" >&2
+    return 1
+  fi
+  if ((kb > ram_kb)); then
+    echo "error: SHARED_BUFFERS = $wanted is more than this machine's memory" \
+         "($((ram_kb / 1024)) MB)" >&2
+    return 1
+  fi
+}
+
 # Give the running server the shared_buffers a benchmark asked for, e.g. 1GB.
 #
 # The setting only changes at a restart, so restart only when the running value is
@@ -67,9 +110,8 @@ pgenv_psql() {
 # reset any value an earlier run left in postgresql.auto.conf.
 pgenv_shared_buffers() {
   local wanted="$1" ok sql
+  pgenv_check_shared_buffers "$wanted" || return 1
   if [[ -n "$wanted" ]]; then
-    [[ "$wanted" =~ ^[0-9]+(kB|MB|GB|TB)$ ]] \
-      || { echo "error: SHARED_BUFFERS needs a unit, e.g. 1GB (got '$wanted')" >&2; return 1; }
     ok="$(pgenv_psql -v sb="$wanted" <<'SQL'
 SELECT pg_size_bytes(current_setting('shared_buffers')) = pg_size_bytes(:'sb');
 SQL

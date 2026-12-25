@@ -47,6 +47,7 @@ cd "$repo_root"
 
 # shellcheck disable=SC1091
 . "$repo_root/scripts/lib/pgenv.sh"
+pgenv_check_shared_buffers "$SHARED_BUFFERS"
 
 if ((K > 100)); then
   echo "error: K is at most 100, the neighbors the dataset lists per query (got $K)" >&2
