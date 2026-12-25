@@ -8,6 +8,16 @@ versions may break).
 
 ## [Unreleased]
 
+### Fixed
+
+- **L2 distance of very large and very small vectors.** The sum of squares was taken
+  in single precision, so vectors more than about 1.8e19 apart were all infinitely
+  far, and those less than about 1e-22 apart were at distance 0 or imprecise.
+  `<->` and the `brindle_l2_distance` functions are now right whenever the distance
+  itself fits a `real`, and an index returns such rows in that order. It still
+  searches by the square, so among rows that far from the query it may not find the
+  nearest.
+
 ## [0.2.0] - 2026-12-25
 
 Faster builds, inserts and filtered search, and packages that load on every

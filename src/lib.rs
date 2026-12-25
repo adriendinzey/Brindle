@@ -91,6 +91,26 @@ mod tests {
         assert!((d - 5.196_152).abs() < 1e-4, "got {d}");
     }
 
+    /// The squares of these leave the range of `real`; the distances do not.
+    #[pg_test]
+    fn l2_distance_of_extreme_vectors_via_spi() {
+        for (operands, want) in [
+            ("ARRAY[3e25, 4e25]::real[], ARRAY[0, 0]::real[]", 5e25f32),
+            ("ARRAY[3e-30, 4e-30]::real[], ARRAY[0, 0]::real[]", 5e-30),
+        ] {
+            let d = Spi::get_one::<f32>(&format!("SELECT brindle_l2_distance({operands})"))
+                .expect("SPI failed")
+                .expect("null result");
+            assert!((d / want - 1.0).abs() < 1e-6, "got {d:e}, want {want:e}");
+        }
+        let nearer = Spi::get_one::<bool>(
+            "SELECT '[1e25,0]'::brindle_vector <-> '[0,0]' < '[2e25,0]'::brindle_vector <-> '[0,0]'",
+        )
+        .expect("SPI failed")
+        .expect("null result");
+        assert!(nearer, "the operator must tell two far vectors apart");
+    }
+
     #[pg_test]
     fn l2_squared_distance_via_spi() {
         let d = Spi::get_one::<f32>(

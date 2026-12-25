@@ -26,7 +26,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::distance::DistanceError;
+use crate::distance::{l2_distance, DistanceError};
 use crate::filter::{AttrValue, Predicate};
 use crate::vector::Metric;
 
@@ -1881,6 +1881,40 @@ pub fn search_generic<S: GraphStore>(
     Ok((w.into_iter().map(|c| (c.dist, c.id)).collect(), tr.cost))
 }
 
+/// Put the rows of an L2 search that tie at an end of the `f32` range in order of
+/// their true distance.
+///
+/// The search ranks by the squared distance, which is infinite for vectors more
+/// than about 1.8e19 apart and 0 or imprecise for ones less than about 1e-19
+/// apart. Rows out there come back in no particular order, while
+/// [`l2_distance`] still tells them apart, so a caller that promises its rows in
+/// distance order must settle them. `found` is what [`search_generic`] returned;
+/// a row that ties with no other is not read again.
+pub fn settle_l2_ties<S: GraphStore>(
+    store: &S,
+    query: &[f32],
+    found: &mut [(f32, NodeRef)],
+) -> Result<(), S::Error> {
+    let mut vector = Vec::new();
+    let mut settled = Vec::new();
+    for ties in found.chunk_by_mut(|a, b| a.0 == b.0) {
+        if ties.len() < 2 || ties[0].0.is_normal() {
+            continue;
+        }
+        settled.clear();
+        for &(_, id) in ties.iter() {
+            store.load_vector(id, &mut vector)?;
+            let dist = l2_distance(query, &vector).map_err(HnswError::from)?;
+            settled.push(Cand { dist, id });
+        }
+        settled.sort_unstable();
+        for (tie, cand) in ties.iter_mut().zip(&settled) {
+            tie.1 = cand.id;
+        }
+    }
+    Ok(())
+}
+
 /// Insert a vector, its attribute row and the store's payload into any
 /// [`GraphStoreMut`], returning the new node. The one implementation of HNSW
 /// insertion, run over both the in-memory graph and the paged one: level
@@ -3090,6 +3124,44 @@ mod tests {
         // recall. Same 0.9 bar the γ=1 build is held to above.
         let recall = recall_at_10(2.0);
         assert!(recall >= 0.9, "recall@10 at γ=2 too low: {recall:.3}");
+    }
+
+    /// Vectors whose squared distances overflow, vanish, or do neither, mixed in
+    /// one graph: the rows must still come back in order of distance.
+    #[test]
+    fn l2_results_are_in_order_at_every_magnitude() {
+        let mut rng = 0x5EED_0105u64;
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::L2,
+            ..HnswParams::default()
+        });
+        // Few enough that every row can list every other: the subject here is the
+        // order rows come back in, not whether a search reaches them.
+        let n = 32;
+        for i in 0..n {
+            let scale = [1e-40f32, 1e-30, 1e-21, 1.0, 1e18, 1e20, 1e30][i % 7];
+            let v: Vec<f32> = (0..8)
+                .map(|_| (next_f64(&mut rng) as f32 - 0.5) * scale)
+                .collect();
+            h.insert(v).unwrap();
+        }
+        let query = [0.0f32; 8];
+        let (mut found, _) = search_generic(&h, &query, n, n, None).unwrap();
+        let distances = |found: &[(f32, NodeRef)]| -> Vec<f32> {
+            let at = |id: NodeRef| l2_distance(&query, h.vector(id as usize)).unwrap();
+            found.iter().map(|&(_, id)| at(id)).collect()
+        };
+        assert!(
+            !distances(&found).is_sorted(),
+            "nothing ties, so this proves nothing"
+        );
+        settle_l2_ties(&h, &query, &mut found).unwrap();
+        assert_eq!(found.len(), n);
+        let ordered = distances(&found);
+        assert!(ordered.is_sorted(), "out of order: {ordered:?}");
+        assert!(found.windows(2).all(|w| w[0].0 <= w[1].0));
+        let distinct: HashSet<NodeRef> = found.iter().map(|&(_, id)| id).collect();
+        assert_eq!(distinct.len(), found.len(), "a row was lost or repeated");
     }
 
     #[test]

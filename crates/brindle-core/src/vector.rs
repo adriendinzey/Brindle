@@ -12,7 +12,8 @@ use crate::distance::{self, DistanceError};
 pub enum Metric {
     /// Euclidean distance. Internally uses **squared** L2 (monotonic with true L2
     /// but cheaper — no `sqrt`). Take the square root yourself only if you need a
-    /// real distance magnitude; ordering is identical.
+    /// real distance magnitude; ordering is identical, up to the ties at the ends
+    /// of the `f32` range that [`distance::l2_squared`] describes.
     L2,
     /// Cosine distance, `1 - cosine_similarity`, in `[0, 2]`.
     Cosine,
