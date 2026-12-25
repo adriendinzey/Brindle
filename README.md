@@ -227,9 +227,10 @@ every setting and Brindle takes 13–18% longer:
   edge, so testing a filter needs no extra page. `WITH (inline_attributes = off)`
   gives a smaller index, slower filters and slightly faster unfiltered queries.
 - A scan that returns *every* row matching a qual agrees with a sequential scan
-  of the same query, including for rows whose vector is `NULL` — those cannot be
-  ranked, so they are stored beside the graph rather than in it. A *ranked* scan
-  omits them, and returns at most `brindle.ef_search` rows in any case.
+  of the same query, including for rows whose vector is `NULL`, or all zeros under
+  cosine — those cannot be ranked, so they are stored beside the graph rather than
+  in it. A *ranked* scan omits them, and returns at most `brindle.ef_search` rows in
+  any case.
 - Hybrid vector + full-text ranking with `brindle_hybrid()`.
 - The index lives in Postgres pages and is read through the shared buffer
   cache, as pgvector's is. Every page change is WAL-logged, so the index

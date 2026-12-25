@@ -647,6 +647,9 @@ impl SequentialWriter {
 /// neither can be written first with real pointers otherwise. Nodes are laid
 /// out in id order, so a node's address order is its insertion order.
 ///
+/// `width` is how many components the table's vectors have, or 0 if there were
+/// none. The graph knows its own, but it may be empty when the table is not.
+///
 /// # Safety
 /// `index` is a freshly created relation held exclusively, whose `forknum` fork
 /// is empty.
@@ -656,6 +659,7 @@ pub(crate) unsafe fn build(
     hnsw: &Hnsw,
     tids: &[TidPair],
     unrankable: &[UnrankableRow],
+    width: usize,
 ) -> Result<(), StoreError> {
     if pg_sys::RelationGetNumberOfBlocksInFork(index, forknum) != 0 {
         return Err(PageError::Corrupt("refusing to build over a non-empty fork").into());
@@ -665,7 +669,8 @@ pub(crate) unsafe fn build(
         return Err(PageError::Corrupt("every node needs exactly one heap pointer").into());
     }
     let params = GraphStore::params(hnsw);
-    let dim = hnsw.dim();
+    check_width(hnsw.dim(), width)?;
+    let dim = width;
 
     // Size checks, all before the first page is touched (I7).
     for id in 0..n {
@@ -992,6 +997,14 @@ impl PagedStore {
     /// The metric this index was built with.
     pub(crate) fn metric(&self) -> Metric {
         self.meta.metric
+    }
+
+    /// Whether `vector` belongs in the graph, or beside it because the index's
+    /// metric gives it no distance to anything. Refuses one of the wrong width
+    /// either way.
+    pub(crate) fn can_rank(&self, vector: &[f32]) -> Result<bool, StoreError> {
+        check_width(self.meta.dim as usize, vector.len())?;
+        Ok(self.meta.metric.can_rank(vector))
     }
 
     /// View a neighbor chunk, checked against the metapage: every chunk in an
@@ -1402,9 +1415,26 @@ impl GraphStoreMut for PagedStore {
     }
 }
 
-/// Add a row with attributes but no vector (docs/STORAGE.md §11): it cannot be
-/// placed in the graph, but the index is not partial, so it must be in the
-/// index. Kept on element pages, where the unordered scan and vacuum find it.
+/// Check a vector of `got` components against an index of `width`, where 0 means
+/// the index has seen none yet. The graph checks its own, but not a vector that
+/// never reaches it.
+pub(crate) fn check_width(width: usize, got: usize) -> Result<(), StoreError> {
+    if width != 0 && got != width {
+        return Err(HnswError::DimensionMismatch {
+            expected: width,
+            got,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Add a row with no vector, or none its metric can rank (docs/STORAGE.md §11):
+/// it cannot be placed in the graph, but the index is not partial, so it must be
+/// in the index. Kept on element pages, where the unordered scan and vacuum find it.
+///
+/// `width` is how many components the vector has, or 0 for a NULL one: the first
+/// vector an index sees fixes its width, whether or not it can be ranked.
 ///
 /// # Safety
 /// `index` is an open, writable relation and the caller holds the writer lock.
@@ -1412,6 +1442,7 @@ pub(crate) unsafe fn insert_unrankable(
     index: pg_sys::Relation,
     heap: TidPair,
     attrs: &[AttrValue],
+    width: usize,
 ) -> Result<(), StoreError> {
     let mut meta = read_meta(index)?;
     let mut item = Vec::with_capacity(page::unrankable_len(attrs.len()));
@@ -1426,7 +1457,11 @@ pub(crate) unsafe fn insert_unrankable(
         page::PAGE_KIND_ELEMENT,
         &item,
     )?;
-    if meta.element_insert_page != before {
+    let fixes_width = meta.dim == 0 && width != 0;
+    if fixes_width {
+        meta.dim = width as u32;
+    }
+    if fixes_width || meta.element_insert_page != before {
         update_meta(index, &meta)?;
     }
     Ok(())

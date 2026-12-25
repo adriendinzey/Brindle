@@ -122,10 +122,15 @@ CREATE OPERATOR CLASS real_array_l2_ops
 struct BuildState {
     hnsw: Hnsw,
     heap_tids: Vec<TidPair>,
-    /// Rows with attributes but no vector. They cannot go in the graph, and the
-    /// index is not partial, so dropping them would make an unordered scan
-    /// return fewer rows than a sequential scan of the same query.
+    /// Rows with attributes but no vector to rank by: a NULL one, or one the
+    /// metric gives no distance to anything ([`Metric::can_rank`]). They cannot go
+    /// in the graph, and the index is not partial, so dropping them would make an
+    /// unordered scan return fewer rows than a sequential scan of the same query.
+    ///
+    /// [`Metric::can_rank`]: brindle_core::vector::Metric::can_rank
     unrankable: Vec<UnrankableRow>,
+    /// How many components each vector has; 0 until one has been seen.
+    width: usize,
     kind: VectorKind,
 }
 
@@ -200,6 +205,14 @@ unsafe extern "C-unwind" fn build_callback(
     if let Err(e) = paged::check_indexable(vector.len(), row.len()) {
         error!("brindle: {e}");
     }
+    if let Err(e) = paged::check_width(state.width, vector.len()) {
+        error!("brindle: {e}");
+    }
+    state.width = vector.len();
+    if !state.hnsw.metric().can_rank(&vector) {
+        state.unrankable.push((item_pointer_get_both(*tid), row));
+        return;
+    }
     match state.hnsw.insert_with_attrs(vector, row) {
         Ok(_) => state.heap_tids.push(item_pointer_get_both(*tid)),
         Err(e) => error!("brindle: {e}"),
@@ -216,6 +229,7 @@ unsafe extern "C-unwind" fn ambuild(
         hnsw: Hnsw::new(build_params(index)),
         heap_tids: Vec::new(),
         unrankable: Vec::new(),
+        width: 0,
         kind: opclass::index_kind(index),
     };
 
@@ -245,6 +259,7 @@ unsafe extern "C-unwind" fn ambuild(
         &state.hnsw,
         &state.heap_tids,
         &state.unrankable,
+        state.width,
     ) {
         error!("brindle: {e}");
     }
@@ -264,13 +279,14 @@ unsafe extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     let hnsw = Hnsw::new(build_params(index));
     // SAFETY: Postgres calls ambuildempty right after creating the (empty)
     // init fork of the exclusively locked new index, as `build` requires.
-    if let Err(e) = paged::build(index, pg_sys::ForkNumber::INIT_FORKNUM, &hnsw, &[], &[]) {
+    if let Err(e) = paged::build(index, pg_sys::ForkNumber::INIT_FORKNUM, &hnsw, &[], &[], 0) {
         error!("brindle: {e}");
     }
 }
 
-/// Add one node to the paged graph: the core's insert, run over the pages, with
-/// the metapage written back last (docs/STORAGE.md §7.2).
+/// Add one row that has a vector: a node in the paged graph — the core's insert,
+/// run over the pages, with the metapage written back last (docs/STORAGE.md §7.2)
+/// — or, when the metric cannot rank the vector, an entry beside it.
 ///
 /// # Safety
 /// `index` is open and writable, and the caller holds the writer lock.
@@ -281,6 +297,9 @@ unsafe fn insert_node(
     heap_tid: TidPair,
 ) -> Result<(), StoreError> {
     let mut store = PagedStore::open_for_insert(index)?;
+    if !store.can_rank(vector)? {
+        return paged::insert_unrankable(index, heap_tid, row, vector.len());
+    }
     insert_into(&mut store, vector, row, heap_tid)?;
     store.finish()?;
     Ok(())
@@ -345,7 +364,7 @@ unsafe extern "C-unwind" fn aminsert(
     );
     let result = match &vector {
         Some(v) => insert_node(index, v, &row, tid),
-        None => paged::insert_unrankable(index, tid, &row),
+        None => paged::insert_unrankable(index, tid, &row, 0),
     };
     pg_sys::UnlockPage(
         index,
@@ -858,6 +877,93 @@ mod tests {
             unrankable[0].1.is_empty(),
             "an index with no attribute columns stores no attribute values"
         );
+    }
+
+    /// A cosine index sets a zero vector aside whether it meets it in a build or
+    /// an insert. Other metrics rank it like any other.
+    #[pg_test]
+    fn a_zero_vector_stays_out_of_a_cosine_graph_but_in_the_index() {
+        Spi::run(
+            "CREATE TABLE t_zero (id int, bucket int, embedding brindle_vector);
+             INSERT INTO t_zero SELECT i, i % 3,
+                 CASE WHEN i % 4 = 1 THEN '[0,0,-0]' ELSE format('[%s,1,2]', i) END::brindle_vector
+             FROM generate_series(1, 400) i;
+             CREATE INDEX t_zero_cos ON t_zero
+                 USING brindle (embedding brindle_vector_cosine_ops, bucket);
+             CREATE TABLE t_zero_other AS SELECT * FROM t_zero;
+             CREATE INDEX t_zero_l2 ON t_zero_other USING brindle (embedding, bucket);
+             INSERT INTO t_zero VALUES (401, 0, '[0,0,0]'), (402, 1, '[5,5,5]');
+             INSERT INTO t_zero_other VALUES (401, 0, '[0,0,0]'), (402, 1, '[5,5,5]')",
+        )
+        .expect("setup");
+
+        let (hnsw, tids, unrankable) = load_persisted("t_zero_cos");
+        assert_eq!((hnsw.len(), tids.len(), unrankable.len()), (301, 301, 101));
+        let (hnsw, _, unrankable) = load_persisted("t_zero_l2");
+        assert_eq!((hnsw.len(), unrankable.len()), (402, 0));
+
+        // Set aside, not lost: a scan by attribute alone returns every row.
+        Spi::run("SET LOCAL enable_seqscan = off").expect("set");
+        let sql = "SELECT count(*) FROM t_zero WHERE bucket = 0";
+        let plan = plan_of(sql);
+        assert!(plan.contains("t_zero_cos"), "expected the index:\n{plan}");
+        // The 133 multiples of 3, and 401.
+        assert_eq!(Spi::get_one::<i64>(sql).expect("spi"), Some(134));
+    }
+
+    /// The first vector fixes the width even when it cannot be ranked, so what a
+    /// table may hold does not depend on which row comes first.
+    #[pg_test(error = "brindle: vector dimension mismatch: expected 2, got 3")]
+    fn a_zero_vector_fixes_the_width_of_a_build() {
+        Spi::run(
+            "CREATE TABLE t_zero_wf (embedding brindle_vector);
+             INSERT INTO t_zero_wf VALUES ('[0,0]'), ('[1,2,3]');
+             CREATE INDEX ON t_zero_wf USING brindle (embedding brindle_vector_cosine_ops)",
+        )
+        .expect("setup");
+    }
+
+    #[pg_test(error = "brindle: vector dimension mismatch: expected 2, got 3")]
+    fn a_zero_vector_fixes_the_width_for_later_inserts() {
+        Spi::run(
+            "CREATE TABLE t_zero_wl (embedding brindle_vector);
+             CREATE INDEX ON t_zero_wl USING brindle (embedding brindle_vector_cosine_ops);
+             INSERT INTO t_zero_wl VALUES ('[0,0]');
+             INSERT INTO t_zero_wl VALUES ('[1,2,3]')",
+        )
+        .expect("setup");
+    }
+
+    #[pg_test(error = "brindle: vector dimension mismatch: expected 2, got 3")]
+    fn a_build_over_only_zero_vectors_records_their_width() {
+        Spi::run(
+            "CREATE TABLE t_zero_wb (embedding brindle_vector);
+             INSERT INTO t_zero_wb VALUES ('[0,0]');
+             CREATE INDEX ON t_zero_wb USING brindle (embedding brindle_vector_cosine_ops);
+             INSERT INTO t_zero_wb VALUES ('[1,2,3]')",
+        )
+        .expect("setup");
+    }
+
+    #[pg_test(error = "brindle: vector dimension mismatch: expected 3, got 2")]
+    fn a_zero_vector_of_the_wrong_width_is_refused_by_a_build() {
+        Spi::run(
+            "CREATE TABLE t_zero_w (embedding brindle_vector);
+             INSERT INTO t_zero_w VALUES ('[1,2,3]'), ('[0,0]');
+             CREATE INDEX ON t_zero_w USING brindle (embedding brindle_vector_cosine_ops)",
+        )
+        .expect("setup");
+    }
+
+    #[pg_test(error = "brindle: vector dimension mismatch: expected 3, got 2")]
+    fn a_zero_vector_of_the_wrong_width_is_refused_by_an_insert() {
+        Spi::run(
+            "CREATE TABLE t_zero_wi (embedding brindle_vector);
+             INSERT INTO t_zero_wi VALUES ('[1,2,3]');
+             CREATE INDEX ON t_zero_wi USING brindle (embedding brindle_vector_cosine_ops);
+             INSERT INTO t_zero_wi VALUES ('[0,0]')",
+        )
+        .expect("setup");
     }
 
     #[pg_test]

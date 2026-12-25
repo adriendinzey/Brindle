@@ -549,6 +549,59 @@ mod tests {
         assert_eq!(distinct, Some(30), "every row, each at its own distance");
     }
 
+    /// Failed embedding calls leave zero vectors behind, often in a run. Under
+    /// cosine they have no distance to anything, and once cost every other row its
+    /// recall: 1% of them took recall@10 from 1.000 to 0.199.
+    #[pg_test]
+    fn zero_vectors_do_not_lower_a_cosine_indexs_recall() {
+        const ZERO: &str = "id <= 200 OR id % 50 = 0";
+        let load = |from: i64, to: i64| {
+            Spi::run(&format!(
+                "INSERT INTO t_zeros
+                 SELECT id, array_agg(CASE WHEN {ZERO} THEN 0 ELSE random() - 0.5 END::real)
+                           ::brindle_vector
+                 FROM generate_series({from}, {to}) id, generate_series(1, 16) d GROUP BY id"
+            ))
+            .expect("insert");
+        };
+        Spi::run("CREATE TABLE t_zeros (id int, embedding brindle_vector); SELECT setseed(0.42)")
+            .expect("create");
+        load(1, 1500);
+        Spi::run(
+            "CREATE INDEX t_zeros_idx ON t_zeros
+             USING brindle (embedding brindle_vector_cosine_ops)",
+        )
+        .expect("create index");
+
+        for (when, added) in [("built", None), ("inserted", Some((1501, 2000)))] {
+            if let Some((from, to)) = added {
+                load(from, to);
+            }
+            let (mut hits, mut wanted) = (0, 0);
+            for id in (201..1500).step_by(43).filter(|id| id % 50 != 0) {
+                let query = format!("(SELECT embedding FROM t_zeros WHERE id = {id})");
+                let query = Spi::get_one::<String>(&format!("SELECT {query}::text"))
+                    .expect("spi")
+                    .expect("a row");
+                let query = format!("'{query}'::brindle_vector");
+                let sql =
+                    format!("SELECT id FROM t_zeros ORDER BY embedding <=> {query} LIMIT {K}");
+                assert_uses_index(&sql, "t_zeros_idx");
+                let approx = ordered_ids(&sql);
+                let exact = ordered_ids(&format!(
+                    "SELECT id FROM t_zeros
+                     ORDER BY brindle_vector_cosine_distance(embedding, {query}) LIMIT {K}"
+                ));
+                wanted += exact.len();
+                hits += approx.iter().filter(|id| exact.contains(id)).count();
+            }
+            assert!(
+                hits * 100 >= wanted * 98,
+                "rows {when}: recall@{K} is {hits}/{wanted}"
+            );
+        }
+    }
+
     /// Cosine ignores length, so a cosine index over very long or very short
     /// vectors must rank as well as one over ordinary vectors. Each scale once
     /// overflowed or underflowed single precision — every distance 1 or `NaN` —

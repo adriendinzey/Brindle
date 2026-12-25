@@ -10,6 +10,16 @@ versions may break).
 
 ### Fixed
 
+- **All-zero vectors no longer ruin a cosine index.** A zero vector, which is what a
+  failed embedding call often leaves behind, has no direction and so no cosine
+  distance to anything. Once a search had picked one up, no nearer row could take its
+  place, both in queries and while the graph was built: with 1% of 5 000 rows zero,
+  recall@10 fell from 1.000 to 0.199. They are now kept beside the graph, as rows with
+  a `NULL` vector are. **`REINDEX` a cosine index whose table has, or has had, zero
+  vectors.** Without it searches improve but do not recover: 0.909 in the same test,
+  against 1.000 after a `REINDEX`. A query ordered by `<=>` through the index no
+  longer returns zero vectors; a scan by filter alone still does. L2 and inner-product
+  indexes were not affected.
 - **L2 distance of very large and very small vectors.** The sum of squares was taken
   in single precision, so vectors more than about 1.8e19 apart were all infinitely
   far, and those less than about 1e-22 apart were at distance 0 or imprecise.

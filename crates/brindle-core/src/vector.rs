@@ -5,7 +5,30 @@
 //! Every metric is normalized so that **smaller is nearer**, which lets the HNSW
 //! candidate heaps treat the value uniformly regardless of metric.
 
+use std::cmp::Ordering;
+
 use crate::distance::{self, DistanceError};
+
+/// Order two distances, nearest first. `NaN` means the distance is undefined (a
+/// zero vector has none under cosine), so it comes after every number, infinity
+/// included, whichever sign it carries. PostgreSQL sorts floats the same way.
+#[inline]
+pub(crate) fn cmp_distance(a: f32, b: f32) -> Ordering {
+    // One NaN for all of them, positive, which `total_cmp` puts after infinity.
+    // Every step of every heap compares, and this is cheaper than comparing twice.
+    let one_nan = |d: f32| if d.is_nan() { f32::NAN } else { d };
+    one_nan(a).total_cmp(&one_nan(b))
+}
+
+/// Whether distance `a` is strictly nearer than `b`, with `NaN` farthest of all.
+///
+/// Use this and not `a < b`, which is false whenever either side is `NaN`: a
+/// single `NaN` among the results a search holds would then keep out everything
+/// nearer. For two numbers it is exactly `a < b`.
+#[inline]
+pub(crate) fn is_nearer(a: f32, b: f32) -> bool {
+    a < b || (b.is_nan() && !a.is_nan())
+}
 
 /// Distance metric an index is built/queried with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +54,18 @@ impl Metric {
             Metric::Cosine => distance::cosine_distance(a, b),
             Metric::InnerProduct => distance::negative_inner_product(a, b),
         }
+    }
+
+    /// Whether `v` has a distance to anything under this metric. A zero vector has
+    /// no direction, so under cosine it has none, and nothing can rank it.
+    ///
+    /// Keep such a vector out of a graph. [`Hnsw`](crate::hnsw::Hnsw) accepts one
+    /// and ranks it last, but its edges lead nowhere in particular: enough of them
+    /// together wall off part of the graph. An empty vector passes: it is not a
+    /// vector at all, and the graph refuses it with an error of its own.
+    #[inline]
+    pub fn can_rank(self, v: &[f32]) -> bool {
+        self != Metric::Cosine || v.is_empty() || v.iter().any(|&x| x != 0.0)
     }
 
     /// Stable on-disk discriminant for serialized indexes. Existing codes must
@@ -71,6 +106,42 @@ mod tests {
     use super::*;
 
     const EPS: f32 = 1e-5;
+
+    #[test]
+    fn nan_is_farther_than_everything() {
+        let nans = [f32::NAN, -f32::NAN];
+        for x in [f32::NEG_INFINITY, -1.0, 0.0, 1.0, f32::INFINITY] {
+            for nan in nans {
+                assert!(is_nearer(x, nan) && !is_nearer(nan, x));
+                assert_eq!(cmp_distance(x, nan), Ordering::Less);
+                assert_eq!(cmp_distance(nan, x), Ordering::Greater);
+            }
+        }
+        for a in nans {
+            for b in nans {
+                assert!(!is_nearer(a, b));
+                assert_eq!(cmp_distance(a, b), Ordering::Equal);
+            }
+        }
+        assert!(is_nearer(1.0, 2.0) && !is_nearer(2.0, 1.0) && !is_nearer(1.0, 1.0));
+        // Equal as numbers, though a total order tells them apart.
+        assert!(!is_nearer(-0.0, 0.0));
+    }
+
+    #[test]
+    fn only_a_zero_vector_under_cosine_cannot_be_ranked() {
+        let zero = [0.0f32, -0.0, 0.0];
+        let tiny = [0.0f32, 1e-45, 0.0];
+        for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+            assert_eq!(metric.can_rank(&zero), metric != Metric::Cosine);
+            assert!(metric.can_rank(&tiny));
+            // It says no exactly when the kernel has no answer.
+            for v in [&zero, &tiny] {
+                let d = metric.distance(v, &[1.0, 2.0, 3.0]).unwrap();
+                assert_eq!(metric.can_rank(v), !d.is_nan(), "{metric:?} {v:?}: {d}");
+            }
+        }
+    }
 
     #[test]
     fn l2_uses_squared_distance() {
