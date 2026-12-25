@@ -97,29 +97,88 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum_pairs(a, b, |x, y| x * y)
 }
 
-/// Squared Euclidean (L2²) distance. Avoids the `sqrt` for ranking, where
-/// monotonicity is all that matters.
-#[inline]
-pub fn l2_squared(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
-    check_dims(a, b)?;
-    Ok(sum_pairs(a, b, |x, y| {
-        let d = x - y;
-        d * d
-    }))
-}
-
-/// Euclidean (L2) distance.
-#[inline]
-pub fn l2_distance(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
-    Ok(l2_squared(a, b)?.sqrt())
-}
-
 /// Below this, a squared length summed in `f32` may be mostly rounding error
 /// from subnormal terms, so the pass is redone in `f64`. Each subnormal term is
 /// off by at most 2⁻¹⁵⁰, so above this bound they add at most about 1e-11
 /// relative error even at 16 000 dimensions — far less than the ordinary `f32`
 /// rounding of the sum itself.
 const MIN_TRUSTED_F32_NORM: f32 = 1e-30;
+
+/// Squared Euclidean (L2²) distance. Avoids the `sqrt` for ranking, where
+/// monotonicity is all that matters.
+///
+/// The sum itself neither overflows nor loses small terms, so the only limit is
+/// the range of the `f32` returned: a square past `f32::MAX` (vectors more than
+/// about 1.8e19 apart) is infinity, and one below the smallest `f32` (less than
+/// about 3e-23 apart) is 0. Pairs that far out tie; [`l2_distance`] still tells
+/// them apart.
+#[inline]
+pub fn l2_squared(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
+    Ok(l2_squared_wide(a, b)? as f32)
+}
+
+/// Euclidean (L2) distance.
+///
+/// Right for any finite components, however large or small: the square is held
+/// in `f64` until its root is taken, so only a distance that is itself past
+/// `f32::MAX` comes back as infinity.
+///
+/// Never orders two pairs the other way round from [`l2_squared`], which is what
+/// an index ranks by, though it can separate two that tie there.
+#[inline]
+pub fn l2_distance(a: &[f32], b: &[f32]) -> Result<f32, DistanceError> {
+    let wide = l2_squared_wide(a, b)?;
+    let squared = wide as f32;
+    // Wherever the square keeps full precision, the root is taken of that very
+    // number: from `wide` instead, two pairs that tie there could round apart.
+    Ok(if squared.is_normal() {
+        squared.sqrt()
+    } else {
+        wide.sqrt() as f32
+    })
+}
+
+/// The squared distance, summed in `f32` when that can be trusted and redone in
+/// `f64` when not: when it overflowed, or is small enough that terms may have
+/// been lost on the way.
+#[inline(always)]
+fn l2_squared_wide(a: &[f32], b: &[f32]) -> Result<f64, DistanceError> {
+    check_dims(a, b)?;
+    let sum = sum_pairs(a, b, |x, y| {
+        let d = x - y;
+        d * d
+    });
+    if sum.is_finite() && sum >= MIN_TRUSTED_F32_NORM {
+        return Ok(f64::from(sum));
+    }
+    Ok(l2_squared_f64(a, b, sum))
+}
+
+/// The same sum accumulated in `f64`. Slow path for [`l2_squared_wide`], which
+/// passes on the `f32` sum it could not trust.
+#[cold]
+#[inline(never)]
+fn l2_squared_f64(a: &[f32], b: &[f32], sum: f32) -> f64 {
+    // Equal vectors land here too, and duplicates are common in real tables, so
+    // settle them without the `f64` pass. `x - y` is 0 only when they are equal,
+    // however small they are; OR-ing the bits without the sign vectorizes.
+    if sum == 0.0 {
+        let differing = a
+            .iter()
+            .zip(b)
+            .fold(0u32, |acc, (x, y)| acc | ((x - y).to_bits() << 1));
+        if differing == 0 {
+            return 0.0;
+        }
+    }
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| {
+            let d = f64::from(x) - f64::from(y);
+            d * d
+        })
+        .sum()
+}
 
 /// Cosine *distance* = `1 - cosine_similarity`, in `[0, 2]`.
 ///
@@ -321,6 +380,79 @@ mod tests {
     fn l2_squared_skips_sqrt() {
         let d = l2_squared(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]).unwrap();
         assert!((d - 27.0).abs() < EPS, "got {d}");
+    }
+
+    #[test]
+    fn l2_is_right_at_any_magnitude() {
+        // `[3c, 4c, 3c, 4c, …]` is `5c·√(pairs)` from the origin. The squares
+        // overflow `f32` from about 1e19 and vanish below about 1e-23, long
+        // before the distance itself does either.
+        for len in [2usize, 8, 32, 53, 128] {
+            for c in [
+                1e-44f32, 1e-38, 1e-30, 1e-25, 3e-25, 1e-22, 1e-19, 1e-15, 1e-3, 1.0, 1e9, 1e18,
+                1e19, 1e20, 3e20, 1e30, 1e36,
+            ] {
+                let v: Vec<f32> = (0..len)
+                    .map(|i| if i % 2 == 0 { 3.0 * c } else { -4.0 * c })
+                    .collect();
+                let origin = vec![0.0f32; len];
+                let want = v
+                    .iter()
+                    .map(|&x| f64::from(x) * f64::from(x))
+                    .sum::<f64>()
+                    .sqrt();
+                for d in [l2_distance(&v, &origin), l2_distance(&origin, &v)] {
+                    let got = f64::from(d.unwrap());
+                    // One unit in the last place is all a subnormal can promise.
+                    let slack = (want * 1e-6).max(f64::from(TINIEST));
+                    assert!(
+                        (got - want).abs() <= slack,
+                        "component {c:e}, {len} of them: got {got:e}, want {want:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn l2_squared_saturates_instead_of_losing_its_place() {
+        // The index ranks on the square. Past `f32` it is infinity: behind every
+        // distance that fits, and never NaN.
+        let origin = [0.0f32; 40];
+        assert_eq!(l2_squared(&[1e20; 40], &origin), Ok(f32::INFINITY));
+        assert_eq!(
+            l2_squared(&[f32::MAX; 40], &[f32::MIN; 40]),
+            Ok(f32::INFINITY)
+        );
+        assert_eq!(
+            l2_distance(&[f32::MAX; 40], &[f32::MIN; 40]),
+            Ok(f32::INFINITY)
+        );
+        // Lanes that overflow one at a time are not enough to overflow the rest.
+        let mut one_far = [1.0f32; 40];
+        one_far[7] = 1e20;
+        assert_eq!(l2_squared(&one_far, &origin), Ok(f32::INFINITY));
+
+        // Small squares are subnormal, or gone, one by one; their sum is not.
+        let small = [1e-22f32; 1000];
+        let got = f64::from(l2_squared(&small, &[0.0; 1000]).unwrap());
+        let want = 1000.0 * f64::from(1e-22f32).powi(2);
+        assert!(
+            (got - want).abs() <= want * 1e-3,
+            "got {got:e}, want {want:e}"
+        );
+    }
+
+    #[test]
+    fn l2_between_equal_vectors_is_exactly_zero() {
+        for c in [0.0f32, TINIEST, 1e-30, 1.0, f32::MAX] {
+            assert_eq!(l2_squared(&[c; 53], &[c; 53]), Ok(0.0));
+            assert_eq!(l2_distance(&[c; 53], &[c; 53]), Ok(0.0));
+        }
+        assert_eq!(l2_distance(&[0.0; 20], &[-0.0; 20]), Ok(0.0));
+        // Opposite, not equal, though they differ only in sign.
+        let d = l2_distance(&[1e-30; 20], &[-1e-30; 20]).unwrap();
+        assert!(d > 8.9e-30 && d < 9.0e-30, "got {d:e}");
     }
 
     #[test]

@@ -39,7 +39,8 @@ use pgrx::prelude::*;
 use pgrx::{pg_guard, pg_sys};
 
 use brindle_core::filter::Predicate;
-use brindle_core::hnsw::search_generic;
+use brindle_core::hnsw::{search_generic, settle_l2_ties};
+use brindle_core::vector::Metric;
 
 use super::attrs;
 use super::opclass;
@@ -101,7 +102,12 @@ impl ScanSearch {
         // One entry point for both shapes: an unfiltered scan is the match-all
         // predicate, which the traversal short-circuits, so there is no separate
         // path to keep in step.
-        let (found, _) = search_generic(&store, &self.query, budget, budget, Some(predicate))?;
+        let (mut found, _) = search_generic(&store, &self.query, budget, budget, Some(predicate))?;
+        if store.metric() == Metric::L2 {
+            // `<->` tells apart rows that the squared distance ranked as equal, and
+            // the order promised is the operator's.
+            settle_l2_ties(&store, &self.query, &mut found)?;
+        }
         self.results.reserve(found.len());
         for (_, node) in found {
             // The heap TID is inline in the element tuple (§3.3).
@@ -513,6 +519,34 @@ mod tests {
             hits * 10 >= K * 9,
             "recall {hits}/{K} against the exact cosine ordering\n  index: {approx:?}\n  cosine: {by_cosine:?}\n  l2: {by_l2:?}"
         );
+    }
+
+    /// The squares of these distances leave the range of `real`, so the graph
+    /// cannot rank them; `<->` can, and the planner has trusted the index to.
+    #[pg_test]
+    fn an_l2_index_returns_extreme_vectors_in_order() {
+        Spi::run(
+            "CREATE TABLE t_l2_far (id int, embedding brindle_vector);
+             INSERT INTO t_l2_far
+             SELECT i, format('[%s,0]', ((i * 37) % 50 + 1) || e)::brindle_vector
+             FROM generate_series(1, 15) i, unnest(ARRAY['e25', 'e-27']) e;
+             CREATE INDEX t_l2_far_idx ON t_l2_far USING brindle (embedding);
+             SET LOCAL enable_seqscan = off; SET LOCAL brindle.ef_search = 200",
+        )
+        .expect("setup");
+        let by_index = "SELECT embedding <-> '[0,0]' AS d FROM t_l2_far
+                        ORDER BY embedding <-> '[0,0]' LIMIT 30";
+        assert_uses_index(by_index, "t_l2_far_idx");
+        let inversions = Spi::get_one::<i64>(&format!(
+            "SELECT count(*) FROM (SELECT d, lag(d) OVER (ROWS UNBOUNDED PRECEDING) AS prev
+                                   FROM ({by_index}) s) t WHERE d < prev"
+        ))
+        .expect("spi");
+        assert_eq!(inversions, Some(0));
+        let distinct =
+            Spi::get_one::<i64>(&format!("SELECT count(DISTINCT d) FROM ({by_index}) s"))
+                .expect("spi");
+        assert_eq!(distinct, Some(30), "every row, each at its own distance");
     }
 
     /// Cosine ignores length, so a cosine index over very long or very short

@@ -38,6 +38,7 @@ use brindle_core::filter::{AttrValue, Predicate};
 use brindle_core::hnsw::{
     GraphParams, GraphStore, GraphStoreMut, Hnsw, HnswError, NodeMap, NodeRef,
 };
+use brindle_core::vector::Metric;
 
 use super::attrs;
 use super::options;
@@ -986,6 +987,11 @@ impl PagedStore {
         let cache = NodeCache::for_insert(&store.meta, &GraphStore::params(&store), cap);
         store.cache = Some(RefCell::new(cache));
         Ok(store)
+    }
+
+    /// The metric this index was built with.
+    pub(crate) fn metric(&self) -> Metric {
+        self.meta.metric
     }
 
     /// View a neighbor chunk, checked against the metapage: every chunk in an
