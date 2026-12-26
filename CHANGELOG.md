@@ -8,6 +8,14 @@ versions may break).
 
 ## [Unreleased]
 
+### Added
+
+- **`IN` lists are part of the search.** `tenant_id IN (1, 2, 3)` and `status = ANY ($1)`
+  are now tested inside the index, on every type it can filter on. Until now they were
+  applied to the rows the search had already picked, so a selective list could return far
+  fewer rows than the `LIMIT` asked for. Existing indexes need no `REINDEX`.
+  [docs/FILTERING.md](docs/FILTERING.md) § 3 has the details.
+
 ### Changed
 
 - **`CREATE INDEX` and `REINDEX` use several cores.** With Postgres's default settings a

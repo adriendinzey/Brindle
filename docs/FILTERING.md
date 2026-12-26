@@ -290,6 +290,7 @@ it can be asked:
 
 Supported predicate shapes in Tier 1, as shipped:
 - **equality**: `tenant_id = 42`, `status = 'active'`.
+- **lists**: `tenant_id IN (1, 2, 3)`, `status = ANY ($1)`, on every type above.
 - **range**: `price < 50`, `created_at >= '2026-01-01'` — `<`, `<=`, `>=`, `>`.
 - **conjunctions** of the above (`AND`).
 
@@ -317,8 +318,20 @@ pairs are applied after the search:
   `created_at >= current_date::timestamptz` rather than
   `created_at >= current_date`.
 
-Also applied after the search: `IN` lists, `OR`, `NOT`, `LIKE`, and ranges on text
-or enums.
+Also applied after the search: `OR`, `NOT` (`NOT IN` and `<>` with it), `LIKE`, and
+ranges on text or enums.
+
+**A list is one test, not one search per value.** Each row is looked up in the sorted
+list during the single walk, so the results still arrive in distance order, and a
+thousand values add well under a millisecond to the search. (Postgres itself takes
+longer to plan a query with that many written out.) A NULL in the list matches
+nothing, and an empty list finds nothing. `price < ANY (...)` works too, as a
+comparison with the largest value.
+
+Postgres 16 needs help with this. Its planner assumes a list on any column but the
+first puts an index scan out of order, and drops the list from every scan chosen for
+its order. Brindle puts it back while the scan is being priced
+(`src/index_am/list_clauses.rs`); Postgres 17 no longer makes that assumption.
 
 `char(n)` and `citext` columns are refused, because their `=` is not text's: the first
 ignores trailing spaces and the second ignores case. Index the expression instead,

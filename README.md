@@ -117,9 +117,9 @@ What can be filtered inside the index:
 
 | Column type | Comparisons |
 |---|---|
-| `smallint`, `integer`, `bigint`, `real`, `double precision`, `boolean` | `=` `<` `<=` `>` `>=` |
-| `date`, `timestamp`, `timestamptz` | `=` `<` `<=` `>` `>=` |
-| `text`, `varchar`, `uuid`, enums | `=` |
+| `smallint`, `integer`, `bigint`, `real`, `double precision`, `boolean` | `=` `IN` `<` `<=` `>` `>=` |
+| `date`, `timestamp`, `timestamptz` | `=` `IN` `<` `<=` `>` `>=` |
+| `text`, `varchar`, `uuid`, enums | `=` `IN` |
 
 Any other type is refused at `CREATE INDEX`, and any other comparison is applied
 after the search. [docs/FILTERING.md](docs/FILTERING.md) § 3 has the details.
@@ -260,8 +260,8 @@ and it builds in 252 s against 221 s:
   (`crates/brindle-core/src/quantize.rs`), but the index still stores vectors at
   full `float4` width.
 - Recall is a property of the dataset as much as the index: on a *uniform*
-  128-dimensional fixture, recall@10 is 0.332 at `ef_search = 64` — and pgvector
-  scores 0.331 on the same data, because distances concentrate and a greedy
+  128-dimensional fixture, recall@10 is 0.369 at `ef_search = 64` — and pgvector
+  scores 0.347 on the same data, because distances concentrate and a greedy
   graph walk has no gradient to follow. `docs/BENCHMARKS.md` measures this
   directly rather than quietly picking a friendlier fixture.
 

@@ -1030,6 +1030,17 @@ mod tests {
             ("label < 'label 4'", "label"),
             ("label LIKE 'label 1%'", "label"),
             ("label = 'label 4' COLLATE \"C\"", "label"),
+            ("label COLLATE \"C\" IN ('label 4', 'label 5')", "label"),
+            ("label NOT IN ('label 4', 'label 5')", "label"),
+            (
+                "label = ANY (ARRAY['label 4', 'label ' || id % 13])",
+                "label",
+            ),
+            (
+                "label = ANY (ARRAY['label ' || (4 + random() * 0)])",
+                "label",
+            ),
+            ("label = 'label 4' OR label = 'label 5'", "label"),
             ("state > 'queued'", "state"),
             ("day < timestamptz '1999-12-25'", "day"),
             ("at_tz >= date '1999-12-25'", "at_tz"),
@@ -1051,6 +1062,32 @@ mod tests {
             use_index(false);
             let right = lines(&format!("SELECT id::text FROM t_left WHERE {filter}"));
             assert!(found.iter().all(|id| right.contains(id)), "{filter}");
+        }
+    }
+
+    /// A filter that could reveal a row in an error message must wait until the view
+    /// has decided whether the row may be seen.
+    #[pg_test]
+    fn a_list_does_not_get_ahead_of_a_security_barrier() {
+        create_indexed("t_guard", "bucket, state");
+        Spi::run(
+            "CREATE FUNCTION attr_visible(int) RETURNS bool LANGUAGE plpgsql COST 0.0001
+                 AS 'BEGIN RETURN $1 % 2 = 0; END';
+             CREATE VIEW t_guarded WITH (security_barrier) AS
+                 SELECT * FROM t_guard WHERE attr_visible(id)",
+        )
+        .expect("create view");
+        use_index(true);
+        for (list, leakproof) in [
+            ("bucket IN (4, 5)", true),
+            ("state IN ('queued', 'active')", false),
+        ] {
+            let plan = lines(&format!(
+                "EXPLAIN (COSTS OFF) SELECT id FROM t_guarded WHERE {list}
+                 ORDER BY embedding <-> ARRAY[1,2,3,4,5,6,7,8]::real[] LIMIT 10"
+            ))
+            .join("\n");
+            assert_eq!(plan.contains("Index Cond"), leakproof, "{list}:\n{plan}");
         }
     }
 

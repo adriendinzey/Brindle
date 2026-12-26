@@ -33,8 +33,8 @@ Legend: ✅ done · 🚧 in progress · ⬜ planned
 
 - ✅ γ-dense edge construction (`gamma` build param)
 - ✅ Inline filterable attributes as **key columns after the vector**
-  (equality and ranges on numbers, dates and timestamps; equality on text, `uuid`
-  and enums; combined with `AND`). *Not `INCLUDE (...)`, which an earlier draft of this
+  (equality, `IN` lists and ranges on numbers, dates and timestamps; equality and `IN`
+  lists on text, `uuid` and enums; combined with `AND`). *Not `INCLUDE (...)`, which an earlier draft of this
   roadmap specified: a qual on an `INCLUDE` column never reaches the access
   method, so it would be post-filtering — see [FILTERING.md](FILTERING.md) § 3.*
 - ✅ Predicate-aware expansion with ACORN-style bridging
