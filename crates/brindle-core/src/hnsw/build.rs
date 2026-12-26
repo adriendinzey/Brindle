@@ -1,0 +1,589 @@
+//! Building a whole graph, on one thread or several.
+//!
+//! One thread inserts row by row, as [`Hnsw::insert_with_attrs`] does. Several link
+//! the rows a batch at a time, in four steps:
+//!
+//! 1. every row of the batch chooses its neighbors, in the graph as it was before
+//!    the batch and among the batch's earlier rows — shared out between threads;
+//! 2. one thread writes those lists, and groups the back-edges by the node they lead
+//!    back from;
+//! 3. every such node's list is extended and pruned — shared out again;
+//! 4. one thread writes the results.
+//!
+//! What a step computes depends on the rows and their order, never on which thread
+//! computed it or when. So the graph is the same, byte for byte, for any number of
+//! threads above one, and nothing needs a lock: while threads run, the graph is only
+//! read.
+//!
+//! Threads exist only inside steps 1 and 3, and all of them have ended before
+//! anything else happens. That is what lets a Postgres backend use this: whatever it
+//! does between batches, including giving up, it does alone (see [`Host`]).
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use super::{
+    check_vector, choose_neighbors, list_with, Cand, GraphStore, Hnsw, HnswError, HnswParams,
+    NodeRef, Scratch,
+};
+use crate::filter::AttrValue;
+
+/// Rows inserted one by one before the first batch. A graph this small is built in
+/// no time, and a table this small gets the same index however it is built.
+///
+/// Tests use smaller numbers, which cost them less and are harder on the graph: a
+/// batch is as large beside what came before it.
+const SERIAL_ROWS: usize = if cfg!(test) { 125 } else { 1000 };
+
+/// Rows linked together. Each is compared with every earlier row of its batch, so
+/// the batch must stay small beside what a search looks at; and a batch has to be
+/// long enough to be worth starting threads for.
+const BATCH_ROWS: usize = if cfg!(test) { 64 } else { 512 };
+
+/// How many lists a thread takes at a time in step 3, where one is quick to do.
+const LISTS_AT_ONCE: usize = 16;
+
+/// Neighbors held in memory in step 3 before they are written: 4 MB of them. A whole
+/// batch fits at the default parameters. With the densest graphs it could come to
+/// gigabytes, so there the step is taken in parts.
+const NEIGHBORS_HELD: usize = if cfg!(test) { 1 << 11 } else { 1 << 19 };
+
+/// What the process around a build needs from it. The defaults ask for nothing.
+pub trait Host {
+    /// Start the helper threads by calling `start`, with whatever has to hold while
+    /// they start. A host that does not call it gets the same graph from one thread.
+    fn starting(&self, start: &mut dyn FnMut()) {
+        start();
+    }
+
+    /// Whether the host wants the calling thread back. Asked between one piece of
+    /// work and the next, so it has to be cheap.
+    fn is_waiting(&self) -> bool {
+        false
+    }
+
+    /// Called after [`Host::is_waiting`] said yes, once every helper thread has
+    /// ended. May panic, which abandons the build.
+    fn attend(&self) {}
+}
+
+/// A [`Host`] with no requests.
+impl Host for () {}
+
+/// Builds an [`Hnsw`] from rows added in order.
+pub struct GraphBuilder<H: Host = ()> {
+    graph: Hnsw,
+    /// Nodes `linked..` are stored in `graph` but nothing leads to them yet.
+    linked: usize,
+    threads: usize,
+    host: H,
+}
+
+impl<H: Host> GraphBuilder<H> {
+    /// `threads` counts the calling one, so 1 (or 0) means no others.
+    pub fn new(params: HnswParams, threads: usize, host: H) -> Self {
+        Self {
+            graph: Hnsw::new(params),
+            linked: 0,
+            threads: threads.max(1),
+            host,
+        }
+    }
+
+    /// The graph so far. Its last rows may not be linked into it yet.
+    pub fn graph(&self) -> &Hnsw {
+        &self.graph
+    }
+
+    /// Add a row and its filterable attributes, returning its node id. An error leaves
+    /// a graph that is only good for dropping.
+    pub fn add(&mut self, vector: Vec<f32>, attrs: Vec<AttrValue>) -> Result<usize, HnswError> {
+        if self.threads == 1 || self.graph.len() < SERIAL_ROWS {
+            let id = self.graph.insert_with_attrs(vector, attrs)?;
+            self.linked = self.graph.len();
+            return Ok(id);
+        }
+        check_vector(&GraphStore::params(&self.graph), &vector)?;
+        let level = self.graph.random_level();
+        let id = self.graph.push_node(&vector, attrs, level + 1)?;
+        if self.graph.len() - self.linked == BATCH_ROWS {
+            self.link_batch()?;
+        }
+        Ok(id)
+    }
+
+    /// The finished graph.
+    pub fn finish(mut self) -> Result<Hnsw, HnswError> {
+        self.link_batch()?;
+        Ok(self.graph)
+    }
+
+    fn link_batch(&mut self) -> Result<(), HnswError> {
+        let first = self.linked;
+        let rows = self.graph.len() - first;
+
+        let chosen = self.share_out(rows, 1, |graph, i, scratch| {
+            let id = first + i;
+            let vector = graph.vector(id);
+            let mut peers = Vec::with_capacity(i);
+            for peer in first..id {
+                let dist = graph.metric.distance(vector, graph.vector(peer))?;
+                let id = peer as NodeRef;
+                peers.push((Cand { dist, id }, graph.levels(peer) - 1));
+            }
+            choose_neighbors(graph, vector, graph.levels(id) - 1, &peers, scratch)
+        })?;
+
+        // (the node a back-edge leaves, its layer, the new row it leads to)
+        let mut back: Vec<(NodeRef, usize, NodeRef)> = Vec::new();
+        for (id, lists) in (first..).zip(&chosen) {
+            for (layer, neighbors) in lists {
+                self.set_neighbors(id, *layer, neighbors);
+                back.extend(neighbors.iter().map(|&n| (n, *layer, id as NodeRef)));
+            }
+        }
+        back.sort_unstable();
+        let nodes: Vec<_> = back.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).collect();
+
+        // A list depends on no other, so writing some before the rest are worked out
+        // changes nothing.
+        let part = (NEIGHBORS_HELD / self.graph.max_degree(0)).max(1);
+        for nodes in nodes.chunks(part) {
+            let lists = self.share_out(nodes.len(), LISTS_AT_ONCE, |graph, i, scratch| {
+                let (node, layer, _) = nodes[i][0];
+                let added = nodes[i].iter().map(|&(_, _, row)| row);
+                let cap = graph.max_degree(layer);
+                list_with(graph, node, layer, added, cap, scratch)?;
+                Ok(scratch.cand_neighbors.clone())
+            })?;
+            for (edges, neighbors) in nodes.iter().zip(&lists) {
+                let (node, layer, _) = edges[0];
+                self.set_neighbors(node as usize, layer, neighbors);
+            }
+        }
+
+        for id in first..self.graph.len() {
+            let level = self.graph.levels(id) - 1;
+            if self.graph.entry_point.is_none() || level > self.graph.max_layer {
+                self.graph.entry_point = Some(id);
+                self.graph.max_layer = level;
+            }
+        }
+        self.linked = self.graph.len();
+        Ok(())
+    }
+
+    fn set_neighbors(&mut self, id: usize, layer: usize, neighbors: &[NodeRef]) {
+        let ids: Vec<u32> = neighbors.iter().map(|&n| n as u32).collect();
+        self.graph.set_neighbors(id, layer, &ids);
+    }
+
+    /// `[task(0), task(1), …, task(count - 1)]`, worked out by all the threads,
+    /// `at_once` at a time. Every helper has ended when this returns, or panics.
+    fn share_out<T: Send>(
+        &self,
+        count: usize,
+        at_once: usize,
+        task: impl Fn(&Hnsw, usize, &mut Scratch) -> Result<T, HnswError> + Sync,
+    ) -> Result<Vec<T>, HnswError> {
+        let graph = &self.graph;
+        let next = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        // Whatever a thread takes it finishes, so stopping early loses nothing.
+        let work = |wanted_elsewhere: &dyn Fn() -> bool| {
+            let mut scratch = Scratch::default();
+            let mut done = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                if wanted_elsewhere() {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let from = next.fetch_add(at_once, Ordering::Relaxed);
+                if from >= count {
+                    break;
+                }
+                for i in from..count.min(from + at_once) {
+                    done.push((i, task(graph, i, &mut scratch)));
+                }
+            }
+            done
+        };
+
+        let mut results: Vec<Option<Result<T, HnswError>>> = Vec::new();
+        results.resize_with(count, || None);
+        // A host that still wants attention after getting it would never let the build
+        // go on, so it is asked again only at the next step.
+        let mut attended = false;
+        loop {
+            let parts = std::thread::scope(|scope| {
+                let mut helpers = Vec::new();
+                if self.threads > 1 && count > at_once {
+                    self.host.starting(&mut || {
+                        for _ in 1..self.threads {
+                            // Too many threads on the machine is no reason to fail:
+                            // the ones there are do all the work.
+                            let helper = std::thread::Builder::new()
+                                .name("brindle build".into())
+                                .spawn_scoped(scope, || work(&|| false));
+                            helpers.extend(helper);
+                        }
+                    });
+                }
+                let mut parts = vec![work(&|| !attended && self.host.is_waiting())];
+                for helper in helpers {
+                    match helper.join() {
+                        Ok(part) => parts.push(part),
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    }
+                }
+                parts
+            });
+            for (i, result) in parts.into_iter().flatten() {
+                results[i] = Some(result);
+            }
+            if !stop.swap(false, Ordering::Relaxed) {
+                break;
+            }
+            self.host.attend();
+            attended = self.host.is_waiting();
+        }
+        // Every index was handed out, and whoever took one finished it.
+        debug_assert!(results.iter().all(Option::is_some));
+        results.into_iter().flatten().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    use super::*;
+    use crate::filter::{Atom, Predicate};
+    use crate::hnsw::xorshift64;
+    use crate::vector::Metric;
+
+    const DIM: usize = 16;
+    const ROWS: usize = SERIAL_ROWS + 4 * BATCH_ROWS + 19;
+
+    /// Vectors around 40 centers. `sorted` puts each center's rows next to each other,
+    /// as in a table loaded one category at a time.
+    fn rows(count: usize, sorted: bool) -> Vec<Vec<f32>> {
+        seeded_rows(0x5EED, count, sorted)
+    }
+
+    fn seeded_rows(seed: u64, count: usize, sorted: bool) -> Vec<Vec<f32>> {
+        let mut rng = seed;
+        let mut unit = || (xorshift64(&mut rng) >> 40) as f32 / (1 << 24) as f32 - 0.5;
+        let centers: Vec<Vec<f32>> = (0..40)
+            .map(|_| (0..DIM).map(|_| unit() * 4.0).collect())
+            .collect();
+        (0..count)
+            .map(|i| {
+                let center = if sorted { i * 40 / count } else { i % 40 };
+                centers[center].iter().map(|c| c + unit()).collect()
+            })
+            .collect()
+    }
+
+    fn params(metric: Metric) -> HnswParams {
+        HnswParams {
+            metric,
+            ..HnswParams::default()
+        }
+    }
+
+    fn build<H: Host>(params: HnswParams, threads: usize, host: H, rows: &[Vec<f32>]) -> Hnsw {
+        let mut builder = GraphBuilder::new(params, threads, host);
+        for (i, row) in rows.iter().enumerate() {
+            let attrs = vec![AttrValue::Int(i as i64 % 10)];
+            assert_eq!(builder.add(row.clone(), attrs).expect("add"), i);
+        }
+        builder.finish().expect("finish")
+    }
+
+    fn one_by_one(params: HnswParams, rows: &[Vec<f32>]) -> Hnsw {
+        let mut graph = Hnsw::new(params);
+        for (i, row) in rows.iter().enumerate() {
+            let attrs = vec![AttrValue::Int(i as i64 % 10)];
+            graph.insert_with_attrs(row.clone(), attrs).expect("insert");
+        }
+        graph
+    }
+
+    /// Queries from between the rows, each with the distance of its tenth nearest row
+    /// among those that match.
+    fn queries(graph: &Hnsw, predicate: Option<&Predicate>) -> Vec<(Vec<f32>, f32)> {
+        (0..100)
+            .map(|q| {
+                let (a, b) = (q * 13 % graph.len(), (q * 13 + 1) % graph.len());
+                let query: Vec<f32> = graph
+                    .vector(a)
+                    .iter()
+                    .zip(graph.vector(b))
+                    .map(|(x, y)| 0.8 * x + 0.2 * y)
+                    .collect();
+                let mut exact = graph.brute_force(&query, graph.len()).expect("exact");
+                exact.retain(|&(_, id)| graph.node_matches(id, predicate));
+                (query, exact[9].0)
+            })
+            .collect()
+    }
+
+    /// The share of the true ten nearest that a search finds.
+    fn recall(
+        graph: &Hnsw,
+        queries: &[(Vec<f32>, f32)],
+        ef: usize,
+        predicate: Option<&Predicate>,
+    ) -> f64 {
+        let found: usize = queries
+            .iter()
+            .map(|(query, tenth)| {
+                let near = match predicate {
+                    None => graph.search(query, 10, ef),
+                    Some(p) => graph.search_filtered(query, 10, ef, p),
+                };
+                near.expect("search")
+                    .iter()
+                    .filter(|r| r.0 <= *tenth)
+                    .count()
+            })
+            .sum();
+        found as f64 / (10 * queries.len()) as f64
+    }
+
+    /// How much more a parallel build finds than a serial one, for each `ef`.
+    fn gains(
+        serial: &Hnsw,
+        parallel: &Hnsw,
+        predicate: Option<&Predicate>,
+        efs: [usize; 2],
+    ) -> [f64; 2] {
+        let queries = queries(serial, predicate);
+        efs.map(|ef| {
+            recall(parallel, &queries, ef, predicate) - recall(serial, &queries, ef, predicate)
+        })
+    }
+
+    #[test]
+    fn any_number_of_threads_builds_the_same_graph() {
+        let rows = rows(ROWS, false);
+        let two = build(params(Metric::L2), 2, (), &rows).to_bytes();
+        for threads in [3, 4, 9] {
+            assert_eq!(
+                build(params(Metric::L2), threads, (), &rows).to_bytes(),
+                two,
+                "{threads} threads"
+            );
+        }
+    }
+
+    #[test]
+    fn one_thread_builds_what_single_inserts_do() {
+        let rows = rows(SERIAL_ROWS + BATCH_ROWS + 9, false);
+        let single = one_by_one(params(Metric::Cosine), &rows).to_bytes();
+        for threads in [0, 1] {
+            let built = build(params(Metric::Cosine), threads, (), &rows);
+            assert_eq!(built.to_bytes(), single);
+        }
+    }
+
+    #[test]
+    fn a_small_table_gets_the_same_graph_however_it_is_built() {
+        let rows = rows(SERIAL_ROWS, false);
+        assert_eq!(
+            build(params(Metric::L2), 4, (), &rows).to_bytes(),
+            one_by_one(params(Metric::L2), &rows).to_bytes()
+        );
+    }
+
+    /// Rows that arrive grouped are the hard case: a whole batch belongs somewhere the
+    /// graph has not reached, so its rows have to find each other.
+    ///
+    /// Two graphs over the same rows differ by up to 0.02 either way in what a
+    /// filtered search finds, so what is compared is the mean over several sets.
+    #[test]
+    fn a_parallel_build_finds_as_much_as_a_serial_one() {
+        const SEEDS: u64 = 6;
+        let third = Predicate::And(vec![Atom::Eq {
+            col: 0,
+            value: AttrValue::Int(3),
+        }]);
+        let efs = [16, 64];
+        let dense = HnswParams {
+            gamma: 2.0,
+            ..params(Metric::L2)
+        };
+        for (what, params, sorted) in [
+            ("l2", params(Metric::L2), false),
+            ("l2, grouped rows", params(Metric::L2), true),
+            ("cosine, grouped rows", params(Metric::Cosine), true),
+            ("inner product", params(Metric::InnerProduct), false),
+            ("gamma 2, grouped rows", dense, true),
+        ] {
+            let third = &third;
+            let sets: Vec<_> = std::thread::scope(|scope| {
+                let sets: Vec<_> = (1..=SEEDS)
+                    .map(|seed| {
+                        scope.spawn(move || {
+                            let rows = seeded_rows(seed * 0x5EED, ROWS, sorted);
+                            let serial = one_by_one(params, &rows);
+                            let parallel = build(params, 2, (), &rows);
+                            [None, Some(third)].map(|p| gains(&serial, &parallel, p, efs))
+                        })
+                    })
+                    .collect();
+                sets.into_iter().map(|s| s.join().expect("a set")).collect()
+            });
+            for (f, filtered) in [false, true].into_iter().enumerate() {
+                for (e, ef) in efs.into_iter().enumerate() {
+                    let mean = sets.iter().map(|set| set[f][e]).sum::<f64>() / SEEDS as f64;
+                    assert!(
+                        mean > -0.01,
+                        "{what}, ef {ef}, filtered {filtered}: recall changes by {mean:.4}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn identical_rows_cost_a_parallel_build_no_more_than_a_serial_one() {
+        let mut rows = rows(ROWS, false);
+        for i in (0..ROWS).step_by(10) {
+            rows[i] = vec![0.25; DIM];
+        }
+        let serial = one_by_one(params(Metric::L2), &rows);
+        let parallel = build(params(Metric::L2), 4, (), &rows);
+        for gain in gains(&serial, &parallel, None, [16, 64]) {
+            assert!(gain > -0.01, "recall changes by {gain:.4}");
+        }
+    }
+
+    #[test]
+    fn a_batch_leaves_a_well_formed_graph() {
+        let graph = build(params(Metric::L2), 4, (), &rows(ROWS, true));
+        assert_eq!(graph.len(), ROWS);
+        let top = (0..ROWS).map(|id| graph.levels(id) - 1).max();
+        assert_eq!(top, Some(graph.max_layer));
+        let entry = graph.entry_point.expect("an entry point");
+        assert_eq!(graph.levels(entry) - 1, graph.max_layer);
+        for id in 0..ROWS {
+            for layer in 0..graph.levels(id) {
+                let list = graph.neighbors(id, layer);
+                assert!(!list.is_empty() || layer > 0, "row {id} has no neighbors");
+                assert!(list.len() <= graph.max_degree(layer));
+                let mut seen = list.to_vec();
+                seen.sort_unstable();
+                seen.dedup();
+                assert_eq!(seen.len(), list.len(), "row {id} lists a neighbor twice");
+                for &n in list {
+                    assert_ne!(n as usize, id);
+                    assert!(graph.levels(n as usize) > layer);
+                }
+            }
+        }
+    }
+
+    /// Asks for attention every third time it is asked, and checks it is alone.
+    #[derive(Default)]
+    struct Nosy {
+        asked: Cell<usize>,
+        attended: Cell<usize>,
+        never_satisfied: bool,
+        gives_up_at: Option<usize>,
+    }
+
+    impl Host for &Nosy {
+        fn is_waiting(&self) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            self.never_satisfied || self.asked.get().is_multiple_of(3)
+        }
+
+        fn attend(&self) {
+            self.attended.set(self.attended.get() + 1);
+            if self.gives_up_at == Some(self.attended.get()) {
+                panic!("cancelled");
+            }
+        }
+    }
+
+    #[test]
+    fn interruptions_do_not_change_the_graph() {
+        let rows = rows(SERIAL_ROWS + BATCH_ROWS, false);
+        let calm = build(params(Metric::L2), 3, (), &rows).to_bytes();
+        for never_satisfied in [false, true] {
+            let nosy = Nosy {
+                never_satisfied,
+                ..Nosy::default()
+            };
+            assert_eq!(build(params(Metric::L2), 3, &nosy, &rows).to_bytes(), calm);
+            assert!(nosy.attended.get() > 1);
+        }
+    }
+
+    #[test]
+    fn a_host_can_abandon_a_build() {
+        let rows = rows(SERIAL_ROWS + BATCH_ROWS, false);
+        let nosy = Nosy {
+            gives_up_at: Some(5),
+            ..Nosy::default()
+        };
+        let abandoned = catch_unwind(AssertUnwindSafe(|| {
+            build(params(Metric::L2), 3, &nosy, &rows)
+        }));
+        assert!(abandoned.is_err());
+        assert_eq!(nosy.attended.get(), 5);
+    }
+
+    #[test]
+    fn a_build_that_gets_no_helpers_still_finishes() {
+        struct Refuses;
+        impl Host for Refuses {
+            fn starting(&self, _start: &mut dyn FnMut()) {}
+        }
+        let rows = rows(SERIAL_ROWS + BATCH_ROWS + 3, false);
+        assert_eq!(
+            build(params(Metric::L2), 4, Refuses, &rows).to_bytes(),
+            build(params(Metric::L2), 4, (), &rows).to_bytes()
+        );
+    }
+
+    /// A thread that dies must take the build with it, on the calling thread and with
+    /// its own message, after every other thread has ended.
+    #[test]
+    fn a_panic_in_a_helper_reaches_the_caller() {
+        let caller = std::thread::current().id();
+        let builder = GraphBuilder::new(params(Metric::L2), 3, ());
+        let helper_ran = AtomicBool::new(false);
+        let died = catch_unwind(AssertUnwindSafe(|| {
+            builder.share_out(100, 1, |_, i, _| {
+                if std::thread::current().id() != caller {
+                    helper_ran.store(true, Ordering::Relaxed);
+                    panic!("a helper broke");
+                }
+                // The caller must not finish everything before a helper has started.
+                while !helper_ran.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                Ok(i)
+            })
+        }));
+        let message = died.expect_err("the panic was lost");
+        assert_eq!(message.downcast_ref::<&str>(), Some(&"a helper broke"));
+    }
+
+    #[test]
+    fn a_bad_row_is_refused_in_a_batch_too() {
+        let mut builder = GraphBuilder::new(params(Metric::L2), 2, ());
+        for row in rows(SERIAL_ROWS + 1, false) {
+            builder.add(row, vec![]).expect("add");
+        }
+        assert_eq!(builder.add(vec![], vec![]), Err(HnswError::EmptyVector));
+        assert!(matches!(
+            builder.add(vec![1.0; DIM + 1], vec![]),
+            Err(HnswError::DimensionMismatch { .. })
+        ));
+        assert_eq!(builder.graph().len(), SERIAL_ROWS + 1);
+    }
+}

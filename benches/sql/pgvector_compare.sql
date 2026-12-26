@@ -49,13 +49,9 @@ CREATE TABLE pgv_recall (ef int, query_id int, hits int);
 
 -- Matched to brindle's defaults: m = 16, ef_construction = 64.
 --
--- Timed twice, because the honest build comparison needs both. pgvector's build
--- is parallel (max_parallel_maintenance_workers, default 2), and brindle's is
--- single-threaded, so the default-settings number compares a 3-backend build
--- against a 1-backend one. The serial number is the like-for-like figure; the
--- parallel one is what a user actually gets from pgvector today. Reporting only
--- the first would overstate the gap, reporting only the second would understate
--- what pgvector delivers.
+-- Timed twice, as brindle's is in index_baseline.sql. Both build in parallel by
+-- default (max_parallel_maintenance_workers, default 2), which is what a user gets;
+-- the serial figure compares the work each one does.
 DO $$
 DECLARE started timestamptz;
 BEGIN

@@ -41,11 +41,14 @@ BEGIN
             pg_relation_size(index_name::regclass));
 END $$;
 
-CALL ann_build('brindle', format(
+-- Serial first, to compare the work each engine does; the parallel build that the
+-- default settings give comes second and is the one queried.
+CALL ann_build('brindle (serial)', format(
     'CREATE INDEX ann_brindle_idx ON ann_base USING brindle (embedding) WITH (m = %s, ef_construction = %s)',
     :m, :efc), 'ann_brindle_idx', 0);
--- Serial first, for a like-for-like build time; the parallel build pgvector
--- would really use comes second and is the one queried.
+CALL ann_build('brindle (parallel)', format(
+    'CREATE INDEX ann_brindle_idx ON ann_base USING brindle (embedding) WITH (m = %s, ef_construction = %s)',
+    :m, :efc), 'ann_brindle_idx', 2);
 CALL ann_build('pgvector (serial)', format(
     'CREATE INDEX ann_pgv_idx ON ann_pgv USING hnsw (embedding vector_l2_ops) WITH (m = %s, ef_construction = %s)',
     :m, :efc), 'ann_pgv_idx', 0);

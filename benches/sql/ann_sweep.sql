@@ -91,7 +91,7 @@ FROM per_query JOIN ann_recall r USING (engine, ef) JOIN spread s USING (engine,
 GROUP BY engine, ef, r.recall, s.passes_apart;
 
 \echo ''
-\echo '=== build (seconds; Brindle is single-threaded) ==='
+\echo '=== build (seconds; parallel is two workers beside the leader) ==='
 SELECT engine, round(seconds::numeric, 1) AS seconds, pg_size_pretty(bytes) AS index_size
 FROM ann_builds ORDER BY engine;
 

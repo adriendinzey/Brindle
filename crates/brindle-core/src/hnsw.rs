@@ -30,6 +30,8 @@ use crate::distance::{l2_distance, DistanceError};
 use crate::filter::{AttrValue, Predicate};
 use crate::vector::{cmp_distance, is_nearer, Metric};
 
+pub mod build;
+
 /// Errors from index operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HnswError {
@@ -1782,21 +1784,19 @@ fn select_neighbors_heuristic<S: GraphStore>(
     Ok(selected)
 }
 
-/// Add `new_neighbor` to `node`'s list at `layer`, pruning back to the degree cap
-/// if the list overflows — the back-edge half of an insert. Reads the current
-/// list, appends, and either writes it back or prunes the overflowed set with the
-/// same heuristic the forward edges use, so the resulting graph is identical to
-/// building the list nested.
-fn add_back_edge<S: GraphStoreMut>(
-    store: &mut S,
+/// Leave in `scratch.cand_neighbors` what `node`'s list at `layer` becomes once
+/// `added` point back at it: the back-edge half of an insert. Past the degree cap
+/// the list is pruned with the same heuristic the forward edges use.
+fn list_with<S: GraphStore>(
+    store: &S,
     node: NodeRef,
     layer: usize,
-    new_neighbor: NodeRef,
+    added: impl IntoIterator<Item = NodeRef>,
     max_deg: usize,
     scratch: &mut Scratch,
 ) -> Result<(), S::Error> {
     store.neighbors(node, layer, &mut scratch.cand_neighbors)?;
-    scratch.cand_neighbors.push(new_neighbor);
+    scratch.cand_neighbors.extend(added);
     if scratch.cand_neighbors.len() > max_deg {
         store.load_vector(node, &mut scratch.base)?;
         scratch.pruning.clear();
@@ -1805,12 +1805,81 @@ fn add_back_edge<S: GraphStoreMut>(
             let d = store.distance(&scratch.base, nn)?;
             scratch.pruning.push(Cand { dist: d, id: nn });
         }
-        let kept = select_neighbors_heuristic(store, &scratch.pruning, max_deg, &mut scratch.base)?;
-        store.set_neighbors(node, layer, &kept)?;
-    } else {
-        store.set_neighbors(node, layer, &scratch.cand_neighbors)?;
+        scratch.cand_neighbors =
+            select_neighbors_heuristic(store, &scratch.pruning, max_deg, &mut scratch.base)?;
     }
     Ok(())
+}
+
+/// The neighbors a new node at `level` should have, as `(layer, neighbors)` from the
+/// top layer down: the half of an insert that only reads.
+///
+/// `peers` are nodes the graph does not lead to yet but the new one may still link
+/// to, each scored against `vector` and with its level. A lone insert has none; a
+/// batch passes the rows that come before this one in it.
+fn choose_neighbors<S: GraphStore>(
+    store: &S,
+    vector: &[f32],
+    level: usize,
+    peers: &[(Cand, usize)],
+    scratch: &mut Scratch,
+) -> Result<Vec<(usize, Vec<NodeRef>)>, S::Error> {
+    let params = store.params();
+    let entry = store.entry();
+    // Nothing has a neighbor above the highest node there is.
+    let peer_top = peers.iter().map(|&(_, level)| level).max();
+    let Some(top) = entry.map(|(_, level)| level).max(peer_top) else {
+        return Ok(Vec::new());
+    };
+    // Build never filters, so no allowance is ever drawn on; the counters ride
+    // along because one layer search serves both paths.
+    let mut build = Traversal::unfiltered();
+    let mut ep_ids: Vec<NodeRef> = entry.iter().map(|&(node, _)| node).collect();
+
+    // Greedy descent from the top down to just above the new node's level.
+    if let Some((_, entry_level)) = entry {
+        for lc in ((level + 1)..=entry_level).rev() {
+            let w = search_layer(
+                store, vector, &ep_ids, 1, lc, None, &mut build, scratch, params.m,
+            )?;
+            if let Some(nearest) = w.first() {
+                ep_ids = vec![nearest.id];
+            }
+        }
+    }
+
+    let start = level.min(top);
+    let mut chosen = Vec::with_capacity(start + 1);
+    for lc in (0..=start).rev() {
+        let mut found = Vec::new();
+        if let Some((node, _)) = entry.filter(|&(_, entry_level)| lc <= entry_level) {
+            found = search_layer(
+                store,
+                vector,
+                &ep_ids,
+                params.ef_construction,
+                lc,
+                None,
+                &mut build,
+                scratch,
+                params.m,
+            )?;
+            ep_ids = found.iter().map(|c| c.id).collect();
+            if ep_ids.is_empty() {
+                ep_ids = vec![node];
+            }
+        }
+        if !peers.is_empty() {
+            let here = peers.iter().filter(|&&(_, level)| lc <= level);
+            found.extend(here.map(|&(cand, _)| cand));
+            found.sort_unstable();
+            found.truncate(params.ef_construction);
+        }
+        let selected =
+            select_neighbors_heuristic(store, &found, params.max_degree(lc), &mut scratch.base)?;
+        chosen.push((lc, selected));
+    }
+    Ok(chosen)
 }
 
 /// Approximate k-NN search over any [`GraphStore`]. Returns up to `k`
@@ -1942,6 +2011,28 @@ pub fn settle_l2_ties<S: GraphStore>(
     Ok(())
 }
 
+/// Refuse a vector a graph with these parameters cannot hold.
+fn check_vector(params: &GraphParams, vector: &[f32]) -> Result<(), HnswError> {
+    if vector.is_empty() {
+        return Err(HnswError::EmptyVector);
+    }
+    // Refused on the way in, not only on the way back: a graph that accepted a
+    // wider vector could serialize to something it could never read back.
+    if vector.len() > HnswParams::MAX_DIM {
+        return Err(HnswError::DimensionTooLarge {
+            got: vector.len(),
+            max: HnswParams::MAX_DIM,
+        });
+    }
+    if params.dim != 0 && vector.len() != params.dim {
+        return Err(HnswError::DimensionMismatch {
+            expected: params.dim,
+            got: vector.len(),
+        });
+    }
+    Ok(())
+}
+
 /// Insert a vector, its attribute row and the store's payload into any
 /// [`GraphStoreMut`], returning the new node. The one implementation of HNSW
 /// insertion, run over both the in-memory graph and the paged one: level
@@ -1953,101 +2044,33 @@ pub fn insert_into<S: GraphStoreMut>(
     attrs: &[AttrValue],
     payload: S::Payload,
 ) -> Result<NodeRef, S::Error> {
-    if vector.is_empty() {
-        return Err(HnswError::EmptyVector.into());
-    }
-    // Refused on the way in, not only on the way back: a graph that accepted a
-    // wider vector could serialize to something it could never read back.
-    if vector.len() > HnswParams::MAX_DIM {
-        return Err(HnswError::DimensionTooLarge {
-            got: vector.len(),
-            max: HnswParams::MAX_DIM,
-        }
-        .into());
-    }
     let params = store.params();
-    if params.dim != 0 && vector.len() != params.dim {
-        return Err(HnswError::DimensionMismatch {
-            expected: params.dim,
-            got: vector.len(),
-        }
-        .into());
-    }
+    check_vector(&params, vector)?;
 
     let level = store.next_level()?;
     let id = store.add_node(level, vector, attrs, payload)?;
 
-    let (entry, entry_level) = match store.entry() {
-        None => {
-            store.set_entry(id, level)?;
-            return Ok(id);
-        }
-        Some(e) => e,
+    let Some((_, entry_level)) = store.entry() else {
+        store.set_entry(id, level)?;
+        return Ok(id);
     };
 
-    let m = params.m;
-    let ef_construction = params.ef_construction;
-    let mut scratch = Scratch::default();
-    // Build never filters, so no allowance is ever drawn on; the counters ride
-    // along because one layer search serves both paths.
-    let mut build = Traversal::unfiltered();
-    let mut ep_ids = vec![entry];
-
-    // Greedy descent from the top down to just above the new node's level.
-    if entry_level > level {
-        for lc in ((level + 1)..=entry_level).rev() {
-            let w = search_layer(
-                store,
-                vector,
-                &ep_ids,
-                1,
-                lc,
-                None,
-                &mut build,
-                &mut scratch,
-                m,
-            )?;
-            if let Some(nearest) = w.first() {
-                ep_ids = vec![nearest.id];
-            }
-        }
-    }
-
-    // Connect at each layer from min(level, entry_level) down to 0: the new
-    // node's own list at every layer first, and only then the back-edges that
+    // The new node's own list at every layer first, and only then the back-edges that
     // make it reachable. A store that persists each change on its own can stop
     // between any two of them — a crash, an error — and a node something points
     // at must already lead on, at every layer, or a descent that lands on it
     // finds nothing below. Deferring the back-edges changes no result: a
     // layer's search reads only that layer's lists, and the new node is not
     // reachable at a layer until its back-edges there are written.
-    let start = level.min(entry_level);
-    let mut chosen = Vec::with_capacity(start + 1);
-    for lc in (0..=start).rev() {
-        let w = search_layer(
-            store,
-            vector,
-            &ep_ids,
-            ef_construction,
-            lc,
-            None,
-            &mut build,
-            &mut scratch,
-            m,
-        )?;
-        let selected =
-            select_neighbors_heuristic(store, &w, params.max_degree(lc), &mut scratch.base)?;
-        store.set_neighbors(id, lc, &selected)?;
-        chosen.push((lc, selected));
-
-        ep_ids = w.iter().map(|c| c.id).collect();
-        if ep_ids.is_empty() {
-            ep_ids = vec![entry];
-        }
+    let mut scratch = Scratch::default();
+    let chosen = choose_neighbors(store, vector, level, &[], &mut scratch)?;
+    for (lc, selected) in &chosen {
+        store.set_neighbors(id, *lc, selected)?;
     }
     for (lc, selected) in &chosen {
         for &n in selected {
-            add_back_edge(store, n, *lc, id, params.max_degree(*lc), &mut scratch)?;
+            list_with(store, n, *lc, [id], params.max_degree(*lc), &mut scratch)?;
+            store.set_neighbors(n, *lc, &scratch.cand_neighbors)?;
         }
     }
 
