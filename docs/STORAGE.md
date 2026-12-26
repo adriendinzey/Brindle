@@ -264,6 +264,11 @@ Three deliberate choices:
   rows are a handful of values per node; the packing is not where this format's
   space goes.
 
+  Text and `uuid` do not fit, so an `Int` slot holds SipHash-2-4 of their bytes
+  under the key `brindle:attr-key`. The function and the key are part of this
+  format: a build that hashed differently would find nothing in an older index.
+  [FILTERING.md](FILTERING.md) § 3 lists what the other types are stored as.
+
   **Nothing stores an attribute *schema*.** Positions in the row are the index's
   own attribute order — the included columns as the catalog lists them — so the
   mapping lives in the index's tuple descriptor, which every path already has

@@ -258,12 +258,8 @@ as **key columns after the vector**; Brindle stores those attribute values
 **inside the index** next to each vector:
 
 ```sql
-CREATE INDEX ON docs USING brindle (embedding, tenant_id, in_stock, price);
+CREATE INDEX ON docs USING brindle (embedding, tenant_id, status, created_at);
 ```
-
-(`in_stock` rather than a `status` text label: string labels want the dictionary
-encoding described below and are refused at `CREATE INDEX` today, so an example
-using one would not run.)
 
 **Not `INCLUDE (...)`, and the distinction is the whole mechanism.** Postgres
 matches a `WHERE` clause to an index column only if that column is part of the
@@ -278,28 +274,51 @@ An earlier draft of this document specified `INCLUDE`. It was wrong: measured,
 the access method received `nkeys = 0` and the plan read `Filter:` rather than
 `Index Cond:`.
 
-Filterable columns must have a brindle operator class, which ships for `bool`,
-`int2`, `int4`, `int8`, `float4` and `float8`. Anything else is refused at
-`CREATE INDEX` with Postgres's own "no default operator class" error rather than
-being silently unfilterable.
+Filterable columns must have a brindle operator class. Anything without one is
+refused at `CREATE INDEX` with Postgres's own "no default operator class" error
+rather than being silently unfilterable. What each type is stored as decides what
+it can be asked:
+
+| Type | Stored as | Comparisons |
+|---|---|---|
+| `bool`, `int2`, `int4`, `int8` | the value | `=` `<` `<=` `>=` `>` |
+| `float4`, `float8` | the value | `=` `<` `<=` `>=` `>` |
+| `date` | days since 2000-01-01 | `=` `<` `<=` `>=` `>` |
+| `timestamp`, `timestamptz` | microseconds since 2000-01-01 | `=` `<` `<=` `>=` `>` |
+| enums | the label's OID | `=` |
+| `text`, `uuid`; `varchar` and domains over text | a 64-bit hash | `=` |
 
 Supported predicate shapes in Tier 1, as shipped:
-- **equality**: `tenant_id = 42` — on any of the numeric types above.
-- **range**: `price < 50`, `score BETWEEN 1 AND 9` — `<`, `<=`, `>=`, `>`.
+- **equality**: `tenant_id = 42`, `status = 'active'`.
+- **range**: `price < 50`, `created_at >= '2026-01-01'` — `<`, `<=`, `>=`, `>`.
 - **conjunctions** of the above (`AND`).
-
-Comparisons work across widths within a family, so `bigint_col = 42` pushes
-without the literal needing a cast; integers and floats do not mix, because the
-stored value and the bound have to compare as one type.
 
 These are evaluated with zero heap access during traversal — the whole point.
 
-Not yet shipped, and refused at `CREATE INDEX` rather than silently ignored:
-**string labels** (`status = 'active'`, which wants the dictionary encoding this
-document describes for `AttrValue::Int`) and **dates and timestamps** (which
-would map onto the integer path). `OR` and `NOT` are Tier 1 gaps too: the
-predicate model has an `And` conjunction only, and anything else stays with the
-executor.
+**Text is compared by hash, then for real.** Two different strings can share a
+hash, so for a filter on `text` or `uuid` the executor compares the actual values
+of each row before returning it. A collision therefore costs one of the
+`ef_search` places and never a wrong row. The hash is SipHash-2-4, for which
+finding a string that collides with a chosen one is not practical; that matters
+when tenants name their own labels.
+
+**A nondeterministic collation is refused** at `CREATE INDEX`, for example a
+case-insensitive one. There `=` holds between strings with different bytes, which
+hash differently, and the index would miss them. Leave the column out, or index it
+as `(status COLLATE "C")` and filter with the same collation.
+
+**Both sides must be the same kind of value.** Integer widths mix, so
+`bigint_col = 42` pushes without a cast, and so do the two float widths. Other
+pairs are applied after the search:
+- an integer against a float;
+- a `date`, `timestamp` or `timestamptz` against another of the three, because the
+  answer depends on the session's time zone or the two are stored in different
+  units. A plain literal takes the column's type and is fine; write
+  `created_at >= current_date::timestamptz` rather than
+  `created_at >= current_date`.
+
+Also applied after the search: `IN` lists, `OR`, `NOT`, `LIKE`, and ranges on text
+or enums. `char(n)` has no operator class, because its `=` ignores trailing spaces.
 
 Anything the index cannot express is left to the executor rather than dropped,
 and the scan reports a recheck for it — so a refused qual costs recall, never
