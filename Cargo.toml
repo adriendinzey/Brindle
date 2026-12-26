@@ -39,6 +39,7 @@ pg_test = []
 
 [dependencies]
 brindle-core = { path = "crates/brindle-core" }
+libc = "0.2"
 pgrx = "=0.20.1"
 
 [dev-dependencies]

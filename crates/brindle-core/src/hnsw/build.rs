@@ -29,12 +29,15 @@ use crate::filter::AttrValue;
 
 /// Rows inserted one by one before the first batch. A graph this small is built in
 /// no time, and a table this small gets the same index however it is built.
-const SERIAL_ROWS: usize = 1000;
+///
+/// Tests use smaller numbers, which cost them less and are harder on the graph: a
+/// batch is as large beside what came before it.
+const SERIAL_ROWS: usize = if cfg!(test) { 125 } else { 1000 };
 
 /// Rows linked together. Each is compared with every earlier row of its batch, so
 /// the batch must stay small beside what a search looks at; and a batch has to be
 /// long enough to be worth starting threads for.
-const BATCH_ROWS: usize = 512;
+const BATCH_ROWS: usize = if cfg!(test) { 64 } else { 512 };
 
 /// How many lists a thread takes at a time in step 3, where one is quick to do.
 const LISTS_AT_ONCE: usize = 16;
@@ -250,7 +253,7 @@ mod tests {
     use crate::vector::Metric;
 
     const DIM: usize = 16;
-    const ROWS: usize = SERIAL_ROWS + 4 * BATCH_ROWS + 77;
+    const ROWS: usize = SERIAL_ROWS + 4 * BATCH_ROWS + 19;
 
     /// Vectors around 40 centers. `sorted` puts each center's rows next to each other,
     /// as in a table loaded one category at a time.
@@ -297,33 +300,59 @@ mod tests {
         graph
     }
 
-    /// The share of the true ten nearest that a search finds, over queries taken from
-    /// between the rows.
-    fn recall(graph: &Hnsw, ef: usize, predicate: Option<&Predicate>) -> f64 {
-        let queries = 200;
-        let mut found = 0;
-        for q in 0..queries {
-            let (a, b) = (q * 13 % graph.len(), (q * 13 + 1) % graph.len());
-            let query: Vec<f32> = graph
-                .vector(a)
-                .iter()
-                .zip(graph.vector(b))
-                .map(|(x, y)| 0.8 * x + 0.2 * y)
-                .collect();
-            let mut exact = graph.brute_force(&query, graph.len()).expect("exact");
-            exact.retain(|&(_, id)| graph.node_matches(id, predicate));
-            let near = match predicate {
-                None => graph.search(&query, 10, ef),
-                Some(p) => graph.search_filtered(&query, 10, ef, p),
-            };
-            let farthest = exact[9].0;
-            found += near
-                .expect("search")
-                .iter()
-                .filter(|r| r.0 <= farthest)
-                .count();
-        }
-        found as f64 / (10 * queries) as f64
+    /// Queries from between the rows, each with the distance of its tenth nearest row
+    /// among those that match.
+    fn queries(graph: &Hnsw, predicate: Option<&Predicate>) -> Vec<(Vec<f32>, f32)> {
+        (0..100)
+            .map(|q| {
+                let (a, b) = (q * 13 % graph.len(), (q * 13 + 1) % graph.len());
+                let query: Vec<f32> = graph
+                    .vector(a)
+                    .iter()
+                    .zip(graph.vector(b))
+                    .map(|(x, y)| 0.8 * x + 0.2 * y)
+                    .collect();
+                let mut exact = graph.brute_force(&query, graph.len()).expect("exact");
+                exact.retain(|&(_, id)| graph.node_matches(id, predicate));
+                (query, exact[9].0)
+            })
+            .collect()
+    }
+
+    /// The share of the true ten nearest that a search finds.
+    fn recall(
+        graph: &Hnsw,
+        queries: &[(Vec<f32>, f32)],
+        ef: usize,
+        predicate: Option<&Predicate>,
+    ) -> f64 {
+        let found: usize = queries
+            .iter()
+            .map(|(query, tenth)| {
+                let near = match predicate {
+                    None => graph.search(query, 10, ef),
+                    Some(p) => graph.search_filtered(query, 10, ef, p),
+                };
+                near.expect("search")
+                    .iter()
+                    .filter(|r| r.0 <= *tenth)
+                    .count()
+            })
+            .sum();
+        found as f64 / (10 * queries.len()) as f64
+    }
+
+    /// How much more a parallel build finds than a serial one, for each `ef`.
+    fn gains(
+        serial: &Hnsw,
+        parallel: &Hnsw,
+        predicate: Option<&Predicate>,
+        efs: [usize; 2],
+    ) -> [f64; 2] {
+        let queries = queries(serial, predicate);
+        efs.map(|ef| {
+            recall(parallel, &queries, ef, predicate) - recall(serial, &queries, ef, predicate)
+        })
     }
 
     #[test]
@@ -370,12 +399,7 @@ mod tests {
             col: 0,
             value: AttrValue::Int(3),
         }]);
-        let searches = [
-            (None, 16),
-            (None, 64),
-            (Some(&third), 16),
-            (Some(&third), 64),
-        ];
+        let efs = [16, 64];
         let dense = HnswParams {
             gamma: 2.0,
             ..params(Metric::L2)
@@ -387,30 +411,28 @@ mod tests {
             ("inner product", params(Metric::InnerProduct), false),
             ("gamma 2, grouped rows", dense, true),
         ] {
-            let gains = std::thread::scope(|scope| {
+            let third = &third;
+            let sets: Vec<_> = std::thread::scope(|scope| {
                 let sets: Vec<_> = (1..=SEEDS)
                     .map(|seed| {
                         scope.spawn(move || {
                             let rows = seeded_rows(seed * 0x5EED, ROWS, sorted);
                             let serial = one_by_one(params, &rows);
                             let parallel = build(params, 2, (), &rows);
-                            searches.map(|(predicate, ef)| {
-                                recall(&parallel, ef, predicate) - recall(&serial, ef, predicate)
-                            })
+                            [None, Some(third)].map(|p| gains(&serial, &parallel, p, efs))
                         })
                     })
                     .collect();
-                sets.into_iter()
-                    .map(|set| set.join().expect("a set of rows"))
-                    .collect::<Vec<_>>()
+                sets.into_iter().map(|s| s.join().expect("a set")).collect()
             });
-            for (i, (predicate, ef)) in searches.iter().enumerate() {
-                let mean = gains.iter().map(|g| g[i]).sum::<f64>() / SEEDS as f64;
-                assert!(
-                    mean > -0.01,
-                    "{what}, ef {ef}, filtered {}: recall changes by {mean:.4}",
-                    predicate.is_some()
-                );
+            for (f, filtered) in [false, true].into_iter().enumerate() {
+                for (e, ef) in efs.into_iter().enumerate() {
+                    let mean = sets.iter().map(|set| set[f][e]).sum::<f64>() / SEEDS as f64;
+                    assert!(
+                        mean > -0.01,
+                        "{what}, ef {ef}, filtered {filtered}: recall changes by {mean:.4}"
+                    );
+                }
             }
         }
     }
@@ -421,9 +443,11 @@ mod tests {
         for i in (0..ROWS).step_by(10) {
             rows[i] = vec![0.25; DIM];
         }
-        let serial = recall(&one_by_one(params(Metric::L2), &rows), 64, None);
-        let parallel = recall(&build(params(Metric::L2), 4, (), &rows), 64, None);
-        assert!(parallel > serial - 0.01, "{parallel} against {serial}");
+        let serial = one_by_one(params(Metric::L2), &rows);
+        let parallel = build(params(Metric::L2), 4, (), &rows);
+        for gain in gains(&serial, &parallel, None, [16, 64]) {
+            assert!(gain > -0.01, "recall changes by {gain:.4}");
+        }
     }
 
     #[test]
@@ -513,6 +537,30 @@ mod tests {
             build(params(Metric::L2), 4, Refuses, &rows).to_bytes(),
             build(params(Metric::L2), 4, (), &rows).to_bytes()
         );
+    }
+
+    /// A thread that dies must take the build with it, on the calling thread and with
+    /// its own message, after every other thread has ended.
+    #[test]
+    fn a_panic_in_a_helper_reaches_the_caller() {
+        let caller = std::thread::current().id();
+        let builder = GraphBuilder::new(params(Metric::L2), 3, ());
+        let helper_ran = AtomicBool::new(false);
+        let died = catch_unwind(AssertUnwindSafe(|| {
+            builder.share_out(100, 1, |_, i, _| {
+                if std::thread::current().id() != caller {
+                    helper_ran.store(true, Ordering::Relaxed);
+                    panic!("a helper broke");
+                }
+                // The caller must not finish everything before a helper has started.
+                while !helper_ran.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+                Ok(i)
+            })
+        }));
+        let message = died.expect_err("the panic was lost");
+        assert_eq!(message.downcast_ref::<&str>(), Some(&"a helper broke"));
     }
 
     #[test]

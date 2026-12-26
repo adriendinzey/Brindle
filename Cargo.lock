@@ -75,6 +75,7 @@ name = "brindle"
 version = "0.3.0"
 dependencies = [
  "brindle-core",
+ "libc",
  "pgrx",
  "pgrx-tests",
 ]

@@ -16,6 +16,7 @@ pub mod options;
 pub mod page;
 pub mod paged;
 pub mod scan;
+mod workers;
 
 use core::ffi::c_void;
 
@@ -24,6 +25,7 @@ use pgrx::prelude::*;
 use pgrx::{pg_guard, pg_sys, Array, FromDatum, PgBox};
 
 use brindle_core::filter::AttrValue;
+use brindle_core::hnsw::build::GraphBuilder;
 use brindle_core::hnsw::{insert_into, Hnsw, HnswParams};
 
 use crate::pg_vector;
@@ -31,6 +33,7 @@ use opclass::VectorKind;
 use options::build_params;
 use page::{TidPair, UnrankableRow};
 use paged::{PagedStore, StoreError};
+use workers::Backend;
 
 /// Handler returning the filled `IndexAmRoutine`; referenced by
 /// `CREATE ACCESS METHOD brindle`.
@@ -120,7 +123,7 @@ CREATE OPERATOR CLASS real_array_l2_ops
 /// Accumulates the graph and the node-id → heap-TID table during a build.
 /// Node ids are dense insertion order, so `heap_tids[i]` addresses node `i`.
 struct BuildState {
-    hnsw: Hnsw,
+    builder: GraphBuilder<Backend>,
     heap_tids: Vec<TidPair>,
     /// Rows with attributes but no vector to rank by: a NULL one, or one the
     /// metric gives no distance to anything ([`Metric::can_rank`]). They cannot go
@@ -209,11 +212,11 @@ unsafe extern "C-unwind" fn build_callback(
         error!("brindle: {e}");
     }
     state.width = vector.len();
-    if !state.hnsw.metric().can_rank(&vector) {
+    if !state.builder.graph().metric().can_rank(&vector) {
         state.unrankable.push((item_pointer_get_both(*tid), row));
         return;
     }
-    match state.hnsw.insert_with_attrs(vector, row) {
+    match state.builder.add(vector, row) {
         Ok(_) => state.heap_tids.push(item_pointer_get_both(*tid)),
         Err(e) => error!("brindle: {e}"),
     }
@@ -227,7 +230,7 @@ unsafe extern "C-unwind" fn ambuild(
 ) -> *mut pg_sys::IndexBuildResult {
     attrs::check_columns(index);
     let mut state = BuildState {
-        hnsw: Hnsw::new(build_params(index)),
+        builder: GraphBuilder::new(build_params(index), 1 + workers::helpers(heap), Backend),
         heap_tids: Vec::new(),
         unrankable: Vec::new(),
         width: 0,
@@ -247,6 +250,11 @@ unsafe extern "C-unwind" fn ambuild(
         core::ptr::null_mut(),
     );
 
+    let graph = match state.builder.finish() {
+        Ok(graph) => graph,
+        Err(e) => error!("brindle: {e}"),
+    };
+
     // Every row this index holds, not just the ones in the graph: this becomes
     // pg_class.reltuples for the index, and amvacuumcleanup reports the heap's
     // count for a non-partial index -- so counting only graph nodes would make
@@ -257,7 +265,7 @@ unsafe extern "C-unwind" fn ambuild(
     if let Err(e) = paged::build(
         index,
         pg_sys::ForkNumber::MAIN_FORKNUM,
-        &state.hnsw,
+        &graph,
         &state.heap_tids,
         &state.unrankable,
         state.width,
@@ -604,6 +612,7 @@ mod tests {
     use pgrx::prelude::*;
     use pgrx::{pg_guard, pg_sys, PgRelation};
 
+    use brindle_core::hnsw::build::GraphBuilder;
     use brindle_core::hnsw::{Hnsw, HnswParams};
     use brindle_core::vector::Metric;
 
@@ -763,6 +772,65 @@ mod tests {
                 local.search(&query, 10, 64).expect("search"),
                 "persisted graph diverged from in-memory build for {query:?}"
             );
+        }
+    }
+
+    /// What a graph answers with a small budget, which is what tells two graphs over the
+    /// same rows apart.
+    fn answers<E: core::fmt::Debug>(
+        search: impl Fn(&[f32]) -> Result<Vec<(f32, usize)>, E>,
+    ) -> Vec<Vec<usize>> {
+        (0..200)
+            .map(|q| {
+                let mut query = fixture_vector(q * 37);
+                query[0] += 0.3;
+                query[2] += 0.4;
+                let found = search(&query).expect("search");
+                found.into_iter().map(|(_, id)| id).collect()
+            })
+            .collect()
+    }
+
+    /// Past the first thousand rows a parallel build links rows in batches, and gets the
+    /// same graph from any number of threads. Without parallelism it stays the graph that
+    /// single inserts build.
+    #[pg_test]
+    fn a_parallel_build_gives_one_graph_for_any_number_of_workers() {
+        create_fixture("t_par", 1200);
+        // Rows that stay out of the graph, among those that go in it: the heap
+        // pointers must still belong to the right nodes.
+        Spi::run("INSERT INTO t_par SELECT -i, NULL FROM generate_series(1, 9) i").expect("nulls");
+        insert_fixture_rows("t_par", 1201, 2000);
+
+        let (mut single, mut batched) = (
+            Hnsw::new(HnswParams::default()),
+            GraphBuilder::new(HnswParams::default(), 2, ()),
+        );
+        for i in 1..=2000 {
+            single.insert(fixture_vector(i)).expect("insert");
+            batched.add(fixture_vector(i), vec![]).expect("add");
+        }
+        let batched = batched.finish().expect("finish");
+        let single = answers(|q| single.search(q, 2, 2));
+        let batched = answers(|q| batched.search(q, 2, 2));
+        assert_ne!(single, batched, "the test cannot tell the two builds apart");
+
+        for (workers, expected) in [(0, &single), (1, &batched), (4, &batched)] {
+            Spi::run(&format!(
+                "SET LOCAL max_parallel_maintenance_workers = {workers};
+                 DROP INDEX IF EXISTS t_par_idx;
+                 CREATE INDEX t_par_idx ON t_par USING brindle (embedding)"
+            ))
+            .expect("create index");
+            let (graph, tids, unrankable) = load_persisted("t_par_idx");
+            assert_eq!((graph.len(), tids.len(), unrankable.len()), (2000, 2000, 9));
+            assert!(
+                &answers(|q| graph.search(q, 2, 2)) == expected,
+                "a build with {workers} workers gave another graph"
+            );
+            for node in [0, 999, 1000, 1199, 1200, 1511, 1512, 1999] {
+                assert_eq!(heap_row_at(&tids[node], "t_par"), node as i64 + 1);
+            }
         }
     }
 
