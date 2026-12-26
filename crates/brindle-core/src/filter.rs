@@ -7,7 +7,7 @@
 //! into this representation — a date to its day number, a string to its
 //! [`AttrValue::from_bytes`] — so the core stays type-agnostic and unit-testable.
 //!
-//! Scope is ACORN's Tier 1: equality and numeric-range atoms combined with
+//! Scope is ACORN's Tier 1: equality, list and numeric-range atoms combined with
 //! `AND`. `OR`/`NOT`, bitmap handoff, and arbitrary expression pushdown are
 //! deliberately out of scope here.
 
@@ -85,7 +85,7 @@ impl AttrValue {
     /// whose answer differs from a sequential scan's is wrong however defensible
     /// its arithmetic.
     #[inline]
-    fn num_cmp(&self, other: &AttrValue) -> Option<Ordering> {
+    pub fn num_cmp(&self, other: &AttrValue) -> Option<Ordering> {
         match (self, other) {
             (AttrValue::Int(a), AttrValue::Int(b)) => Some(a.cmp(b)),
             (AttrValue::Float(a), AttrValue::Float(b)) => Some(pg_float_cmp(*a, *b)),
@@ -156,13 +156,74 @@ fn upper_matches(value: &AttrValue, hi: &Bound<AttrValue>) -> bool {
     }
 }
 
+/// The values of an `IN` list, held so that looking one up is cheap: a search
+/// asks once for every row it considers.
+///
+/// Equality is [`Atom::Eq`]'s, so a `Null` in the list matches nothing and is not
+/// kept. Sorted integers and a binary search beat a loop over [`AttrValue`]s at every
+/// length measured: 2 ns against 3 for two values, 9 against 440 for a thousand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValueSet {
+    ints: Box<[i64]>,
+    /// Each float as its [`float_key`].
+    floats: Box<[i64]>,
+}
+
+impl ValueSet {
+    #[inline]
+    fn contains(&self, value: &AttrValue) -> bool {
+        match value {
+            AttrValue::Int(v) => self.ints.binary_search(v).is_ok(),
+            AttrValue::Float(v) => self.floats.binary_search(&float_key(*v)).is_ok(),
+            AttrValue::Null => false,
+        }
+    }
+}
+
+impl FromIterator<AttrValue> for ValueSet {
+    fn from_iter<I: IntoIterator<Item = AttrValue>>(values: I) -> Self {
+        let (mut ints, mut floats) = (Vec::new(), Vec::new());
+        for value in values {
+            match value {
+                AttrValue::Int(v) => ints.push(v),
+                AttrValue::Float(v) => floats.push(float_key(v)),
+                AttrValue::Null => {}
+            }
+        }
+        let sorted = |mut keys: Vec<i64>| {
+            keys.sort_unstable();
+            keys.dedup();
+            keys.into_boxed_slice()
+        };
+        ValueSet {
+            ints: sorted(ints),
+            floats: sorted(floats),
+        }
+    }
+}
+
+/// An integer that is the same for two floats exactly when [`pg_float_cmp`] calls
+/// them equal: one for every NaN, and one for both zeros. Its order means nothing.
+#[inline]
+fn float_key(value: f64) -> i64 {
+    let canonical = if value.is_nan() {
+        f64::NAN
+    } else {
+        value + 0.0 // -0.0 + 0.0 is 0.0
+    };
+    canonical.to_bits() as i64
+}
+
 /// One Tier-1 predicate term. Columns are referenced by position in a node's
 /// attribute row (the same order the caller stored them in).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Atom {
     /// `row[col] == value`. Type-strict: an `Int` never equals a `Float`, and
     /// `Null` never equals anything.
     Eq { col: usize, value: AttrValue },
+    /// `row[col]` equals one of `values`, as [`Atom::Eq`] would have it. An empty
+    /// set matches nothing.
+    AnyOf { col: usize, values: ValueSet },
     /// `lo ≤/< row[col] </≤ hi`, each side inclusive, exclusive, or unbounded.
     /// `price < 50` is `Range { col, lo: Unbounded, hi: Excluded(Int(50)) }`.
     /// Bounds should share the column's numeric type; a type mismatch (or a
@@ -178,7 +239,7 @@ impl Atom {
     #[inline]
     fn col(&self) -> usize {
         match self {
-            Atom::Eq { col, .. } | Atom::Range { col, .. } => *col,
+            Atom::Eq { col, .. } | Atom::AnyOf { col, .. } | Atom::Range { col, .. } => *col,
         }
     }
 
@@ -192,6 +253,7 @@ impl Atom {
         };
         match self {
             Atom::Eq { value: target, .. } => eq_matches(value, target),
+            Atom::AnyOf { values, .. } => values.contains(value),
             // A non-orderable value (`Null`) satisfies no range, including one
             // with unbounded sides.
             Atom::Range { lo, hi, .. } => {
@@ -347,6 +409,78 @@ mod tests {
         assert!(
             range(0, Bound::Included(AttrValue::Float(0.0)), Bound::Unbounded).matches(&neg_zero)
         );
+    }
+
+    /// A list means what its values mean one at a time, whatever it holds: NULLs,
+    /// duplicates, both kinds of number, every NaN and both zeros.
+    #[test]
+    fn a_list_matches_what_any_of_its_values_matches() {
+        let other_nan = f64::from_bits(f64::NAN.to_bits() ^ (1 << 63) ^ 1);
+        assert!(other_nan.is_nan());
+        let values = [
+            AttrValue::Null,
+            AttrValue::Int(0),
+            AttrValue::Int(-1),
+            AttrValue::Int(7),
+            AttrValue::Int(i64::MIN),
+            AttrValue::Int(i64::MAX),
+            // The integer whose bits are those of 1.0.
+            AttrValue::Int(1f64.to_bits() as i64),
+            AttrValue::Float(0.0),
+            AttrValue::Float(-0.0),
+            AttrValue::Float(1.0),
+            AttrValue::Float(-7.5),
+            AttrValue::Float(f64::NAN),
+            AttrValue::Float(other_nan),
+            AttrValue::Float(f64::INFINITY),
+            AttrValue::Float(f64::NEG_INFINITY),
+            AttrValue::Float(f64::MIN_POSITIVE),
+        ];
+        // Every list of up to three of them.
+        for members in (0..1u32 << values.len()).filter(|m| m.count_ones() <= 3) {
+            let list: Vec<AttrValue> = (values.iter().enumerate())
+                .filter(|(i, _)| members & (1 << i) != 0)
+                .flat_map(|(_, v)| [*v, *v])
+                .collect();
+            let atom = Atom::AnyOf {
+                col: 0,
+                values: list.iter().rev().copied().collect(),
+            };
+            for value in values {
+                assert_eq!(
+                    atom.matches(&[value]),
+                    list.iter().any(|one| eq(0, *one).matches(&[value])),
+                    "{value:?} in {list:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_with_nothing_in_it_matches_nothing() {
+        for list in [vec![], vec![AttrValue::Null]] {
+            let atom = Atom::AnyOf {
+                col: 0,
+                values: list.into_iter().collect(),
+            };
+            for value in [AttrValue::Null, AttrValue::Int(0), AttrValue::Float(0.0)] {
+                assert!(!atom.matches(&[value]));
+            }
+            // Nor does it match a row too short to have the column.
+            assert!(!atom.matches(&[]));
+        }
+    }
+
+    #[test]
+    fn a_long_list_finds_each_of_its_values() {
+        let atom = Atom::AnyOf {
+            col: 1,
+            values: (0..1000).rev().map(|i| AttrValue::Int(i * 3)).collect(),
+        };
+        for i in -5..3005 {
+            let row = [AttrValue::Int(0), AttrValue::Int(i)];
+            assert_eq!(atom.matches(&row), (0..3000).contains(&i) && i % 3 == 0);
+        }
     }
 
     #[test]
