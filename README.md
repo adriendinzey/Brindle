@@ -82,12 +82,14 @@ CREATE EXTENSION brindle;
 CREATE TABLE products (
     id        bigserial PRIMARY KEY,
     tenant_id int,
+    status    text,
     price     float8,
     embedding real[]
 );
 
-INSERT INTO products (tenant_id, price, embedding)
-SELECT i % 10, (i % 100)::float8, ARRAY[(i % 500)::real, (i / 500)::real]
+INSERT INTO products (tenant_id, status, price, embedding)
+SELECT i % 10, CASE WHEN i % 3 = 0 THEN 'sold out' ELSE 'active' END,
+       (i % 100)::float8, ARRAY[(i % 500)::real, (i / 500)::real]
 FROM generate_series(1, 5000) i;
 
 -- The filterable columns are KEY columns after the vector, not INCLUDE columns.
@@ -96,11 +98,11 @@ FROM generate_series(1, 5000) i;
 -- INCLUDE column never reaches the index and gets applied afterwards -- which is
 -- the post-filtering this design exists to avoid.
 CREATE INDEX products_embedding_idx
-    ON products USING brindle (embedding, tenant_id, price);
+    ON products USING brindle (embedding, tenant_id, status, price);
 
 SELECT id, price
 FROM products
-WHERE tenant_id = 7 AND price < 50
+WHERE tenant_id = 7 AND status = 'active' AND price < 50
 ORDER BY embedding <-> ARRAY[250, 10]::real[]
 LIMIT 10;
 ```
@@ -111,10 +113,16 @@ with an `Index Cond` — the predicate reaching the traversal. If it shows a
 it. (On a table this small PostgreSQL may prefer a sequential scan, which is the
 right call; `SET enable_seqscan = off` to see the index plan.)
 
-Filterable columns must have a brindle operator class, which ships for `bool`,
-`int2`, `int4`, `int8`, `float4` and `float8`. Text labels and timestamps are
-refused at `CREATE INDEX` rather than silently ignored — see
-[docs/FILTERING.md](docs/FILTERING.md) § 3 for the supported predicate shapes.
+What can be filtered inside the index:
+
+| Column type | Comparisons |
+|---|---|
+| `smallint`, `integer`, `bigint`, `real`, `double precision`, `boolean` | `=` `<` `<=` `>` `>=` |
+| `date`, `timestamp`, `timestamptz` | `=` `<` `<=` `>` `>=` |
+| `text`, `varchar`, `uuid`, enums | `=` |
+
+Any other type is refused at `CREATE INDEX`, and any other comparison is applied
+after the search. [docs/FILTERING.md](docs/FILTERING.md) § 3 has the details.
 
 Full setup notes (toolchain, the WSL2 native-filesystem loop, and parallel
 development) live in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
@@ -218,9 +226,9 @@ every setting and Brindle takes 9–12% longer:
 - `CREATE INDEX ... USING brindle` over `real[]` or `brindle_vector`, with L2,
   cosine and inner-product operator classes.
 - Filtered search: a `WHERE` clause on an indexed attribute column is pushed
-  into the graph traversal (equality and ranges on the numeric types above,
-  combined with `AND`). A qual the index cannot express is rechecked by the
-  executor rather than dropped.
+  into the graph traversal: equality and ranges on numbers, dates and timestamps,
+  equality on text, `uuid` and enums, combined with `AND`. A qual the index cannot
+  express is rechecked by the executor rather than dropped.
 - Incremental `INSERT`, `VACUUM` integration, and `ef_search` / `m` /
   `ef_construction` / `gamma` as a GUC and index options.
 - `inline_attributes` (on by default) keeps filterable values beside each graph
