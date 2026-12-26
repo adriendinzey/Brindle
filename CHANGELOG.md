@@ -8,6 +8,19 @@ versions may break).
 
 ## [Unreleased]
 
+### Changed
+
+- **`CREATE INDEX` and `REINDEX` use several cores.** With Postgres's default settings a
+  build now takes about 40% of the time it did: a million SIFT vectors in 252 s instead of
+  623 s. `max_parallel_maintenance_workers` says how many threads may help, never more
+  than `max_parallel_workers` or the table's own `parallel_workers`; at 0 the build and
+  its index are what they were. The first 1000 rows are always built one at a time.
+- **An index built this way is a slightly different one**, the same for any number of
+  helpers. Unfiltered searches found as much on SIFT1M and up to four points more on the
+  generated benchmarks. One kind of filtered search got slower: 1% scattered matches at
+  `ef_search` 256, by about a quarter. [docs/BENCHMARKS.md](docs/BENCHMARKS.md#the-parallel-build)
+  has the figures. Existing indexes are untouched until a `REINDEX`.
+
 ## [0.3.0] - 2026-12-26
 
 Filters on dates, timestamps, text, `uuid` and enums, and faster searches.

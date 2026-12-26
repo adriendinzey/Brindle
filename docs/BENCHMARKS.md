@@ -4,9 +4,8 @@ Honest numbers for the index: how long it takes to build, how long a query
 takes, how much of the true answer it finds, and what an insert costs, against
 pgvector on the same rows.
 
-Read the caveats before quoting anything here. Two of the numbers below say
-more about the fixture than about Brindle, and one of them looks alarming until
-you know why.
+Read the caveats before quoting anything here. Two of the numbers below say more about
+the fixture than about Brindle, and one of them looks alarming until you know why.
 
 > **The figures published with 0.1.0 were wrong, and this file replaces them.**
 > They came from the Postgres that `cargo pgrx init` builds, which has assertions
@@ -15,8 +14,7 @@ you know why.
 > Brindle, so it hid part of Brindle's gap. 0.1.0 was published as 13% slower than
 > pgvector on an unfiltered query. On a normal server it was about 40% slower.
 > Everything here was measured on a normal server. Recall does not depend on the
-> server and is unchanged on the clustered and filtered fixtures; the uniform
-> fixture's vectors do depend on it, so its figures have moved
+> server, except on the uniform fixture, whose vectors do
 > ([why](#uniform-fixture--the-worst-case-and-a-lesson)).
 
 ## How to reproduce
@@ -41,8 +39,8 @@ generates the data and prints the tables below. Knobs (`ROWS`, `DIMS`, `QUERIES`
 Figures are only comparable within a set of runs made together. Latency moves a
 few percent between sessions, and far more when something else is using the
 machine: runs made while it was busy came out between 5% and 80% slower, and were
-thrown away. These were made overnight with 0.1.0 and the current code
-alternating, on eight cores of which one was busy with something else throughout.
+thrown away. These were made in one afternoon, on eight cores of which one or two were
+busy with something else.
 
 Nothing here runs in CI. Timing on a shared runner is noise, and no number in
 this file should ever gate a merge.
@@ -51,7 +49,7 @@ this file should ever gate a merge.
 
 | | |
 |---|---|
-| Commit | `c972586` on `main`, plus the benchmark scripts' own changes, which the build does not read |
+| Version | 0.3.0 plus the parallel build |
 | Machine | Intel i7-9700K @ 3.6 GHz, 8 cores, 15 GB RAM, WSL2 (kernel 6.18) |
 | PostgreSQL | 17.10, built by `scripts/bench_postgres.sh`: `-O2`, no assertions. Default `postgresql.conf` except `shared_buffers = 1GB` (below) |
 | pgvector | 0.8.0, its default build flags |
@@ -73,13 +71,114 @@ instead of the graph. The one point below `k` — `ef_search = 1` — is a laten
 control that deliberately reports no recall, because a scan returning one row
 has recall@10 ≤ 0.100 by construction.
 
-### Since these runs
+## Results
 
-A scan used to read each candidate's page once for its distance and again to see
-whether it was deleted. It now reads it once. The tables here were not remade for
-that, except the SIFT1M speeds. Its effect was measured on its own, by swapping the
-two builds of the library over the same indexes, twelve passes in alternating order,
-each query counting at its median:
+### Clustered fixture — the one worth comparing against later
+
+100 centroids with local noise, which is roughly how real embeddings sit:
+locally dense, globally separated.
+
+| `ef_search` | p50 | p95 | recall@10 |
+|---|---|---|---|
+| 1 (control) | 0.13 ms | 0.19 ms | — |
+| 16 | 0.27 ms | 0.38 ms | 0.835 |
+| 32 | 0.35 ms | 0.45 ms | 0.955 |
+| 64 | 0.47 ms | 0.62 ms | 0.993 |
+| 128 | 0.63 ms | 0.78 ms | 1.000 |
+| 256 | 0.86 ms | 1.12 ms | 1.000 |
+
+Build: **14.3 s** at the default settings, which let two threads help the backend's
+own, and 33.7 s without them. Index: **73 MB** (heap: 56 MB).
+
+Every query reads the index through the shared buffer cache. The table is warm in
+the ordinary Postgres sense: the index fits in `shared_buffers` and the sweep runs
+after a warm-up. A query after a server restart, before the pages are cached,
+would cost more. That cold case is not measured here.
+
+Recall reproduces to three decimals on every run: the build takes a fixed RNG seed,
+and gives the same graph for any number of helping threads above none. Latency moves a
+few percent between runs, which is why it is quoted to two decimals and no further,
+and why the search-cost table below is measured as a paired difference rather than
+read off this one.
+
+### Uniform fixture — the worst case, and a lesson
+
+Every component independent and uniform.
+
+| `ef_search` | p50 | p95 | recall@10 |
+|---|---|---|---|
+| 1 (control) | 0.17 ms | 0.27 ms | — |
+| 16 | 0.49 ms | 0.74 ms | 0.162 |
+| 32 | 0.74 ms | 1.12 ms | 0.257 |
+| 64 | 1.24 ms | 1.87 ms | 0.369 |
+| 128 | 2.36 ms | 3.23 ms | 0.517 |
+| 256 | 4.29 ms | 6.12 ms | 0.669 |
+
+Build: **22.3 s** at the default settings, 79.4 s on one thread. Index: **73 MB**.
+
+Recall of 0.16 looks like a broken index. It isn't. In 128 uniform dimensions
+distances concentrate: the benchmark measures it directly, and the 1000th
+nearest neighbour sits at **1.139×** the distance of the 1st (0.961 → 1.332 on
+the clustered fixture, a ratio of **1.386**). A greedy graph walk has almost no
+gradient to follow, so no amount of `ef_search` rescues it — and the pgvector
+control below scores the same on the same data.
+
+This is the number to hold onto when reading anyone's ANN benchmark, including
+this one: **recall is a property of the dataset at least as much as of the
+index.** Realistic recall against public datasets with published ground truth
+is measured [further down](#on-a-public-dataset-sift1m).
+
+This fixture's vectors depend on the server, not only on the seed: they are generated
+inside a hash aggregate that spills, and what spills depends on how much memory each
+allocation takes. The figures published with 0.1.0 (0.375 at `ef_search` 64) describe
+different vectors. 0.1.0 on these ones scores 0.349, and a build on one thread today
+0.332. One fixture cannot tell those two apart, because a change in the last digit of
+a distance sends the build down another path, so they were also compared outside
+Postgres over 24 sets of 100 000 uniform vectors: their mean recall agrees to within
+0.002 at `ef_search` 16, 64 and 256. The clustered fixture is not generated that way
+and is the same everywhere.
+
+## What changed since 0.1.0
+
+Two things since 0.2.0 are described below the table: reading each row once, and the
+parallel build. The table itself compares the released 0.1.0 with the code that became
+0.2.0, on the same server, the same night, runs alternating. Clustered fixture:
+
+| | 0.1.0 | 0.2.0 |
+|---|---|---|
+| index build | 109.3 s | **32.7 s** |
+| query p50, `ef_search` 64 | 0.54 ms | **0.46 ms** |
+| 1% filter, matches scattered, `ef_search` 64 | 7.03 ms | **3.14 ms** |
+| 1% filter, matches scattered, `ef_search` 256 | 22.0 ms | **9.10 ms** |
+| 1% filter, matches in one region, `ef_search` 64 | 6.54 ms | **5.67 ms** |
+| insert, one row per statement (32-d, 20 000 rows) | 3.72 ms | **1.07 ms** |
+| insert, 100 rows in one statement (32-d, 20 000 rows) | 2.88 ms | **0.47 ms** |
+| index size, no attribute columns | 73 MB | 73 MB |
+| index size, two attribute columns | **76 MB** | 138 MB |
+| recall@10, every clustered and filtered point | the same | the same |
+
+Three changes account for the table:
+
+- **The distance kernels are vectorized.** They used to add one component at a
+  time, because the compiler may not reorder a plain floating-point sum. They now
+  keep 16 running sums side by side. That is most of the build and part of
+  everything else.
+- **An insert reads each vector once.** Choosing neighbours compares the same few
+  vectors many times over, and each comparison went back to the page: about 16 800
+  buffer visits a row, now about 2 000 (`EXPLAIN (ANALYZE, BUFFERS)`, one-off).
+- **Attribute values are kept in the neighbour lists.** Testing a filter used to
+  read each candidate's own page. This is what doubles the speed of scattered
+  filters, and also what enlarges the index. It costs unfiltered queries on that
+  same index about a quarter (0.55 ms against 0.69 ms, a one-off comparison of the
+  same index built both ways). `WITH (inline_attributes = off)` turns it off; an index built by 0.1.0
+  keeps the old layout until it is rebuilt.
+
+### Reading each row once
+
+Since 0.3.0 a scan reads each candidate's page once. Before, it read the page for the
+distance and again to see whether the row was deleted. The effect was measured on its
+own, by swapping the two builds of the library over the same indexes, twelve passes in
+alternating order, each query counting at its median:
 
 | Search, at `ef_search` 64 | pages read | p50 before | p50 after |
 |---|---|---|---|
@@ -95,104 +194,32 @@ a control, moved by 0.5% at that setting, so a difference of a percent or so is 
 The 100 000-row index in this comparison has two attribute columns even for the
 unfiltered row.
 
-## Results
+### The parallel build
 
-### Clustered fixture — the one worth comparing against later
+After 0.3.0, a build can use several threads. Past the first 1000 rows they link rows
+512 at a time ([STORAGE.md § 7.1](STORAGE.md#71-build)).
+`max_parallel_maintenance_workers` says how many may help, 2 by default.
 
-100 centroids with local noise, which is roughly how real embeddings sit:
-locally dense, globally separated.
-
-| `ef_search` | p50 | p95 | recall@10 |
+| | one thread | two helpers (default) | |
 |---|---|---|---|
-| 1 (control) | 0.12 ms | 0.17 ms | — |
-| 16 | 0.26 ms | 0.34 ms | 0.814 |
-| 32 | 0.34 ms | 0.49 ms | 0.932 |
-| 64 | 0.46 ms | 0.58 ms | 0.966 |
-| 128 | 0.61 ms | 0.75 ms | 0.974 |
-| 256 | 0.86 ms | 1.09 ms | 0.974 |
+| 100 000 rows, clustered | 33.7 s | **14.3 s** | 2.4× |
+| 100 000 rows, uniform | 79.4 s | **22.3 s** | 3.6× |
+| SIFT1M | 623 s | **252 s** | 2.5× |
 
-Build: **32.7 s**, single-threaded. Index: **73 MB** (heap: 56 MB).
+Seven helpers built the clustered fixture in 7.4 s (one-off). Three threads can do better
+than three times one because a row that many new ones link to has its list pruned once
+for the whole batch.
 
-Every query reads the index through the shared buffer cache. The table is warm in
-the ordinary Postgres sense: the index fits in `shared_buffers` and the sweep runs
-after a warm-up. A query after a server restart, before the pages are cached,
-would cost more. That cold case is not measured here.
+**It is a different graph, and a slightly better one.** Recall at `ef_search` 64 goes
+from 0.966 to 0.993 on the clustered fixture
+([not by luck](#how-much-recall-depends-on-the-build)) and from 0.332 to 0.369 on the
+uniform one. On SIFT1M it is the same.
 
-Recall reproduces to three decimals on every run: the build takes a fixed RNG
-seed. Latency moves a few percent between runs, which is why it is quoted to two
-decimals and no further, and why the search-cost table below is measured as a
-paired difference rather than read off this one.
-
-### Uniform fixture — the worst case, and a lesson
-
-Every component independent and uniform.
-
-| `ef_search` | p50 | p95 | recall@10 |
-|---|---|---|---|
-| 1 (control) | 0.14 ms | 0.20 ms | — |
-| 16 | 0.45 ms | 0.60 ms | 0.131 |
-| 32 | 0.69 ms | 0.99 ms | 0.224 |
-| 64 | 1.15 ms | 1.46 ms | 0.332 |
-| 128 | 2.12 ms | 2.74 ms | 0.482 |
-| 256 | 3.95 ms | 4.91 ms | 0.643 |
-
-Build: **76.4 s**. Index: **73 MB**.
-
-Recall of 0.15 looks like a broken index. It isn't. In 128 uniform dimensions
-distances concentrate: the benchmark measures it directly, and the 1000th
-nearest neighbour sits at **1.139×** the distance of the 1st (0.961 → 1.332 on
-the clustered fixture, a ratio of **1.386**). A greedy graph walk has almost no
-gradient to follow, so no amount of `ef_search` rescues it — and the pgvector
-control below scores the same on the same data.
-
-This is the number to hold onto when reading anyone's ANN benchmark, including
-this one: **recall is a property of the dataset at least as much as of the
-index.** Realistic recall against public datasets with published ground truth
-is measured [further down](#on-a-public-dataset-sift1m).
-
-This fixture's vectors depend on the server, not only on the seed: they are
-generated inside a hash aggregate that spills, and what spills depends on how much
-memory each allocation takes. The figures published with 0.1.0 (0.375 at
-`ef_search` 64) describe different vectors. 0.1.0 on these ones scores 0.349. One
-fixture cannot tell the versions apart, because a change in the last digit of a
-distance sends the build down another path, so they were also compared outside
-Postgres over 24 sets of 100 000 uniform vectors: their mean recall agrees to
-within 0.002 at `ef_search` 16, 64 and 256. The clustered fixture is not generated that way and is
-the same everywhere.
-
-## What changed since 0.1.0
-
-The released 0.1.0 and the current code, on the same server, the same night, runs
-alternating. Clustered fixture:
-
-| | 0.1.0 | now |
-|---|---|---|
-| index build | 109.3 s | **32.7 s** |
-| query p50, `ef_search` 64 | 0.54 ms | **0.46 ms** |
-| 1% filter, matches scattered, `ef_search` 64 | 7.03 ms | **3.14 ms** |
-| 1% filter, matches scattered, `ef_search` 256 | 22.0 ms | **9.10 ms** |
-| 1% filter, matches in one region, `ef_search` 64 | 6.54 ms | **5.67 ms** |
-| insert, one row per statement (32-d, 20 000 rows) | 3.72 ms | **1.07 ms** |
-| insert, 100 rows in one statement (32-d, 20 000 rows) | 2.88 ms | **0.47 ms** |
-| index size, no attribute columns | 73 MB | 73 MB |
-| index size, two attribute columns | **76 MB** | 138 MB |
-| recall@10, every clustered and filtered point | the same | the same |
-
-Three changes account for it:
-
-- **The distance kernels are vectorized.** They used to add one component at a
-  time, because the compiler may not reorder a plain floating-point sum. They now
-  keep 16 running sums side by side. That is most of the build and part of
-  everything else.
-- **An insert reads each vector once.** Choosing neighbours compares the same few
-  vectors many times over, and each comparison went back to the page: about 16 800
-  buffer visits a row, now about 2 000 (`EXPLAIN (ANALYZE, BUFFERS)`, one-off).
-- **Attribute values are kept in the neighbour lists.** Testing a filter used to
-  read each candidate's own page. This is what doubles the speed of scattered
-  filters, and also what enlarges the index. It costs unfiltered queries on that
-  same index about a quarter (0.55 ms against 0.69 ms, a one-off comparison of the
-  same index built both ways). `WITH (inline_attributes = off)` turns it off; an index built by 0.1.0
-  keeps the old layout until it is rebuilt.
+**One kind of search got slower.** Both graphs were compared with the queries taking
+turns, unfiltered and with four filters, at `ef_search` 64 and 256 (one-off, five timed
+passes). In nine of the ten cases the pages read were within 2% and the median time within
+7% either way. The tenth, scattered matches at 1% with `ef_search` 256, read 9% more
+pages and took 26% longer.
 
 ## What the search itself costs
 
@@ -210,28 +237,28 @@ Median extra milliseconds over that same query's `ef_search = 1`:
 
 | `ef_search` | clustered | uniform |
 |---|---|---|
-| 16 | +0.14 ms | +0.30 ms |
-| 32 | +0.22 ms | +0.54 ms |
-| 64 | +0.33 ms | +0.99 ms |
-| 128 | +0.48 ms | +1.96 ms |
-| 256 | +0.74 ms | +3.80 ms |
+| 16 | +0.14 ms | +0.32 ms |
+| 32 | +0.22 ms | +0.56 ms |
+| 64 | +0.33 ms | +1.08 ms |
+| 128 | +0.49 ms | +2.19 ms |
+| 256 | +0.73 ms | +4.12 ms |
 
 **Read these as a scale from one run, not as calibrated per-point values.**
 
 Two things are robust. **Search is most of a query**: at `ef_search = 256` it is
-0.74 of 0.86 ms clustered and 3.80 of 3.95 ms uniform. And **on the uniform
+0.73 of 0.86 ms clustered and 4.12 of 4.29 ms uniform. And **on the uniform
 fixture the cost roughly doubles as the budget doubles**, because in 128 uniform
 dimensions the walk has no gradient to converge on and spends everything it is
-given, and still reaches only 0.643 recall.
+given, and still reaches only 0.669 recall.
 
-It would be tidy to say the clustered walk converges early and leaves its
-budget unused, and the recall column forbids it: recall climbs 0.814 → 0.966
-between `ef_search` 16 and 64, so the search is plainly finding more in that
-range. Convergence is a fair description only from 128 to 256, where recall
-stops moving.
+It would be tidy to say the clustered walk converges early and leaves its budget
+unused, and the recall column forbids it: recall climbs 0.835 → 0.993 between
+`ef_search` 16 and 64, so the search is plainly finding more in that range.
+Convergence is a fair description only from 128 to 256, where recall has reached
+1.000.
 
-**The tail is tight.** The p95 of the same paired deltas is +0.21 to +0.93 ms
-clustered, at most about 1.5× the median at any point.
+**The tail is tight.** The p95 of the same paired deltas is +0.25 to +0.96 ms
+clustered, at most about 1.8× the median at any point.
 
 ## What an insert costs
 
@@ -254,9 +281,9 @@ a tenfold growth neither column rises. A single-row statement costs more because
 is a transaction of its own, and waits for its commit to reach disk.
 
 A row still costs about three times what an in-memory build spends on it (the same
-run's 2 000-row build took 296 ms, about 0.15 ms a row), and writers to one index
-queue behind each other. So a bulk load is still faster as `COPY` followed by
-`CREATE INDEX` than as inserts into an existing index.
+run's 2 000-row build took 296 ms on one thread, about 0.15 ms a row), and writers to
+one index queue behind each other. So a bulk load is still faster as `COPY` followed
+by `CREATE INDEX` than as inserts into an existing index.
 
 ## Comparison with pgvector
 
@@ -273,60 +300,65 @@ side, which makes a comparison partly a comparison of protocols.
 
 | `ef_search` | Brindle p50 | pgvector p50 | Brindle recall | pgvector recall |
 |---|---|---|---|---|
-| 16 | **0.26 ms** | 0.28 ms | 0.814 | 0.820 |
-| 32 | 0.34 ms | **0.32 ms** | 0.932 | 0.938 |
-| 64 | 0.46 ms | **0.38 ms** | 0.966 | 0.974 |
-| 128 | 0.61 ms | **0.48 ms** | 0.974 | 0.981 |
-| 256 | 0.86 ms | **0.63 ms** | 0.974 | 0.981 |
+| 16 | **0.27 ms** | 0.29 ms | 0.835 | 0.806 |
+| 32 | 0.35 ms | **0.32 ms** | 0.955 | 0.921 |
+| 64 | 0.47 ms | **0.40 ms** | 0.993 | 0.956 |
+| 128 | 0.63 ms | **0.51 ms** | 1.000 | 0.963 |
+| 256 | 0.86 ms | **0.67 ms** | 1.000 | 0.963 |
 
 | | Brindle | pgvector |
 |---|---|---|
-| build, parallel (as shipped) | — | **9.7 s** |
-| build, `max_parallel_maintenance_workers = 0` | 32.7 s | **22.1 s** |
+| build, default settings (two helpers) | 14.3 s | **10.7 s** |
+| build, `max_parallel_maintenance_workers = 0` | 33.7 s | **20.7 s** |
 | index size | **73 MB** | 79 MB |
 
-**Latency: level at a small beam, behind as it grows.** Brindle is slightly ahead at
-`ef_search = 16` and slower from 32 up: by 21% at 64 and 37% at 256. The gap widens
-with the beam, so it is in the per-node work and not in a fixed cost. The obvious
-candidates are listed under the asymmetries below.
+**Latency at equal `ef_search`: level at a small beam, behind as it grows.** Brindle
+is slightly ahead at `ef_search = 16` and slower from 32 up: by 18% at 64 and 28% at
+256. The gap widens with the beam, so it is in the per-node work and not in a fixed
+cost. The obvious candidates are listed under the asymmetries below.
 
-**How large the gap is depends on how it is measured.** The table times each engine
-in a run of its own. With the two taking turns query by query, as the
-[SIFT1M comparison](#on-a-public-dataset-sift1m) does, Brindle took 4–7% longer at
-16, 8–11% at 64 and 11–14% at 256, in three repeats on these same indexes. Whether
-the query is planned each time or its plan reused makes no difference to that:
-planning costs either engine 0.03 to 0.04 ms.
+**How large the gap is depends on how it is measured.** The table times each engine in
+a run of its own. With the two taking turns query by query, as the [SIFT1M
+comparison](#on-a-public-dataset-sift1m) does, Brindle took 4–7% longer at 16, 8–11%
+at 64 and 11–14% at 256, in three repeats on these same rows, with 0.2.0. Whether the
+query is planned each time or its plan reused makes no difference to that: planning
+costs either engine 0.03 to 0.04 ms.
 
-**Build: about 1.5× slower**, single-threaded against single-threaded. pgvector
-builds in parallel by default and Brindle cannot, so what a user sees is 32.7 s
-against 9.7 s. (The serial setting was verified to take effect rather than
-assumed: the build shows zero parallel workers in `pg_stat_activity` where the
-default run shows two.)
+**Build: about a third slower** with the settings both engines ship with, and 1.6× on
+one process each. pgvector's helpers are Postgres parallel workers, Brindle's are
+threads of the one backend, and the same setting limits both.
 
 **Index size: Brindle's is about 8% smaller.**
 
-**Recall: within a point of each other**, with pgvector ahead in this run. Read the
-next section before quoting that either way.
+**Recall: Brindle is ahead at every point here.** So equal `ef_search` is not equal
+work for equal answers on this fixture: Brindle at 32 finds what this pgvector build
+finds at 64 (0.955 and 0.956) and takes 0.35 ms against 0.40. Do not carry that over to
+other data. On [SIFT1M](#on-a-public-dataset-sift1m) the two have the same recall and
+pgvector is faster. Read the next section too before quoting either.
 
-### Why the pgvector recall figures are one sample and Brindle's are not
+### How much recall depends on the build
 
-Brindle's build takes a fixed RNG seed, and its recall is identical to three
-decimals across every run of this benchmark. pgvector's build is randomised, and
-its recall moves between builds. Across all seven clustered builds measured on
-this server:
+pgvector's build is randomised, and its recall moves between builds. Brindle's takes a
+fixed RNG seed, so it gives the same graph, and the same recall to three decimals, in
+every run of this benchmark. A build on one thread gives a different graph from a
+parallel one. Across all eight clustered pgvector builds measured on this server:
 
-| `ef_search` | Brindle (every run) | pgvector (7 builds) |
-|---|---|---|
-| 16 | 0.814 | 0.804 – 0.831 |
-| 32 | 0.932 | 0.915 – 0.946 |
-| 64 | **0.966** | **0.960 – 0.980** |
-| 128 | 0.974 | 0.966 – 0.987 |
-| 256 | 0.974 | 0.966 – 0.987 |
+| `ef_search` | Brindle | Brindle, one thread | pgvector (8 builds) |
+|---|---|---|---|
+| 16 | 0.835 | 0.814 | 0.804 – 0.831 |
+| 32 | 0.955 | 0.932 | 0.915 – 0.946 |
+| 64 | **0.993** | 0.966 | **0.956 – 0.980** |
+| 128 | 1.000 | 0.974 | 0.963 – 0.987 |
+| 256 | 1.000 | 0.974 | 0.963 – 0.987 |
 
-**Those are observed minima and maxima over a sample, not bounds.** So the recall
-gap at `ef_search = 64` runs **from Brindle 0.006 ahead to 0.014 behind**, depending
-on which pgvector build you draw, and any single-run figure for pgvector,
-including the 0.974 in the table above, is one sample rather than the value.
+**Those are observed minima and maxima over a sample, not bounds**, and any single
+figure for pgvector, including the 0.956 in the table above, is one sample rather than
+the value.
+
+A fixed seed makes Brindle's figure repeatable, not typical, so other seeds were tried
+too: five, outside Postgres, on these rows with 300 queries. At `ef_search` 64 the
+parallel build scored 0.988 to 0.992 and the build on one thread 0.961 to 0.971. The
+gap between them is not luck.
 
 ### The control that makes the fixture point
 
@@ -334,22 +366,23 @@ Both implementations, same uniform fixture, same queries, same ground truth:
 
 | `ef_search` | Brindle | pgvector |
 |---|---|---|
-| 16 | 0.131 | 0.142 |
-| 32 | 0.224 | 0.209 |
-| 64 | 0.332 | 0.331 |
-| 128 | 0.482 | 0.489 |
-| 256 | 0.643 | 0.660 |
+| 16 | 0.162 | 0.145 |
+| 32 | 0.257 | 0.225 |
+| 64 | 0.369 | 0.347 |
+| 128 | 0.517 | 0.486 |
+| 256 | 0.669 | 0.650 |
 
-A mature implementation scores within about two points of Brindle at every
+A mature implementation scores within about three points of Brindle at every
 point on uniform 128-dimensional data. That is the strongest available evidence
 that the number measures the dataset and not the index, and it is why the recall
 figures in this file should never be quoted without the fixture they came from.
-Latency follows the same pattern as the clustered fixture: 1.15 ms against 0.95 ms
+Latency follows the same pattern as the clustered fixture: 1.24 ms against 1.01 ms
 at `ef_search = 64`.
 
-Both sides also build more than twice as slowly on this fixture (Brindle 76.4 s
-against 32.7 s; pgvector 56.8 s serial against 22.1 s): structure makes neighbour
-selection converge faster, for both implementations.
+On one process both sides also build more than twice as slowly on this fixture (Brindle
+79.4 s against 33.7 s; pgvector 53.4 s against 20.7 s): structure makes neighbour
+selection converge faster, for both implementations. With the default helpers the two
+take about as long, 22.3 s and 20.9 s.
 
 ### Ways this comparison is still not apples to apples
 
@@ -392,34 +425,29 @@ BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh   # about 35 minutes, under 8
 
 | `ef_search` | Brindle recall@10 | pgvector recall@10 | Brindle QPS | pgvector QPS | Brindle p50 | pgvector p50 |
 |---|---|---|---|---|---|---|
-| 16 | 0.825 | 0.829 | 1,756 | **2,004** | 0.56 ms | **0.50 ms** |
-| 32 | 0.914 | 0.916 | 1,145 | **1,273** | 0.88 ms | **0.79 ms** |
-| 64 | 0.965 | 0.967 | 686 | **764** | 1.49 ms | **1.34 ms** |
-| 128 | 0.989 | 0.989 | 384 | **425** | 2.70 ms | **2.44 ms** |
-| 256 | 0.997 | 0.997 | 214 | **238** | 4.80 ms | **4.32 ms** |
-| 512 | 0.999 | 0.999 | 123 | **134** | 8.38 ms | **7.66 ms** |
+| 16 | 0.826 | 0.831 | 1,602 | **1,780** | 0.62 ms | **0.55 ms** |
+| 32 | 0.914 | 0.917 | 1,028 | **1,138** | 0.98 ms | **0.89 ms** |
+| 64 | 0.965 | 0.967 | 628 | **695** | 1.63 ms | **1.49 ms** |
+| 128 | 0.989 | 0.989 | 355 | **392** | 2.91 ms | **2.65 ms** |
+| 256 | 0.997 | 0.997 | 203 | **225** | 5.14 ms | **4.61 ms** |
+| 512 | 0.999 | 0.999 | 114 | **125** | 9.08 ms | **8.31 ms** |
 
 | | Brindle | pgvector |
 |---|---|---|
-| build, single-threaded | 658 s | **531 s** |
-| build, two parallel workers | — | **223 s** |
+| build, default settings (two helpers) | 252 s | **221 s** |
+| build, one process | 623 s | **502 s** |
 | index size | **726 MB** | 782 MB |
 
-**The same recall, about 11% slower.** At equal `ef_search` the two are within half
-a point of recall of each other everywhere, and Brindle's median latency is 9–12%
-higher at all eleven points measured. This is the job pgvector is built for, and
-Brindle's design does nothing extra for it. How much of the gap comes from that
-design is not known: pgvector is also compiled for this processor and Brindle is
-not ([the asymmetries](#ways-this-comparison-is-still-not-apples-to-apples) apply
-here too).
+**The same recall, about 10% slower.** At equal `ef_search` the two are within half a
+point of recall of each other everywhere, and Brindle's median latency is 9–11% higher
+at all eleven points measured. The build is 14% slower. This is the job pgvector is
+built for, and Brindle's design does nothing extra for it. How much of the gap comes
+from that design is not known: pgvector is also compiled for this processor and
+Brindle is not ([the asymmetries](#ways-this-comparison-is-still-not-apples-to-apples)
+apply here too).
 
 How it was measured:
 
-- **The speeds are newer than the rest of this file**: 0.2.1 plus the change that
-  reads each row once ([above](#since-these-runs)). The indexes, build times and
-  recall are from the first run, which put the latency gap at 13–18%. That change
-  explains only two or three points of the difference; both engines were also a
-  little slower in the later session, pgvector by more.
 - **Recall** is over all 10 000 queries. A returned row counts as right when it is
   as near as the true tenth neighbour, not when its id is in the published list:
   SIFT's vectors hold small integers and tie often. That is the ann-benchmarks rule.
@@ -479,29 +507,29 @@ unnoticed for four tasks (`docs/FILTERING.md` § 2(d)).
 
 | selectivity | ef | brindle | pgv_iter | pgv_post | exact |
 |---|---|---|---|---|---|
-| 50% | 64 | **0.940** / 1.03 ms | 0.830 / **0.64** | 0.690 / 0.81 | 1.000 / 25.5 |
-| 50% | 256 | **0.963** / 1.60 | 0.840 / **0.83** | 0.757 / 1.01 | " |
-| 10% | 64 | **0.770** / 3.54 | 0.637 / 4.59 | 0.170 / **0.85** | 1.000 / 15.8 |
-| 10% | 256 | **0.877** / 8.68 | 0.687 / 4.45 | 0.200 / **1.36** | " |
-| 5% | 64 | **0.693** / 3.86 | 0.593 / 5.06 | 0.113 / **0.86** | 1.000 / 14.3 |
-| 5% | 256 | **0.840** / 9.59 | 0.627 / 5.59 | 0.143 / **1.37** | " |
-| 1% | 64 | **0.940** / 5.67 | 0.090 / 47.6 | 0.030 / **0.87** | 1.000 / 13.2 |
-| 1% | 256 | **0.957** / 15.6 | 0.093 / 47.5 | 0.033 / **1.41** | " |
+| 50% | 64 | **0.943** / 1.13 ms | 0.847 / **0.75** | 0.690 / 0.88 | 1.000 / 27.0 |
+| 50% | 256 | **0.970** / 1.72 | 0.853 / **0.98** | 0.753 / 1.19 | " |
+| 10% | 64 | **0.777** / 3.78 | 0.667 / 4.99 | 0.167 / **0.93** | 1.000 / 16.6 |
+| 10% | 256 | **0.943** / 9.39 | 0.693 / 4.93 | 0.203 / **1.48** | " |
+| 5% | 64 | **0.693** / 4.18 | 0.640 / 5.38 | 0.113 / **0.95** | 1.000 / 15.3 |
+| 5% | 256 | **0.833** / 10.4 | 0.670 / 5.76 | 0.143 / **1.47** | " |
+| 1% | 64 | **0.980** / 5.97 | 0.087 / 53.1 | 0.030 / **0.95** | 1.000 / 13.8 |
+| 1% | 256 | **1.000** / 16.7 | 0.090 / 52.5 | 0.033 / **1.52** | " |
 
 `exact` is a sequential scan with the index disabled; it has no `ef_search`, so
 one figure covers both rows.
 
 **Recall is what nobody else reaches, and at the default beam it is the faster
-index too.** At 1% selectivity Brindle answers at 0.940<!--local,1,64,brindle,recall--> recall in 5.67<!--local,1,64,brindle,ms--> ms.
-pgvector's iterative scan reaches 0.090<!--local,1,64,pgv_iter,recall--> in 47.6<!--local,1,64,pgv_iter,ms--> ms: Brindle finds about ten
-times as many of the true rows in about an eighth of the time. The exact scan,
-always correct, takes 13.2<!--local,1,-,exact,ms--> ms, more than twice Brindle's latency for the last six
+index too.** At 1% selectivity Brindle answers at 0.980<!--local,1,64,brindle,recall--> recall in 5.97<!--local,1,64,brindle,ms--> ms.
+pgvector's iterative scan reaches 0.087<!--local,1,64,pgv_iter,recall--> in 53.1<!--local,1,64,pgv_iter,ms--> ms: Brindle finds eleven
+times as many of the true rows in about a ninth of the time. The exact scan,
+always correct, takes 13.8<!--local,1,-,exact,ms--> ms, more than twice Brindle's latency for the last two
 points of recall. At 10% and 5% the picture is the same: Brindle is ahead of
 iterative scan on recall and on latency, and faster than the exact scan.
 
-**At 50% iterative scan is faster.** Brindle answers at 0.940<!--local,50,64,brindle,recall--> in
-1.03<!--local,50,64,brindle,ms--> ms against iterative scan's 0.830<!--local,50,64,pgv_iter,recall--> in 0.64<!--local,50,64,pgv_iter,ms--> ms; both are far below the exact
-scan's 25.5<!--local,50,-,exact,ms--> ms. Half the rows match, so a typical query starts inside or
+**At 50% iterative scan is faster.** Brindle answers at 0.943<!--local,50,64,brindle,recall--> in
+1.13<!--local,50,64,brindle,ms--> ms against iterative scan's 0.847<!--local,50,64,pgv_iter,recall--> in 0.75<!--local,50,64,pgv_iter,ms--> ms; both are far below the exact
+scan's 27.0<!--local,50,-,exact,ms--> ms. Half the rows match, so a typical query starts inside or
 beside the matching region and seldom needs to bridge.
 
 **Post-filtering is the fastest column at every tight point and the least
@@ -509,9 +537,9 @@ useful.** 0.033<!--local,1,256,pgv_post,recall--> recall means it found, on aver
 the query asked for. Speed on a wrong answer is not a trade-off.
 
 **The wide beam is where Brindle still costs more.** At `ef_search` 256 it
-takes 8.68<!--local,10,256,brindle,ms--> to 15.6<!--local,1,256,brindle,ms--> ms at the tight end: slower than iterative scan at 10%
+takes 9.39<!--local,10,256,brindle,ms--> to 16.7<!--local,1,256,brindle,ms--> ms at the tight end: slower than iterative scan at 10%
 and 5%, and at 1% slower than the exact scan, though still well ahead of
-iterative scan's 47.5<!--local,1,256,pgv_iter,ms--> ms there.
+iterative scan's 52.5<!--local,1,256,pgv_iter,ms--> ms there.
 
 ### pgvector's figure is a range, not a number
 
@@ -519,11 +547,11 @@ pgvector's build is randomised and Brindle's is not — a point this document ma
 at length above, and which an earlier draft of *this* section then ignored by
 quoting one run as though it were the value.
 
-The harness rebuilds pgvector's index three times at the headline point and
-reports each. Across 24 builds on this server, four in each of six runs,
-iterative-scan recall at 1% correlated ranges **0.080 – 0.100**. Brindle's figure
-at that point is identical in every run. In the run above the three rebuilds took
-45–48 ms.
+The harness measures three builds of pgvector's index at the headline point and
+reports each. Over the six made for this version, in two runs, iterative-scan recall at
+1% correlated ranges **0.057 – 0.120**; 24 builds in earlier sessions gave 0.080 – 0.100.
+Brindle's figure at that point is identical in every run. In the run above the three
+took 52–64 ms.
 
 ### What pgvector's scan budget actually buys
 
@@ -534,18 +562,18 @@ itself (`=== what the pgvector scan budget buys ===`):
 
 | mode | `max_scan_tuples` | `scan_mem_multiplier` | recall | p50 |
 |---|---|---|---|---|
-| relaxed_order | 20 000 (default) | 1 (default) | 0.090 | 51.3 ms |
-| relaxed_order | 20 000 | 8 | 0.090 | 46.5 ms |
-| relaxed_order | 1 000 000 | 1 | 0.217 | 92.6 ms |
-| relaxed_order | 1 000 000 | 8 | **0.830** | 145.4 ms |
-| strict_order | 1 000 000 | 8 | 0.060 | 136.0 ms |
+| relaxed_order | 20 000 (default) | 1 (default) | 0.087 | 53.4 ms |
+| relaxed_order | 20 000 | 8 | 0.087 | 53.0 ms |
+| relaxed_order | 1 000 000 | 1 | 0.163 | 111.9 ms |
+| relaxed_order | 1 000 000 | 8 | **0.867** | 172.5 ms |
+| strict_order | 1 000 000 | 8 | 0.053 | 156.1 ms |
 
 **Raising `scan_mem_multiplier` alone changes nothing**: the first two rows of
 that table have the same recall, because `max_scan_tuples` binds first. Raising
 tuples alone helps a little; only both together get pgvector near its ceiling.
 
 So pgvector's best case at 1% correlated is the fourth row above, against
-Brindle's 0.940<!--local,1,64,brindle,recall--> at 5.67<!--local,1,64,brindle,ms--> ms: still behind on recall, and about 25 times
+Brindle's 0.980<!--local,1,64,brindle,recall--> at 5.97<!--local,1,64,brindle,ms--> ms: still behind on recall, and about 29 times
 slower. `relaxed_order` is the better mode; `strict_order` at the same open budget
 is the last row.
 
@@ -553,26 +581,24 @@ is the last row.
 
 | selectivity | ef | brindle | pgv_iter | pgv_post | exact |
 |---|---|---|---|---|---|
-| 50% | 64 | **0.987** / 0.85 ms | 0.943 / **0.58** | 0.943 / 0.83 | 1.000 / 23.4 |
-| 50% | 256 | **0.993** / 1.32 | 0.953 / **0.76** | 0.953 / 0.92 | " |
-| 10% | 64 | **0.997** / 0.95 | 0.963 / 0.84 | 0.580 / **0.83** | 1.000 / 14.9 |
-| 10% | 256 | **0.997** / 2.55 | 0.967 / **0.89** | 0.967 / 1.01 | " |
-| 5% | 64 | **0.993** / 1.32 | 0.967 / 1.10 | 0.250 / **0.85** | 1.000 / 13.9 |
-| 5% | 256 | **0.993** / 3.91 | 0.967 / **0.98** | 0.923 / 1.21 | " |
-| 1% | 64 | 0.893 / 3.14 | **0.960** / 2.85 | 0.033 / **0.89** | 1.000 / 13.1 |
-| 1% | 256 | **0.973** / 9.10 | 0.963 / 3.14 | 0.213 / **1.45** | " |
+| 50% | 64 | **0.993** / 0.90 ms | 0.990 / **0.62** | 0.990 / 0.89 | 1.000 / 24.8 |
+| 50% | 256 | **1.000** / 1.51 | **1.000** / **0.91** | **1.000** / 1.08 | " |
+| 10% | 64 | **0.997** / 1.03 | 0.993 / 1.00 | 0.573 / **0.93** | 1.000 / 15.7 |
+| 10% | 256 | 0.997 / 2.99 | **1.000** / **0.97** | **1.000** / 1.30 | " |
+| 5% | 64 | 0.993 / 1.42 | **1.000** / 1.18 | 0.247 / **0.93** | 1.000 / 14.7 |
+| 5% | 256 | 0.993 / 4.33 | **1.000** / **1.14** | 0.960 / 1.41 | " |
+| 1% | 64 | 0.893 / 3.45 | **0.963** / 2.95 | 0.030 / **0.93** | 1.000 / 13.4 |
+| 1% | 256 | **0.967** / 12.2 | **0.967** / 3.17 | 0.217 / **1.48** | " |
 
 When matching rows are spread through every neighbourhood, iterative scan is
 excellent. **It is faster than Brindle in every cell.** At the default beam Brindle
-takes 10% longer at 1% (3.14<!--spread,1,64,brindle,ms--> ms against 2.85<!--spread,1,64,pgv_iter,ms-->) and 48% longer at 50%; at the wide one it
+takes 17% longer at 1% (3.45<!--spread,1,64,brindle,ms--> ms against 2.95<!--spread,1,64,pgv_iter,ms-->) and 44% longer at 50%; at the wide one it
 takes three to four times as long from 10% down.
 
-**Do not read the recall columns as a Brindle win.** This run drew a weak pgvector
-build. Across six runs on this server, in all but one cell from 50% to 5% Brindle
-was ahead of iterative scan in three runs and level or behind in the other three,
-depending on which build pgvector drew. (At 10% with the default beam it was ahead
-in all six.) At 1% it did not depend on the build: iterative scan was ahead in
-every run at the default beam, and Brindle in every run at the wide one.
+**The recall columns depend on which build pgvector drew.** This run drew a strong one.
+In the other run made for this version Brindle was ahead of iterative scan in every cell
+from 50% to 5%; here it is level or behind in four of those six. At 1% iterative scan
+was ahead both times at the default beam.
 
 Brindle has no edge to expect here. With matches everywhere, pulling more candidates
 finds them, and there is nothing for predicate-aware traversal to be clever
@@ -585,13 +611,13 @@ what that looks like.
 Brindle's correlated recall in the table above is not monotonic in selectivity:
 it dips in the middle and recovers at the tight end. The dip in the middle is a
 **budget** effect, not a regime where something breaks — more budget converts
-into recall at every point:
+into recall until there is none left to find:
 
 | correlated | ef 64 | 256 | 1024 | 4096 |
 |---|---|---|---|---|
-| 10% | 0.770 | 0.877 | 0.923 | 0.987 |
-| 5% | 0.693 | 0.840 | 0.873 | 0.980 |
-| 1% | 0.940 | 0.957 | 0.967 | 0.983 |
+| 10% | 0.777 | 0.943 | 0.953 | 0.987 |
+| 5% | 0.693 | 0.833 | 0.913 | 1.000 |
+| 1% | 0.980 | 1.000 | 1.000 | 1.000 |
 
 A *moderately* selective correlated filter is the hardest shape: the matching
 set is large enough (5 000–10 000 rows) that the beam fills with rows that match
@@ -683,21 +709,16 @@ and § 2(d).
 - **Two smaller page re-reads in the scan.** It looks up the heap address of every
   row it found before any is asked for, and reads a node again to learn where its
   neighbor list is.
-- **A parallel build.** pgvector's default build uses three processes to Brindle's
-  one, and finishes in under a third of the time.
+- **Cheaper pruning.** On the clustered fixture three threads spend 8.8 of 14.2 s
+  cutting full neighbour lists back to size, and compute most distances for that again
+  each time (one-off, outside Postgres). pgvector remembers them.
 - **Smaller inline attributes.** Every value takes nine bytes beside every edge,
   and most are small integers. Packing them would shrink an index with attribute
   columns, and with it the cost to unfiltered queries.
-- **Recall plateaus at 0.974 and more budget does not help.** Between
-  `ef_search` 128 and 256 recall does not move. That ceiling is build quality,
-  not search effort: at `ef_construction = 64` the graph does not contain the
-  edges a wider search would need. Raising build parameters is the lever, and
-  measuring that trade is not in this baseline's scope.
-- **Neighbour selection.** At matched build parameters the recall gap to
-  pgvector runs from Brindle 0.006 ahead to 0.014 behind, depending on which of
-  pgvector's randomised builds you draw — so whether Brindle's neighbour
-  selection costs any recall at all is open. Settling it needs many builds on
-  both sides, which means varying Brindle's seed too.
+- **Why a parallel build finds more.** On the clustered fixture a build on one thread
+  stops at 0.974 however large `ef_search` is, and a parallel one reaches 1.000 with the
+  same parameters. So that ceiling came from linking rows one at a time, not from
+  `ef_construction`. If batches are better, a build on one thread could use them too.
 - **`maintenance_work_mem` is ignored by the build.** Not a tuning knob, a
   missing behaviour: the build allocates its graph without bound in backend
   memory.
