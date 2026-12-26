@@ -225,6 +225,7 @@ unsafe extern "C-unwind" fn ambuild(
     index: pg_sys::Relation,
     index_info: *mut pg_sys::IndexInfo,
 ) -> *mut pg_sys::IndexBuildResult {
+    attrs::check_columns(index);
     let mut state = BuildState {
         hnsw: Hnsw::new(build_params(index)),
         heap_tids: Vec::new(),

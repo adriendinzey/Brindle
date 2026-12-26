@@ -52,8 +52,9 @@ INSERT INTO products (id, name, category_id, price, rating, in_stock, descriptio
 -- (cosine here, matched by the <=> operator in queries.sql). The filter columns
 -- follow as KEY columns, NOT INCLUDE columns: only a key column's qual reaches
 -- the graph traversal, which is what keeps recall high under a selective WHERE.
--- All four filter types Brindle supports are here to experiment with — integer
--- (category_id), float (price, rating) and boolean (in_stock). See docs/FILTERING.md.
+-- Integer (category_id), float (price, rating) and boolean (in_stock) filters are
+-- here to experiment with; dates, timestamps, text, uuid and enums work the same way.
+-- See docs/FILTERING.md.
 CREATE INDEX products_embedding_idx
     ON products USING brindle (embedding brindle_vector_cosine_ops, category_id, price, rating, in_stock);
 

@@ -17,20 +17,22 @@
 CREATE TABLE products (
     id        bigserial PRIMARY KEY,
     tenant_id int,
+    status    text,
     price     float8,
     embedding real[]
 );
 
-INSERT INTO products (tenant_id, price, embedding)
-SELECT i % 10, (i % 100)::float8, ARRAY[(i % 500)::real, (i / 500)::real]
+INSERT INTO products (tenant_id, status, price, embedding)
+SELECT i % 10, CASE WHEN i % 3 = 0 THEN 'sold out' ELSE 'active' END,
+       (i % 100)::float8, ARRAY[(i % 500)::real, (i / 500)::real]
 FROM generate_series(1, 5000) i;
 
 CREATE INDEX products_embedding_idx
-    ON products USING brindle (embedding, tenant_id, price);
+    ON products USING brindle (embedding, tenant_id, status, price);
 
 SELECT id, price
 FROM products
-WHERE tenant_id = 7 AND price < 50
+WHERE tenant_id = 7 AND status = 'active' AND price < 50
 ORDER BY embedding <-> ARRAY[250, 10]::real[]
 LIMIT 10;
 
@@ -43,7 +45,7 @@ BEGIN
     SET LOCAL enable_seqscan = off;
     FOR line IN EXECUTE
         'EXPLAIN SELECT id, price FROM products '
-        'WHERE tenant_id = 7 AND price < 50 '
+        'WHERE tenant_id = 7 AND status = ''active'' AND price < 50 '
         'ORDER BY embedding <-> ARRAY[250, 10]::real[] LIMIT 10'
     LOOP
         plan := plan || line || E'\n';
@@ -53,7 +55,7 @@ BEGIN
             'the README quickstart does not produce the Index Scan it claims:%',
             E'\n' || plan;
     END IF;
-    IF plan NOT LIKE '%Index Cond%' THEN
+    IF plan NOT LIKE '%Index Cond%' OR plan LIKE '%Filter:%' THEN
         RAISE EXCEPTION
             'the README claims the predicate reaches the index, but the plan '
             'applies it afterwards -- which is the post-filtering the README '
@@ -69,7 +71,7 @@ DECLARE returned bigint; violations bigint;
 BEGIN
     SET LOCAL enable_seqscan = off;
     CREATE TEMP TABLE got AS
-    SELECT id FROM products WHERE tenant_id = 7 AND price < 50
+    SELECT id FROM products WHERE tenant_id = 7 AND status = 'active' AND price < 50
     ORDER BY embedding <-> ARRAY[250, 10]::real[] LIMIT 10;
 
     SET LOCAL enable_indexscan = off;
@@ -81,7 +83,7 @@ BEGIN
 
     SELECT count(*) INTO violations
     FROM got JOIN products USING (id)
-    WHERE tenant_id <> 7 OR price >= 50;
+    WHERE tenant_id <> 7 OR status <> 'active' OR price >= 50;
     IF violations <> 0 THEN
         RAISE EXCEPTION '% returned rows fail the quickstart predicate', violations;
     END IF;

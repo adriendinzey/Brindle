@@ -3,22 +3,23 @@
 //! Pure Rust with no Postgres dependency: the index stores a small row of
 //! [`AttrValue`]s beside each node, and traversal evaluates a [`Predicate`]
 //! against that row to decide whether a node can be an answer. The Postgres
-//! boundary is responsible for translating `INCLUDE` columns and `WHERE` scan
-//! keys into this representation — e.g. dictionary-encoding a text category to
-//! an [`AttrValue::Int`] — so the core stays type-agnostic and unit-testable.
+//! boundary is responsible for translating indexed columns and `WHERE` scan keys
+//! into this representation — a date to its day number, a string to its
+//! [`AttrValue::from_bytes`] — so the core stays type-agnostic and unit-testable.
 //!
 //! Scope is ACORN's Tier 1: equality and numeric-range atoms combined with
 //! `AND`. `OR`/`NOT`, bitmap handoff, and arbitrary expression pushdown are
 //! deliberately out of scope here.
 
 use std::cmp::Ordering;
+use std::hash::Hasher;
 use std::ops::Bound;
 
 /// A single filterable attribute value stored beside a node.
 ///
 /// Deliberately Postgres-independent and cache-friendly: a tag plus at most 8
-/// bytes of payload. String categories are expected to be dictionary-encoded to
-/// [`AttrValue::Int`] by the caller, so matching never touches the heap.
+/// bytes of payload. Anything longer is hashed to an [`AttrValue::Int`] by
+/// [`AttrValue::from_bytes`], so matching never touches the heap.
 ///
 /// `Float` equality and ordering follow **PostgreSQL's** total order, not IEEE
 /// 754: `'NaN' = 'NaN'` is true and NaN sorts above every other value, so
@@ -34,17 +35,45 @@ use std::ops::Bound;
 /// to be the order SQL uses.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AttrValue {
-    /// Signed integer: ids, counts, booleans (`0`/`1`), or dictionary-encoded
-    /// labels. Supports equality and range.
+    /// Signed integer: ids, counts, booleans (`0`/`1`), dates and timestamps,
+    /// which support equality and range; or a hash, which supports equality only.
     Int(i64),
-    /// Floating-point scalar: prices, scores, epoch timestamps. Supports
-    /// equality and range.
+    /// Floating-point scalar: prices, scores. Supports equality and range.
     Float(f64),
     /// SQL `NULL` / absent value. Never satisfies any atom.
     Null,
 }
 
+/// The key [`AttrValue::from_bytes`] hashes under. Any value would do; what matters
+/// is that it never changes, because the hashes it produces are stored.
+const HASH_KEY: (u64, u64) = (
+    u64::from_le_bytes(*b"brindle:"),
+    u64::from_le_bytes(*b"attr-key"),
+);
+
+/// SipHash-2-4. The standard library deprecates this type as a *default* hasher
+/// but documents the algorithm, which is what stored values need; `DefaultHasher`
+/// may change with any release.
+#[allow(deprecated)]
+fn siphash24((k0, k1): (u64, u64), bytes: &[u8]) -> u64 {
+    let mut hasher = std::hash::SipHasher::new_with_keys(k0, k1);
+    hasher.write(bytes);
+    hasher.finish()
+}
+
 impl AttrValue {
+    /// Stand in for a value too long to store, such as a string: a 64-bit hash of
+    /// its bytes.
+    ///
+    /// Equal bytes give equal values, so an [`Atom::Eq`] on it never misses a
+    /// match. Different bytes may collide, so whoever returns the row must compare
+    /// the real values first. Order means nothing here: never use it in a range.
+    ///
+    /// Stored in indexes, so changing it means a new format version.
+    pub fn from_bytes(bytes: &[u8]) -> AttrValue {
+        AttrValue::Int(siphash24(HASH_KEY, bytes) as i64)
+    }
+
     /// Order two values *within the same numeric type*, the way PostgreSQL's
     /// btree does. Returns `None` only when they aren't order-comparable at all
     /// — different variants, or a `Null` — which range matching treats as "does
@@ -208,6 +237,39 @@ mod tests {
 
     fn range(col: usize, lo: Bound<AttrValue>, hi: Bound<AttrValue>) -> Atom {
         Atom::Range { col, lo, hi }
+    }
+
+    /// The reference vectors from the SipHash paper, and then our own key: these
+    /// values are in indexes on disk, so this test may only change together with
+    /// the format version.
+    #[test]
+    fn stored_hashes_never_change() {
+        let key = (0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908);
+        let input: Vec<u8> = (0..15).collect();
+        assert_eq!(siphash24(key, &input), 0xa129_ca61_49be_45e5);
+        assert_eq!(siphash24(key, &[]), 0x726f_db47_dd0e_0e31);
+
+        for (text, stored) in [
+            ("", 7954287940867126423),
+            ("active", 4370115112922835651),
+            ("caf\u{e9}", 7913839537015594815),
+        ] {
+            assert_eq!(
+                AttrValue::from_bytes(text.as_bytes()),
+                AttrValue::Int(stored),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hashed_values_match_only_their_own_bytes() {
+        let row = [AttrValue::from_bytes(b"active")];
+        assert!(eq(0, AttrValue::from_bytes(b"active")).matches(&row));
+        for other in ["Active", "active ", "activ", "", "inactive"] {
+            assert!(!eq(0, AttrValue::from_bytes(other.as_bytes())).matches(&row));
+        }
+        assert!(!eq(0, AttrValue::from_bytes(b"")).matches(&[AttrValue::Null]));
     }
 
     #[test]

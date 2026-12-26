@@ -234,19 +234,17 @@ SET brindle.ef_search = 64;
 
 -- Works today: filter-aware, with the predicate pushed into the traversal.
 -- The filterable columns are key columns *after* the vector -- not INCLUDE, see
--- FILTERING.md § 3 -- and carry a numeric or boolean type. A text label needs
--- the dictionary encoding that is not built yet, and is refused at CREATE INDEX
--- rather than silently ignored.
+-- FILTERING.md § 3, which also lists the types they can have.
 --
 -- Note the operator class travels with the vector column and fixes the metric
 -- for the whole index: this one is cosine, so the ORDER BY must use `<=>`.
 CREATE TABLE listings (
-    id int, tenant_id int, price float8, embedding brindle_vector
+    id int, tenant_id int, status text, price float8, embedding brindle_vector
 );
 CREATE INDEX ON listings
-    USING brindle (embedding brindle_vector_cosine_ops, tenant_id, price);
+    USING brindle (embedding brindle_vector_cosine_ops, tenant_id, status, price);
 SELECT id FROM listings
-WHERE tenant_id = 42 AND price < 50
+WHERE tenant_id = 42 AND status = 'active' AND price < 50
 ORDER BY embedding <=> $1 LIMIT 10;
 
 -- Works today: hybrid search. `brindle_hybrid` runs a vector search and a

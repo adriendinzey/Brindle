@@ -8,6 +8,20 @@ versions may break).
 
 ## [Unreleased]
 
+**Upgrading:** install the new package, then run `ALTER EXTENSION brindle UPDATE;` in
+each database that uses it and reconnect. Existing indexes keep working as they are.
+
+### Added
+
+- **Filters on dates, timestamps, text, `uuid` and enums.** `status = 'active'` and
+  `created_at >= '2026-01-01'` can now be answered inside the index, by listing the
+  columns after the vector: `USING brindle (embedding, status, created_at)`. Dates and
+  timestamps support `=`, `<`, `<=`, `>` and `>=`; text, `varchar`, `uuid` and enums
+  support `=`. Until now `CREATE INDEX` refused these types. A text column with a
+  nondeterministic collation, such as a case-insensitive one, is still refused.
+  [docs/FILTERING.md](docs/FILTERING.md) § 3 says which comparisons stay outside the
+  index.
+
 ### Changed
 
 - **Searches read each row once instead of twice.** The distance and the check for a
