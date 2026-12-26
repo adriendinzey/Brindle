@@ -16,6 +16,14 @@ versions may break).
   fewer rows than the `LIMIT` asked for. Existing indexes need no `REINDEX`.
   [docs/FILTERING.md](docs/FILTERING.md) § 3 has the details.
 
+  The gain is largest for lists that match few rows. On 20 000 rows, one matching 5% went
+  from finding 30% of the right rows to 95%. One matching 20% or more loses up to three
+  points, as any filter that broad does.
+
+  Queries with a list are now planned like those with `=`, so more of them use the index,
+  and an index scan returns at most `brindle.ef_search` rows (64 by default). For a larger
+  `LIMIT`, raise that setting to at least the `LIMIT`.
+
 ### Changed
 
 - **`CREATE INDEX` and `REINDEX` use several cores.** With Postgres's default settings a

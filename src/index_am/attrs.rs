@@ -1032,6 +1032,9 @@ mod tests {
             ("label = 'label 4' COLLATE \"C\"", "label"),
             ("label COLLATE \"C\" IN ('label 4', 'label 5')", "label"),
             ("label NOT IN ('label 4', 'label 5')", "label"),
+            ("label = ALL (ARRAY['label 4', 'label 4'])", "label"),
+            ("label <> ANY (ARRAY['label 4', 'label 5'])", "label"),
+            ("day = ANY (ARRAY[timestamptz '1999-12-25'])", "day"),
             (
                 "label = ANY (ARRAY['label 4', 'label ' || id % 13])",
                 "label",
@@ -1065,29 +1068,39 @@ mod tests {
         }
     }
 
-    /// A filter that could reveal a row in an error message must wait until the view
-    /// has decided whether the row may be seen.
+    /// A comparison that is not leakproof could reveal a row in an error message, so
+    /// it has to wait until the table's policy has decided who may see the row.
     #[pg_test]
-    fn a_list_does_not_get_ahead_of_a_security_barrier() {
+    fn a_list_does_not_get_ahead_of_row_security() {
         create_indexed("t_guard", "bucket, state");
         Spi::run(
-            "CREATE FUNCTION attr_visible(int) RETURNS bool LANGUAGE plpgsql COST 0.0001
+            "CREATE FUNCTION attr_visible(int) RETURNS bool LANGUAGE plpgsql
                  AS 'BEGIN RETURN $1 % 2 = 0; END';
-             CREATE VIEW t_guarded WITH (security_barrier) AS
-                 SELECT * FROM t_guard WHERE attr_visible(id)",
+             CREATE POLICY even ON t_guard USING (attr_visible(id));
+             ALTER TABLE t_guard ENABLE ROW LEVEL SECURITY;
+             CREATE ROLE attr_reader;
+             GRANT SELECT ON t_guard TO attr_reader;
+             SET LOCAL ROLE attr_reader",
         )
-        .expect("create view");
+        .expect("create policy");
         use_index(true);
         for (list, leakproof) in [
             ("bucket IN (4, 5)", true),
             ("state IN ('queued', 'active')", false),
         ] {
-            let plan = lines(&format!(
-                "EXPLAIN (COSTS OFF) SELECT id FROM t_guarded WHERE {list}
+            let query = format!(
+                "SELECT id::text FROM t_guard WHERE {list}
                  ORDER BY embedding <-> ARRAY[1,2,3,4,5,6,7,8]::real[] LIMIT 10"
-            ))
-            .join("\n");
+            );
+            let plan = lines(&format!("EXPLAIN (COSTS OFF) {query}")).join("\n");
+            assert!(
+                plan.contains("t_guard_idx") && plan.contains("attr_visible"),
+                "{plan}"
+            );
             assert_eq!(plan.contains("Index Cond"), leakproof, "{list}:\n{plan}");
+            for id in lines(&query) {
+                assert_eq!(id.parse::<i32>().expect("a number") % 2, 0);
+            }
         }
     }
 
