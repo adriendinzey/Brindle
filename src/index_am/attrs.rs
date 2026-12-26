@@ -477,8 +477,7 @@ mod tests {
         Spi::run(&format!(
             "DO $$ BEGIN
                IF to_regtype('attr_state') IS NULL THEN
-                 CREATE TYPE attr_state AS ENUM ('queued', 'active', 'done');
-                 ALTER TYPE attr_state ADD VALUE 'blocked' BEFORE 'active';
+                 CREATE TYPE attr_state AS ENUM ('queued', 'blocked', 'active');
                  CREATE DOMAIN attr_label AS text;
                END IF;
              END $$;
