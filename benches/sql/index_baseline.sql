@@ -96,6 +96,21 @@ VACUUM ANALYZE bench_vectors;
 -- ---------------------------------------------------------------- build time
 CREATE TABLE bench_timings (phase text, ef int, elapsed_ms double precision, query_id int);
 
+-- Twice: on one process, then with the server's own setting for parallel builds.
+-- The second is what a user gets, so it is the one every figure below reads.
+DO $$
+DECLARE started timestamptz;
+BEGIN
+    SET LOCAL max_parallel_maintenance_workers = 0;
+    started := clock_timestamp();
+    CREATE INDEX bench_idx ON bench_vectors USING brindle (embedding);
+    INSERT INTO bench_timings
+    VALUES ('build_serial', NULL,
+            extract(epoch FROM clock_timestamp() - started) * 1000, NULL);
+END $$;
+
+DROP INDEX bench_idx;
+
 DO $$
 DECLARE started timestamptz;
 BEGIN
@@ -234,11 +249,13 @@ END $$;
 
 -- ------------------------------------------------------------------ results
 \echo ''
-\echo '=== build ==='
-SELECT round(elapsed_ms)::text || ' ms' AS build_time,
+\echo '=== build (parallel as shipped, and serial for like-for-like) ==='
+SELECT round(max(elapsed_ms) FILTER (WHERE phase = 'build'))::text || ' ms' AS parallel,
+       round(max(elapsed_ms) FILTER (WHERE phase = 'build_serial'))::text || ' ms' AS serial,
+       current_setting('max_parallel_maintenance_workers') AS workers,
        :rows AS rows,
        :dims AS dims
-FROM bench_timings WHERE phase = 'build';
+FROM bench_timings;
 
 \echo ''
 \echo '=== query latency and recall by ef_search ==='

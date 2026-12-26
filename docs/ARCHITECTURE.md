@@ -181,6 +181,7 @@ crates/brindle-core/  # pure core: no pgrx, plain `cargo test -p brindle-core`
     vector.rs       # metric selection / validation over slices
     hnsw.rs         # graph, build, layered search, γ-dense edges,
                     #   predicate-aware traversal, codec
+    hnsw/build.rs   # building a whole graph, on one thread or several
     filter.rs       # predicate model: equality + numeric ranges, AND
     fusion.rs       # RRF over ranked lists
     quantize.rs     # RaBitQ (1-bit) and 8-bit scalar codes, distance
@@ -201,6 +202,7 @@ src/                # the extension: Postgres boundary only
                     #   neighbor chunks, rows with no vector
     paged.rs        # buffer-manager storage: build layout, the paged
                     #   GraphStore, in-place insert, vacuum, generic WAL
+    workers.rs      # how many threads a build may use, and their signals
 benches/sql/        # SQL benchmarks run against a live index
 tests/sql/          # SQL tests against a committed database
 ```
@@ -208,8 +210,8 @@ tests/sql/          # SQL tests against a committed database
 `quantize.rs` is the quantizer core only — nothing in the index stores or
 searches codes yet. The paged layout is what makes that possible (codes resident,
 full vectors fetched only to re-rank); the format it needs is STORAGE.md § 13. `hnsw.rs` is one
-module rather than the `hnsw/` package this section used to predict — splitting
-it is worth doing when it stops being navigable, not before.
+module, with only the parallel build split out of it; splitting the rest is worth
+doing when it stops being navigable, not before.
 
 ## 6. Public SQL surface
 
