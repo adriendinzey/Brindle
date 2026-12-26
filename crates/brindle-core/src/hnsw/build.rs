@@ -42,6 +42,11 @@ const BATCH_ROWS: usize = if cfg!(test) { 64 } else { 512 };
 /// How many lists a thread takes at a time in step 3, where one is quick to do.
 const LISTS_AT_ONCE: usize = 16;
 
+/// Neighbors held in memory in step 3 before they are written: 4 MB of them. A whole
+/// batch fits at the default parameters. With the densest graphs it could come to
+/// gigabytes, so there the step is taken in parts.
+const NEIGHBORS_HELD: usize = if cfg!(test) { 1 << 11 } else { 1 << 19 };
+
 /// What the process around a build needs from it. The defaults ask for nothing.
 pub trait Host {
     /// Start the helper threads by calling `start`, with whatever has to hold while
@@ -139,16 +144,21 @@ impl<H: Host> GraphBuilder<H> {
         back.sort_unstable();
         let nodes: Vec<_> = back.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).collect();
 
-        let lists = self.share_out(nodes.len(), LISTS_AT_ONCE, |graph, i, scratch| {
-            let (node, layer, _) = nodes[i][0];
-            let added = nodes[i].iter().map(|&(_, _, row)| row);
-            let cap = graph.max_degree(layer);
-            list_with(graph, node, layer, added, cap, scratch)?;
-            Ok(scratch.cand_neighbors.clone())
-        })?;
-        for (edges, neighbors) in nodes.iter().zip(&lists) {
-            let (node, layer, _) = edges[0];
-            self.set_neighbors(node as usize, layer, neighbors);
+        // A list depends on no other, so writing some before the rest are worked out
+        // changes nothing.
+        let part = (NEIGHBORS_HELD / self.graph.max_degree(0)).max(1);
+        for nodes in nodes.chunks(part) {
+            let lists = self.share_out(nodes.len(), LISTS_AT_ONCE, |graph, i, scratch| {
+                let (node, layer, _) = nodes[i][0];
+                let added = nodes[i].iter().map(|&(_, _, row)| row);
+                let cap = graph.max_degree(layer);
+                list_with(graph, node, layer, added, cap, scratch)?;
+                Ok(scratch.cand_neighbors.clone())
+            })?;
+            for (edges, neighbors) in nodes.iter().zip(&lists) {
+                let (node, layer, _) = edges[0];
+                self.set_neighbors(node as usize, layer, neighbors);
+            }
         }
 
         for id in first..self.graph.len() {
