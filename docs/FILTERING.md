@@ -318,7 +318,11 @@ pairs are applied after the search:
   `created_at >= current_date`.
 
 Also applied after the search: `IN` lists, `OR`, `NOT`, `LIKE`, and ranges on text
-or enums. `char(n)` has no operator class, because its `=` ignores trailing spaces.
+or enums.
+
+`char(n)` and `citext` columns are refused, because their `=` is not text's: the first
+ignores trailing spaces and the second ignores case. Index the expression instead,
+`(code::text)`, and filter on that same expression.
 
 Anything the index cannot express is left to the executor rather than dropped,
 and the scan reports a recheck for it — so a refused qual costs recall, never

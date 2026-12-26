@@ -16,6 +16,8 @@ use brindle_core::filter::{Atom, AttrValue, Predicate};
 use pgrx::datum::FromDatum;
 use pgrx::prelude::*;
 use pgrx::varlena::varlena_to_byte_slice;
+use pgrx::PgTupleDesc;
+use std::ffi::CStr;
 use std::ops::Bound;
 
 /// Strategy numbers for attribute operator classes, following the btree
@@ -132,16 +134,43 @@ unsafe fn hash_varlena(datum: pg_sys::Datum) -> AttrValue {
     value
 }
 
-/// Refuse an index whose attribute columns it could not filter correctly.
+/// Refuse an index whose attribute columns it could not filter correctly, or at all.
 ///
 /// Under a nondeterministic collation `=` can hold between different bytes, which
 /// hash differently. The index would miss those rows, and no recheck can bring back
 /// a row that was never returned.
 ///
+/// Postgres also offers the text class to any type that casts to text for free,
+/// `citext` among them. Such a type has an `=` of its own, which is not in the class,
+/// so the index would be built and then never be given a filter.
+///
 /// # Safety
 /// `index` must be an open brindle index relation.
 pub unsafe fn check_columns(index: pg_sys::Relation) {
+    let columns = PgTupleDesc::from_pg_unchecked((*index).rd_att);
     for col in 0..count(index) {
+        if column_type(index, col) == pg_sys::TEXTOID {
+            let declared = columns
+                .get(col + 1)
+                .map_or(pg_sys::InvalidOid, |c| c.atttypid);
+            if !matches!(
+                pg_sys::getBaseType(declared),
+                pg_sys::TEXTOID | pg_sys::VARCHAROID
+            ) {
+                let name = CStr::from_ptr(pg_sys::format_type_be(declared)).to_string_lossy();
+                ereport!(
+                    ERROR,
+                    PgSqlErrorCode::ERRCODE_FEATURE_NOT_SUPPORTED,
+                    format!(
+                        "brindle: column {} of the index has type {name}, which has its own \
+                         comparisons and cannot be filtered on",
+                        col + 2
+                    ),
+                    "Index the value as text, as in (col::text), and filter on the same \
+                     expression."
+                );
+            }
+        }
         let collation = *(*index).rd_indcollation.add(col + 1);
         if collation != pg_sys::InvalidOid && !pg_sys::get_collation_isdeterministic(collation) {
             ereport!(
@@ -752,7 +781,44 @@ mod tests {
         .expect("create index");
     }
 
-    /// The way out the error suggests.
+    /// A type like `citext`, which ships with Postgres but not with every
+    /// installation: stored as text, with an implicit cast to it and its own `=`.
+    fn create_text_like_type() {
+        Spi::run(
+            "CREATE TYPE attr_texty;
+             CREATE FUNCTION attr_texty_in(cstring) RETURNS attr_texty
+                 AS 'textin' LANGUAGE internal IMMUTABLE STRICT;
+             CREATE FUNCTION attr_texty_out(attr_texty) RETURNS cstring
+                 AS 'textout' LANGUAGE internal IMMUTABLE STRICT;
+             CREATE TYPE attr_texty (INPUT = attr_texty_in, OUTPUT = attr_texty_out,
+                                     LIKE = text, COLLATABLE = true);
+             CREATE CAST (attr_texty AS text) WITHOUT FUNCTION AS IMPLICIT;
+             CREATE TABLE t_texty (id int, label attr_texty, embedding real[]);
+             INSERT INTO t_texty SELECT i, ('label ' || i % 10)::attr_texty,
+                                        ARRAY[i, 1]::real[] FROM generate_series(1, 1000) i;",
+        )
+        .expect("create type");
+    }
+
+    #[pg_test]
+    #[should_panic(expected = "attr_texty, which has its own comparisons")]
+    fn a_type_with_its_own_equality_is_refused() {
+        create_text_like_type();
+        Spi::run("CREATE INDEX ON t_texty USING brindle (embedding, label)").expect("create index");
+    }
+
+    /// The way out that error suggests.
+    #[pg_test]
+    fn an_expression_can_be_filtered_on() {
+        create_text_like_type();
+        Spi::run("CREATE INDEX t_texty_idx ON t_texty USING brindle (embedding, (label::text))")
+            .expect("create index");
+        let (by_index, by_seqscan) = both_ways("t_texty", "label::text = 'label 4'");
+        assert_eq!(by_index, by_seqscan);
+        assert_eq!(by_index.len(), 100);
+    }
+
+    /// The way out the collation error suggests.
     #[pg_test]
     fn a_deterministic_collation_in_the_index_is_enough() {
         Spi::run(
