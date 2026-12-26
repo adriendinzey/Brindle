@@ -17,6 +17,7 @@ use pgrx::datum::FromDatum;
 use pgrx::prelude::*;
 use pgrx::varlena::varlena_to_byte_slice;
 use pgrx::PgTupleDesc;
+use std::cmp::Ordering;
 use std::ffi::CStr;
 use std::ops::Bound;
 
@@ -251,6 +252,45 @@ pub struct PushedPredicate {
     pub recheck: bool,
 }
 
+/// The non-NULL values of the array a list key carries. A NULL among them makes a
+/// comparison unknown rather than true, so it never decides that a row matches.
+///
+/// `None` if `typoid`, the type the key compares as, is not one this index stores.
+///
+/// # Safety
+/// `datum` must be a non-null array whose elements are of type `typoid`, or of a
+/// type stored the same way: an enum's array under `anyenum`, for one.
+unsafe fn list_from_datum(typoid: pg_sys::Oid, datum: pg_sys::Datum) -> Option<Vec<AttrValue>> {
+    let stored = datum.cast_mut_ptr::<pg_sys::varlena>();
+    let array = pg_sys::pg_detoast_datum(stored).cast::<pg_sys::ArrayType>();
+    let elemtype = (*array).elemtype;
+    let (mut len, mut byval, mut align) = (0, false, 0);
+    pg_sys::get_typlenbyvalalign(elemtype, &mut len, &mut byval, &mut align);
+    let (mut elems, mut nulls, mut count) = (core::ptr::null_mut(), core::ptr::null_mut(), 0);
+    pg_sys::deconstruct_array(
+        array,
+        elemtype,
+        len.into(),
+        byval,
+        align,
+        &mut elems,
+        &mut nulls,
+        &mut count,
+    );
+    // SAFETY: `deconstruct_array` returns `count` elements and as many null flags.
+    let values = (0..count as usize)
+        .filter(|&i| !*nulls.add(i))
+        .map(|i| value_from_datum(typoid, *elems.add(i), false))
+        .collect();
+    // A nested loop rescans many times in one memory context.
+    pg_sys::pfree(elems.cast());
+    pg_sys::pfree(nulls.cast());
+    if array.cast() != stored {
+        pg_sys::pfree(array.cast());
+    }
+    values
+}
+
 /// Translate one scan key into an atom over the attribute row.
 ///
 /// `None` means "this AM cannot express it", which the caller turns into a
@@ -260,11 +300,10 @@ pub struct PushedPredicate {
 /// `key` must be an initialized scan key belonging to `index`.
 unsafe fn atom_from_key(index: pg_sys::Relation, key: &pg_sys::ScanKeyData) -> Option<Atom> {
     let flags = key.sk_flags as u32;
-    // A row-wise comparison, a ScalarArrayOp, or an ordering key is not a simple
-    // scalar test; `amsearchnulls = false` should keep NULL keys away, but a
-    // NULL argument makes every strict comparison unknown, so it is refused here
-    // too rather than being read as a value.
-    if flags & (pg_sys::SK_ISNULL | pg_sys::SK_ROW_HEADER | pg_sys::SK_SEARCHARRAY) != 0 {
+    // A row-wise comparison is not a test of one column; `amsearchnulls = false`
+    // should keep NULL keys away, but a NULL argument makes every strict comparison
+    // unknown, so it is refused here too rather than being read as a value.
+    if flags & (pg_sys::SK_ISNULL | pg_sys::SK_ROW_HEADER) != 0 {
         return None;
     }
     // Column 1 is the vector; a key on it is an ordering key, handled elsewhere.
@@ -283,7 +322,6 @@ unsafe fn atom_from_key(index: pg_sys::Relation, key: &pg_sys::ScanKeyData) -> O
     } else {
         key.sk_subtype
     };
-    let value = value_from_datum(arg_type, key.sk_argument, false)?;
     // Both sides must count in the same unit, or the comparison is not one the core
     // can make: an `Int` never orders against a `Float`, so such an atom would
     // silently match nothing rather than fail. The operator families never pair
@@ -294,6 +332,29 @@ unsafe fn atom_from_key(index: pg_sys::Relation, key: &pg_sys::ScanKeyData) -> O
     {
         return None;
     }
+
+    let value = if flags & pg_sys::SK_SEARCHARRAY == 0 {
+        value_from_datum(arg_type, key.sk_argument, false)?
+    } else {
+        let list = list_from_datum(arg_type, key.sk_argument)?;
+        // `> ANY (...)` holds if it holds for the smallest value, `< ANY (...)` if it
+        // holds for the largest.
+        let smallest = matches!(key.sk_strategy, STRATEGY_GT | STRATEGY_GE);
+        let widest = |a: AttrValue, b: AttrValue| {
+            if (a.num_cmp(&b) == Some(Ordering::Less)) == smallest {
+                a
+            } else {
+                b
+            }
+        };
+        match list.iter().copied().reduce(widest) {
+            Some(value) if key.sk_strategy != STRATEGY_EQ => value,
+            _ => {
+                let values = list.into_iter().collect();
+                return Some(Atom::AnyOf { col, values });
+            }
+        }
+    };
 
     let atom = match key.sk_strategy {
         STRATEGY_EQ => Atom::Eq { col, value },
@@ -563,14 +624,21 @@ mod tests {
         (by_index, sorted(&all))
     }
 
-    /// The nearest rows that pass `filter`, in order, through the index.
+    /// The nearest rows that pass `filter`, in order, through the index, having
+    /// checked that the filter is part of the search and not applied to its results.
     fn nearest(table: &str, filter: &str, query: i32) -> Vec<String> {
         use_index(true);
-        lines(&format!(
+        let query = format!(
             "SELECT id::text FROM {table} WHERE {filter}
              ORDER BY embedding <-> ARRAY(SELECT ((d * 37 + {query} * 53) % 1009)::real
                                           FROM generate_series(1, 8) d) LIMIT 10"
-        ))
+        );
+        let plan = lines(&format!("EXPLAIN (COSTS OFF) {query}")).join("\n");
+        assert!(
+            plan.contains("Order By") && plan.contains("Index Cond") && !plan.contains("Filter:"),
+            "{filter} is not part of the search:\n{plan}"
+        );
+        lines(&query)
     }
 
     fn check(table: &str, column: &str, filters: &[&str]) {
@@ -719,9 +787,227 @@ mod tests {
     }
 
     #[pg_test]
+    fn lists_agree_with_a_sequential_scan() {
+        check(
+            "t_in_bucket",
+            "bucket",
+            &[
+                "bucket IN (3, 7)",
+                "bucket IN (7, 3, 7, 3, 99)",
+                "bucket IN (3, NULL, 7)",
+                "bucket = ANY ('{{3, 7}, {8, 9}}')",
+                "bucket = ANY ('{3, 7}'::int8[])",
+                "bucket = ANY ('{3, 7}'::int2[])",
+                "bucket IN (3, 5000000000)",
+                "bucket IN (3, 7) AND bucket IN (7, 8)",
+            ],
+        );
+        check(
+            "t_in_label",
+            "label",
+            &[
+                "label IN ('label 4', 'label 5')",
+                "label IN ('', 'caf\u{e9}', repeat('long ', 4000))",
+                "label = ANY ('{label 4,NULL}'::varchar[])",
+            ],
+        );
+        check("t_in_name", "name", &["name IN ('name 4', 'name 5')"]);
+        check("t_in_kind", "kind", &["kind IN ('kind 4', 'kind 5')"]);
+        check(
+            "t_in_tenant",
+            "tenant",
+            &["tenant IN (md5('4')::uuid, md5('12')::uuid)"],
+        );
+        check("t_in_state", "state", &["state IN ('queued', 'active')"]);
+        check(
+            "t_in_day",
+            "day",
+            &["day IN ('1999-12-25', 'infinity', '-infinity')"],
+        );
+        check(
+            "t_in_at",
+            "at",
+            &["at IN ('1999-12-25 08:30:00.000005', 'infinity')"],
+        );
+        check(
+            "t_in_at_tz",
+            "at_tz",
+            &["at_tz IN ('1999-12-25 00:00+00', '-infinity')"],
+        );
+    }
+
+    #[pg_test]
+    fn lists_of_every_width_agree_with_a_sequential_scan() {
+        Spi::run(
+            "CREATE TABLE t_in_width (id int, embedding real[], b bool, i2 int2, i8 int8,
+                                      f4 float4, f8 float8);
+             INSERT INTO t_in_width
+             SELECT i, ARRAY(SELECT ((i * (2 * d + 3) + d * d * 7) % 1009)::real
+                             FROM generate_series(0, 7) d ORDER BY d),
+                    i % 3 = 0, i % 9, 5000000000 + i % 9, (i % 9) / 10.0,
+                    CASE i % 9 WHEN 0 THEN 'NaN'::float8 WHEN 1 THEN '-0' ELSE i % 9 END
+             FROM generate_series(1, 600) i;
+             CREATE INDEX t_in_width_idx ON t_in_width
+                 USING brindle (embedding, b, i2, i8, f4, f8)",
+        )
+        .expect("create");
+        for filter in [
+            "b = ANY ('{true}')",
+            "b = ANY ('{true, false, NULL}')",
+            "i2 IN (1, 2, 70000)",
+            "i2 = ANY ('{1, 2}'::int8[])",
+            "i8 IN (5000000001, 5000000002)",
+            // 0.3 as a float8 is not 0.3 as a float4, so the first finds nothing.
+            "f4 = ANY ('{0.3, 0.5}'::float4[])",
+            "f4 IN (0.3, 0.5)",
+            "f8 IN (0, 'NaN')",
+            "f8 = ANY ('{2, 3}'::float4[])",
+        ] {
+            let (by_index, by_seqscan) = both_ways("t_in_width", filter);
+            assert_eq!(by_index, by_seqscan, "{filter}");
+            for id in nearest("t_in_width", filter, 1) {
+                assert!(by_seqscan.contains(&id), "{filter} returned row {id}");
+            }
+        }
+    }
+
+    /// The same rows in the same order as a range over the same values, which the
+    /// index could already search by.
+    #[pg_test]
+    fn a_list_finds_what_a_range_finds() {
+        create_table("t_as_range");
+        insert_rows("t_as_range", 1, ROWS);
+        Spi::run(
+            "CREATE INDEX t_as_range_idx ON t_as_range USING brindle (embedding, bucket, label)",
+        )
+        .expect("create index");
+        for query in 0..30 {
+            let by_range = nearest("t_as_range", "bucket >= 4 AND bucket <= 6", query);
+            assert_eq!(by_range.len(), 10);
+            for list in [
+                "bucket IN (4, 5, 6)",
+                "label IN ('label 4', 'label 5', 'label 6')",
+            ] {
+                assert_eq!(nearest("t_as_range", list, query), by_range, "{list}");
+            }
+        }
+    }
+
+    /// `ANY` with an inequality asks about the largest or the smallest value.
+    #[pg_test]
+    fn inequalities_with_any_agree_with_a_sequential_scan() {
+        check(
+            "t_any",
+            "bucket, day",
+            &[
+                "bucket < ANY ('{3, NULL, 6, 4}')",
+                "bucket <= ANY ('{3, 6, 4}')",
+                "bucket > ANY ('{7, NULL, 5, 9}')",
+                "bucket >= ANY ('{7, 5, 9}')",
+                "day < ANY ('{1999-12-22, 1999-12-25}')",
+            ],
+        );
+    }
+
+    #[pg_test]
+    fn a_list_with_nothing_in_it_finds_nothing() {
+        create_indexed("t_none", "bucket, label");
+        for filter in [
+            "bucket = ANY ('{}')",
+            "bucket = ANY ('{NULL}')",
+            "bucket < ANY ('{NULL}')",
+            "label = ANY ('{}')",
+        ] {
+            let (by_index, by_seqscan) = both_ways("t_none", filter);
+            assert_eq!((by_index.len(), by_seqscan.len()), (0, 0), "{filter}");
+            assert!(nearest("t_none", filter, 1).is_empty(), "{filter}");
+        }
+    }
+
+    /// Lists the planner never sees, NULL and empty ones among them, and a different
+    /// one for each row of a join.
+    #[pg_test]
+    fn lists_known_only_at_run_time_are_part_of_the_search() {
+        create_indexed("t_run", "bucket, label");
+        let (list, none) = (
+            "bucket = ANY ((SELECT ARRAY[4, 5, 6])::int[])",
+            "bucket = ANY ((SELECT NULL::int[])::int[])",
+        );
+        assert_eq!(
+            nearest("t_run", list, 1),
+            nearest("t_run", "bucket IN (4, 5, 6)", 1)
+        );
+        assert!(nearest("t_run", none, 1).is_empty());
+
+        use_index(true);
+        let join = "SELECT concat_ws(' ', w.n, count(s.id),
+                                     count(*) FILTER (WHERE s.label = ANY (w.wanted)))
+                    FROM (VALUES (1, '{label 4,label 5}'::text[]), (2, NULL), (3, '{}'),
+                                 (4, '{label 9,NULL}')) w(n, wanted)
+                    LEFT JOIN LATERAL (
+                        SELECT id, label FROM t_run WHERE label = ANY (w.wanted)
+                        ORDER BY embedding <-> ARRAY[1,2,3,4,5,6,7,8]::real[] LIMIT 10) s ON true
+                    GROUP BY w.n ORDER BY w.n";
+        let plan = lines(&format!("EXPLAIN (COSTS OFF) {join}")).join("\n");
+        assert!(plan.contains("Index Cond: (label = ANY ("), "{plan}");
+        assert_eq!(lines(join), ["1 10 10", "2 0 0", "3 0 0", "4 10 10"]);
+    }
+
+    /// One walk tests the whole list, so a long one must not look like many scans and
+    /// send the planner elsewhere. Postgres 16 still adds a little for each value: it
+    /// prices what the executor is left to filter before `list_clauses` has its say.
+    #[pg_test]
+    fn a_long_list_costs_what_a_short_one_does() {
+        create_indexed("t_price", "bucket");
+        use_index(true);
+        let price = |filter: &str| {
+            let plan = lines(&format!(
+                "EXPLAIN SELECT id FROM t_price WHERE {filter}
+                 ORDER BY embedding <-> ARRAY[1,2,3,4,5,6,7,8]::real[] LIMIT 10"
+            ));
+            let scan = plan.iter().find(|line| line.contains("t_price_idx"));
+            let scan = scan.unwrap_or_else(|| panic!("no index scan: {plan:?}"));
+            // Everything the search costs is spent before its first row.
+            let startup = scan
+                .split("cost=")
+                .nth(1)
+                .and_then(|s| s.split("..").next());
+            startup.expect("a cost").parse::<f64>().expect("a number")
+        };
+        let long: Vec<String> = (0..500).map(|i| i.to_string()).collect();
+        let (one, many) = (
+            price("bucket = 3"),
+            price(&format!("bucket IN ({})", long.join(","))),
+        );
+        assert!(many <= one * 1.1, "{one} for one value, {many} for 500");
+    }
+
+    /// Of two indexes that give the same order, the one holding the filter's column
+    /// has to win.
+    #[pg_test]
+    fn a_list_is_weighed_before_an_index_is_chosen() {
+        create_table("t_two");
+        insert_rows("t_two", 1, ROWS);
+        Spi::run(
+            "CREATE INDEX t_two_plain ON t_two USING brindle (embedding);
+             CREATE INDEX t_two_idx ON t_two USING brindle (embedding, bucket)",
+        )
+        .expect("create indexes");
+        nearest("t_two", "bucket IN (4, 5)", 1);
+    }
+
+    #[pg_test]
     fn a_hash_collision_never_returns_a_wrong_row() {
         EVERY_HASH_COLLIDES.store(true, Ordering::Relaxed);
-        check("t_hit_label", "label", &["label = 'label 4'", "label = ''"]);
+        check(
+            "t_hit_label",
+            "label",
+            &[
+                "label = 'label 4'",
+                "label = ''",
+                "label IN ('label 4', 'label 5')",
+            ],
+        );
         check("t_hit_tenant", "tenant", &["tenant = md5('4')::uuid"]);
 
         // The premise: the index did return rows with other labels, and the

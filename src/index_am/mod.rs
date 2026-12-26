@@ -11,6 +11,8 @@
 //! class — see [`opclass`].
 
 pub mod attrs;
+#[cfg(any(feature = "pg15", feature = "pg16"))]
+mod list_clauses;
 pub mod opclass;
 pub mod options;
 pub mod page;
@@ -63,7 +65,9 @@ fn brindle_amhandler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexAm
     // access method at all. See `attrs`.
     routine.amcanmulticol = true;
     routine.amoptionalkey = true; // ORDER BY-only scans carry no key clause
-    routine.amsearcharray = false;
+                                  // `IN` lists, tested as a whole during the one walk. Postgres 16 needs
+                                  // `list_clauses` as well.
+    routine.amsearcharray = true;
     routine.amsearchnulls = false;
     routine.amstorage = false;
     routine.amclusterable = false;
@@ -563,6 +567,8 @@ unsafe extern "C-unwind" fn amcostestimate(
         *index_pages = 0.0;
         return;
     }
+    #[cfg(any(feature = "pg15", feature = "pg16"))]
+    list_clauses::restore(root, path);
 
     // Cost the graph walk, not a full index read: descent visits about one
     // neighbor list per layer above 0, and the expected top layer for `n` nodes
@@ -581,8 +587,14 @@ unsafe extern "C-unwind" fn amcostestimate(
 
     let mut costs = pg_sys::GenericCosts {
         numIndexTuples: (entry_level + 2.0) * m,
+        // One walk however many values a list has. Left at 0, this would be read as
+        // one descent for each.
+        num_sa_scans: 1.0,
         ..Default::default()
     };
+    #[cfg(any(feature = "pg15", feature = "pg16"))]
+    list_clauses::cost(root, path, loop_count, &mut costs);
+    #[cfg(not(any(feature = "pg15", feature = "pg16")))]
     pg_sys::genericcostestimate(root, path, loop_count, &mut costs);
 
     // The search runs to completion before the first tuple comes back, so the
