@@ -28,7 +28,8 @@ versions may break).
   Postgres now reads the whole table when it expects that, and when there is no `LIMIT`:
   every row is there, but on a large table it is much slower. **To use the index, set
   `brindle.ef_search` to at least the `LIMIT`, and add the columns you filter on to the
-  index.** Rows dropped by a join are still not allowed for.
+  index.** This includes a filter Postgres can only guess about, such as one on a JSON
+  field: index that expression too. Rows dropped by a join are still not allowed for.
 - **Changing `brindle.ef_search` replans the session's prepared statements,** since the
   plan now depends on it. One prepared with its `LIMIT` as a parameter, and run several
   times above the old setting, may need preparing again to start using the index.

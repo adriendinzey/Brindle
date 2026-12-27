@@ -164,9 +164,10 @@ pub(super) unsafe extern "C-unwind" fn amcostestimate(
     let ef_search = guc::ef_search() as f64;
     // `genericcostestimate` charges for the pages these rows would fill, some 14 rows to
     // a page at 128 dimensions, though a graph walk visits about a page for each. Left
-    // so: a walk's pages are mostly in memory, and at this price the planner's choice
-    // was the faster plan, or within about 2x of it, for tables of 1000 to a million
-    // rows, unless both took a few milliseconds.
+    // so: a walk's pages are mostly in memory. Over tables of 1000 to a million rows,
+    // this price made the planner choose the faster plan wherever the two were more than
+    // a few milliseconds apart, but for one case near the line between them: 3000 rows of
+    // 768 dimensions at `ef_search` 256, read whole in 36 ms where a search took 5.
     let mut costs = pg_sys::GenericCosts {
         numIndexTuples: rows_read(ef_search, matching.max(f64::MIN_POSITIVE)),
         // One walk however many values a list has. Left at 0, this would be read as
@@ -326,8 +327,13 @@ mod tests {
     #[pg_test]
     fn a_limit_on_something_computed_from_every_row_is_not_cut_short() {
         create_table("t_all", 3000, 8, 1000);
+        // Otherwise fetching every row through the index is too dear to be chosen.
+        Spi::run("SET LOCAL random_page_cost = 0.01").expect("set");
         // `q` is the nearest-first order.
         for query in [
+            "SELECT * FROM (SELECT (count(*) OVER ())::text FROM t_all ORDER BY q) s LIMIT 1",
+            "SELECT * FROM (SELECT cardinality(array_agg(id ORDER BY q))::text FROM t_all) s
+             LIMIT 1",
             "SELECT (count(*) OVER ())::text FROM t_all ORDER BY q LIMIT 1",
             "SELECT count(*)::text FROM (SELECT id FROM t_all ORDER BY q) s LIMIT 1",
             "SELECT (count(*) OVER ())::text FROM (SELECT id FROM t_all ORDER BY q) s LIMIT 1",
