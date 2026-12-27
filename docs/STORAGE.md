@@ -603,14 +603,14 @@ Build stays a two-phase operation, because a bulk build in memory produces a
 better graph far faster than incremental page updates would, and because it is
 what the code does today:
 
-1. Scan the heap and build the graph in memory. With parallelism allowed, rows
-   past the first 1000 are linked 512 at a time by threads of this backend
+1. Scan the heap and build the graph in memory. Rows past the first 1000 are
+   linked 512 at a time. With parallelism allowed, threads of this backend help
    (`max_parallel_maintenance_workers` of them, and never more than
    `max_parallel_workers` or the table's own `parallel_workers`). The graph is
-   then the same for any number of threads, but not the one a single process
-   builds. Threads only read the graph and compute; everything that touches
-   Postgres, this scan and every pass below included, stays on the backend's own
-   thread. `crates/brindle-core/src/hnsw/build.rs` has the details.
+   the same with any number of them, or none. Threads only read the graph and
+   compute; everything that touches Postgres, this scan and every pass below
+   included, stays on the backend's own thread.
+   `crates/brindle-core/src/hnsw/build.rs` has the details.
 2. **Layout pass:** walk nodes in id order, assigning each an element-tuple
    address by filling element pages sequentially, and each of its layers a
    neighbor-chunk address by filling neighbor pages sequentially. Record the

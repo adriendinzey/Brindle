@@ -8,6 +8,20 @@ versions may break).
 
 ## [Unreleased]
 
+### Changed
+
+- **A table gets the same index whatever `max_parallel_maintenance_workers` says.** At 0,
+  or with parallelism off for the table or the server, 0.4.0 built a different index, and
+  on rows in separate clusters one that found less: 97% of the right rows at the default
+  `ef_search` against 99% on a generated benchmark. The setting now only decides how long
+  a build takes. **If you built an index with 0.4.0 and helpers turned off, or with an
+  earlier version, a `REINDEX` may find you more rows.** Existing indexes are otherwise
+  untouched.
+- **Build times moved a little.** On 100 000 generated rows, default builds of clustered
+  data take 13% less time and one-thread builds of uniform data 16% less. A million SIFT
+  vectors on one thread take 7% more. The others take about as long as before.
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md#the-parallel-build) has the figures.
+
 ### Fixed
 
 - **Searches are counted in `pg_stat_user_indexes.idx_scan`.** It stayed at 0 however busy

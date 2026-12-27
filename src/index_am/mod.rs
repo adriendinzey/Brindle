@@ -724,11 +724,11 @@ mod tests {
             .collect()
     }
 
-    /// Past the first thousand rows a parallel build links rows in batches, and gets the
-    /// same graph from any number of threads. Without parallelism it stays the graph that
-    /// single inserts build.
+    /// Past the first thousand rows a build links rows in batches, and gets the same
+    /// graph from any number of threads, one included: a server's settings must not
+    /// change what an index finds.
     #[pg_test]
-    fn a_parallel_build_gives_one_graph_for_any_number_of_workers() {
+    fn a_build_gives_one_graph_for_any_number_of_workers() {
         create_fixture("t_par", 1200);
         // Rows that stay out of the graph, among those that go in it: the heap
         // pointers must still belong to the right nodes.
@@ -737,7 +737,7 @@ mod tests {
 
         let (mut single, mut batched) = (
             Hnsw::new(HnswParams::default()),
-            GraphBuilder::new(HnswParams::default(), 2, ()),
+            GraphBuilder::new(HnswParams::default(), 1, ()),
         );
         for i in 1..=2000 {
             single.insert(fixture_vector(i)).expect("insert");
@@ -746,9 +746,9 @@ mod tests {
         let batched = batched.finish().expect("finish");
         let single = answers(|q| single.search(q, 2, 2));
         let batched = answers(|q| batched.search(q, 2, 2));
-        assert_ne!(single, batched, "the test cannot tell the two builds apart");
+        assert_ne!(single, batched, "the test cannot tell two graphs apart");
 
-        for (workers, expected) in [(0, &single), (1, &batched), (4, &batched)] {
+        for workers in [0, 1, 4] {
             Spi::run(&format!(
                 "SET LOCAL max_parallel_maintenance_workers = {workers};
                  DROP INDEX IF EXISTS t_par_idx;
@@ -758,7 +758,7 @@ mod tests {
             let (graph, tids, unrankable) = load_persisted("t_par_idx");
             assert_eq!((graph.len(), tids.len(), unrankable.len()), (2000, 2000, 9));
             assert!(
-                &answers(|q| graph.search(q, 2, 2)) == expected,
+                answers(|q| graph.search(q, 2, 2)) == batched,
                 "a build with {workers} workers gave another graph"
             );
             for node in [0, 999, 1000, 1199, 1200, 1511, 1512, 1999] {
