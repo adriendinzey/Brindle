@@ -231,6 +231,30 @@ unsafe fn scan_search<'a>(scan: pg_sys::IndexScanDesc) -> &'a mut ScanSearch {
     &mut *(*state).search
 }
 
+/// Count one search of `index` in the statistics views. Without this `idx_scan` stays 0,
+/// and a busy index looks like one to drop. Postgres's `pgstat_count_index_scan`, which
+/// is a macro.
+///
+/// # Safety
+/// `index` must be an open index relation.
+unsafe fn count_search(index: pg_sys::Relation) {
+    if (*index).pgstat_info.is_null() {
+        if !(*index).pgstat_enabled {
+            return; // `track_counts` is off
+        }
+        pg_sys::pgstat_assoc_relation(index);
+    }
+    let status = &mut *(*index).pgstat_info;
+    #[cfg(feature = "pg15")]
+    {
+        status.t_counts.t_numscans += 1;
+    }
+    #[cfg(not(feature = "pg15"))]
+    {
+        status.counts.numscans += 1;
+    }
+}
+
 #[pg_guard]
 pub(super) unsafe extern "C-unwind" fn ambeginscan(
     index: pg_sys::Relation,
@@ -301,6 +325,7 @@ pub(super) unsafe extern "C-unwind" fn amrescan(
     // the attributes as search keys the planner can reach this index without an
     // `ORDER BY`, and that plan has to work.
     if (*scan).numberOfOrderBys < 1 || (*scan).orderByData.is_null() {
+        count_search((*scan).indexRelation);
         if let Err(e) = search.start_unordered((*scan).indexRelation, &pushed.predicate) {
             error!("brindle: {e}");
         }
@@ -319,6 +344,7 @@ pub(super) unsafe extern "C-unwind" fn amrescan(
     let query =
         super::f32_vec_from_datum(opclass::index_kind((*scan).indexRelation), key.sk_argument);
 
+    count_search((*scan).indexRelation);
     if let Err(e) = search.start((*scan).indexRelation, query, &pushed.predicate) {
         error!("brindle: {e}");
     }
@@ -1156,6 +1182,53 @@ mod tests {
             vec![40, 40],
             "a scan yields at most ef_search rows, each once"
         );
+    }
+
+    /// `idx_scan` counts searches, so that a used index can be told from an unused one.
+    #[pg_test]
+    fn every_search_is_counted_in_the_statistics() {
+        create_indexed_fixture("t_count", ROWS);
+        Spi::run(
+            "CREATE INDEX t_count_unused ON t_count USING brindle (embedding, id) WHERE id > 99;
+             ANALYZE t_count;
+             SET LOCAL plan_cache_mode = force_generic_plan;
+             PREPARE nearest(real[]) AS
+             SELECT id FROM t_count ORDER BY embedding <-> $1 LIMIT 3",
+        )
+        .expect("set up");
+        let query = query_literal();
+        let mut before = 0;
+        for (sql, searches) in [
+            (format!("EXECUTE nearest({query})"), 1),
+            // Nothing is nearest to NULL, so there is no search.
+            ("EXECUTE nearest(NULL)".to_string(), 0),
+            // One for each of the three rows outside.
+            (
+                "SELECT s.id FROM (SELECT embedding FROM t_count WHERE id <= 3) q,
+                 LATERAL (SELECT id FROM t_count ORDER BY embedding <-> q.embedding LIMIT 1) s"
+                    .to_string(),
+                3,
+            ),
+            (format!("EXPLAIN EXECUTE nearest({query})"), 0),
+        ] {
+            Spi::run(&sql).expect("search");
+            let count = |index: &str| {
+                Spi::get_one::<i64>(&format!(
+                    "SELECT pg_stat_get_xact_numscans('{index}'::regclass)"
+                ))
+                .expect("spi")
+                .expect("non-null")
+            };
+            let now = count("t_count_idx");
+            assert_eq!(now - before, searches, "{sql}");
+            assert_eq!(count("t_count_unused"), 0, "{sql}");
+            before = now;
+        }
+        // A scan that only filters is a search too.
+        Spi::run("SELECT 1 FROM t_count WHERE id = 100").expect("scan");
+        let filtered =
+            Spi::get_one::<i64>("SELECT pg_stat_get_xact_numscans('t_count_unused'::regclass)");
+        assert_eq!(filtered, Ok(Some(1)));
     }
 
     #[pg_test]

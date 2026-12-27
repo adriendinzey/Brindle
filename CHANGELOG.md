@@ -8,6 +8,12 @@ versions may break).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Searches are counted in `pg_stat_user_indexes.idx_scan`.** It stayed at 0 however busy
+  a Brindle index was, so tools that look for unused indexes would suggest dropping it.
+  Counting starts with this version.
+
 ## [0.4.0] - 2026-12-26
 
 `IN` lists inside the index, parallel index builds, and no more answers cut short by the
