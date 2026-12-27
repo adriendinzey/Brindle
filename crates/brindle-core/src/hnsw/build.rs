@@ -1,7 +1,7 @@
 //! Building a whole graph, on one thread or several.
 //!
-//! One thread inserts row by row, as [`Hnsw::insert_with_attrs`] does. Several link
-//! the rows a batch at a time, in four steps:
+//! The first rows go in one by one, as [`Hnsw::insert_with_attrs`] puts them. The rest
+//! are linked a batch at a time, in four steps:
 //!
 //! 1. every row of the batch chooses its neighbors, in the graph as it was before
 //!    the batch and among the batch's earlier rows — shared out between threads;
@@ -12,8 +12,12 @@
 //!
 //! What a step computes depends on the rows and their order, never on which thread
 //! computed it or when. So the graph is the same, byte for byte, for any number of
-//! threads above one, and nothing needs a lock: while threads run, the graph is only
-//! read.
+//! threads, and nothing needs a lock: while threads run, the graph is only read.
+//!
+//! One thread could go on row by row, and gets a worse graph if it does. The search
+//! that places a row sometimes ends in the wrong region, and the row is then linked to
+//! nothing near it. In a batch it is also compared with the rows around it in the
+//! table, whichever region the search ended in.
 //!
 //! Threads exist only inside steps 1 and 3, and all of them have ended before
 //! anything else happens. That is what lets a Postgres backend use this: whatever it
@@ -27,8 +31,8 @@ use super::{
 };
 use crate::filter::AttrValue;
 
-/// Rows inserted one by one before the first batch. A graph this small is built in
-/// no time, and a table this small gets the same index however it is built.
+/// Rows inserted one by one before the first batch, so that a batch has a graph to
+/// search.
 ///
 /// Tests use smaller numbers, which cost them less and are harder on the graph: a
 /// batch is as large beside what came before it.
@@ -79,7 +83,8 @@ pub struct GraphBuilder<H: Host = ()> {
 }
 
 impl<H: Host> GraphBuilder<H> {
-    /// `threads` counts the calling one, so 1 (or 0) means no others.
+    /// `threads` counts the calling one, so 1 (or 0) means no others. It makes a build
+    /// faster and changes nothing else.
     pub fn new(params: HnswParams, threads: usize, host: H) -> Self {
         Self {
             graph: Hnsw::new(params),
@@ -97,7 +102,7 @@ impl<H: Host> GraphBuilder<H> {
     /// Add a row and its filterable attributes, returning its node id. An error leaves
     /// a graph that is only good for dropping.
     pub fn add(&mut self, vector: Vec<f32>, attrs: Vec<AttrValue>) -> Result<usize, HnswError> {
-        if self.threads == 1 || self.graph.len() < SERIAL_ROWS {
+        if self.graph.len() < SERIAL_ROWS {
             let id = self.graph.insert_with_attrs(vector, attrs)?;
             self.linked = self.graph.len();
             return Ok(id);
@@ -142,7 +147,11 @@ impl<H: Host> GraphBuilder<H> {
             }
         }
         back.sort_unstable();
-        let nodes: Vec<_> = back.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).collect();
+        let mut nodes: Vec<_> = back.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).collect();
+        // Any order gives the same lists. In this one, lists worked out in a row belong
+        // to nodes near each other, and need many of the same vectors: a fifth faster
+        // than by node on one thread, once the vectors outgrow the processor's cache.
+        nodes.sort_unstable_by_key(|edges| (edges[0].2, edges[0].1, edges[0].0));
 
         // A list depends on no other, so writing some before the rest are worked out
         // changes nothing.
@@ -369,7 +378,7 @@ mod tests {
     fn any_number_of_threads_builds_the_same_graph() {
         let rows = rows(ROWS, false);
         let two = build(params(Metric::L2), 2, (), &rows).to_bytes();
-        for threads in [3, 4, 9] {
+        for threads in [0, 1, 3, 4, 9] {
             assert_eq!(
                 build(params(Metric::L2), threads, (), &rows).to_bytes(),
                 two,
@@ -378,18 +387,49 @@ mod tests {
         }
     }
 
+    /// Rows in tight clusters far apart, which is where a search ends in the wrong one.
+    /// Placed by a search alone, some rows are linked to no other of their cluster.
     #[test]
-    fn one_thread_builds_what_single_inserts_do() {
-        let rows = rows(SERIAL_ROWS + BATCH_ROWS + 9, false);
-        let single = one_by_one(params(Metric::Cosine), &rows).to_bytes();
-        for threads in [0, 1] {
-            let built = build(params(Metric::Cosine), threads, (), &rows);
-            assert_eq!(built.to_bytes(), single);
-        }
+    fn a_batch_strands_fewer_rows_than_single_inserts() {
+        const CLUSTERS: usize = 16;
+        let mut rng = 0x5EED;
+        let mut unit = || (xorshift64(&mut rng) >> 40) as f32 / (1 << 24) as f32 - 0.5;
+        let centers: Vec<Vec<f32>> = (0..CLUSTERS)
+            .map(|_| (0..64).map(|_| unit()).collect())
+            .collect();
+        let rows: Vec<Vec<f32>> = (0..8000)
+            .map(|i| {
+                centers[i % CLUSTERS]
+                    .iter()
+                    .map(|c| c + unit() * 0.25)
+                    .collect()
+            })
+            .collect();
+        let stranded = |graph: &Hnsw| {
+            let alone = |id: usize| {
+                let near = graph.neighbors(id, 0).iter();
+                near.filter(|&&n| n as usize % CLUSTERS == id % CLUSTERS)
+                    .count()
+                    == 0
+            };
+            (0..rows.len()).filter(|&id| alone(id)).count()
+        };
+        // Short lists, so that so few rows are enough for it to happen.
+        let params = HnswParams {
+            m: 4,
+            ef_construction: 16,
+            ..params(Metric::L2)
+        };
+        let single = stranded(&one_by_one(params, &rows));
+        let batched = stranded(&build(params, 4, (), &rows));
+        assert!(
+            batched * 2 < single,
+            "{batched} in batches, {single} one by one"
+        );
     }
 
     #[test]
-    fn a_small_table_gets_the_same_graph_however_it_is_built() {
+    fn a_small_table_is_built_row_by_row() {
         let rows = rows(SERIAL_ROWS, false);
         assert_eq!(
             build(params(Metric::L2), 4, (), &rows).to_bytes(),
