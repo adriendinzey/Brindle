@@ -149,8 +149,8 @@ impl<H: Host> GraphBuilder<H> {
         back.sort_unstable();
         let mut nodes: Vec<_> = back.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).collect();
         // Any order gives the same lists. In this one, lists worked out in a row belong
-        // to nodes near each other, and need many of the same vectors: a fifth faster
-        // than by node on one thread, once the vectors outgrow the processor's cache.
+        // to nodes near each other, and need many of the same vectors. That made builds
+        // of clustered rows a fifth faster on one thread than going node by node.
         nodes.sort_unstable_by_key(|edges| (edges[0].2, edges[0].1, edges[0].0));
 
         // A list depends on no other, so writing some before the rest are worked out

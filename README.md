@@ -203,11 +203,11 @@ and the caveats):
 | query latency p50 | 0.47 ms | **0.40 ms** |
 | recall@10 | **0.993** | 0.956 – 0.980 across 8 builds |
 | index size | **73 MB** | 79 MB |
-| build, default settings | 14.3 s | **10.7 s** |
-| build, one process each | 33.7 s | **20.7 s** |
+| build, default settings | 13.2 s | **11.6 s** |
+| build, one process each | 33.7 s | **24.6 s** |
 
-At the same `ef_search` Brindle is about a sixth slower per query, and it builds about a
-third slower. Its recall is higher on these rows: pgvector's randomised build lands
+At the same `ef_search` Brindle is about a sixth slower per query, and it builds 14%
+slower. Its recall is higher on these rows: pgvector's randomised build lands
 anywhere in that range, while Brindle's seeded one gives 0.993 every time.
 
 The figures published with 0.1.0 were measured on a Postgres with assertions
@@ -217,7 +217,7 @@ compiled in, which hid part of that gap;
 That recall advantage does not carry over to public data. On
 [SIFT1M](http://corpus-texmex.irisa.fr), a million real image descriptors, recall is
 within half a point of pgvector's at every setting, Brindle takes 9–11% longer per query,
-and it builds in 252 s against 221 s:
+and it builds in 252 s against 201 s:
 
 ![recall against queries per second on SIFT1M](docs/assets/sift1m.svg)
 
