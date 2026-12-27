@@ -208,6 +208,11 @@ DECLARE
     found     int[];
     warm      int;
 BEGIN
+    -- The control asks for more rows than ef_search = 1 can return, which the planner
+    -- would answer from the table.
+    SET LOCAL enable_seqscan = off;
+    SET LOCAL enable_sort = off;
+
     -- Warm first, and with a real query: the plan guard above uses EXPLAIN
     -- without ANALYZE, which never executes anything. Without this the first
     -- timed scan of the run pays for a cold buffer cache and lands entirely in

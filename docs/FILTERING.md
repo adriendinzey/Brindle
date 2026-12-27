@@ -267,8 +267,8 @@ matches a `WHERE` clause to an index column only if that column is part of the
 but a qual on it never reaches the access method — the planner leaves it as an
 executor `Filter`, so the scan returns its `ef_search` candidates and the filter
 is applied afterwards. That is post-filtering, which is the thing this design
-exists to avoid, and it under-fills `LIMIT k` exactly when the predicate is
-selective enough to matter.
+exists to avoid. When the predicate is selective enough to matter it would
+under-fill `LIMIT k`, so the planner reads the whole table instead.
 
 An earlier draft of this document specified `INCLUDE`. It was wrong: measured,
 the access method received `nkeys = 0` and the plan read `Filter:` rather than

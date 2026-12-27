@@ -11,6 +11,7 @@
 //! class — see [`opclass`].
 
 pub mod attrs;
+mod cost;
 #[cfg(any(feature = "pg15", feature = "pg16"))]
 mod list_clauses;
 pub mod opclass;
@@ -28,7 +29,7 @@ use pgrx::{pg_guard, pg_sys, Array, FromDatum, PgBox};
 
 use brindle_core::filter::AttrValue;
 use brindle_core::hnsw::build::GraphBuilder;
-use brindle_core::hnsw::{insert_into, Hnsw, HnswParams};
+use brindle_core::hnsw::{insert_into, Hnsw};
 
 use crate::pg_vector;
 use opclass::VectorKind;
@@ -85,7 +86,7 @@ fn brindle_amhandler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexAm
     routine.aminsert = Some(aminsert);
     routine.ambulkdelete = Some(ambulkdelete);
     routine.amvacuumcleanup = Some(amvacuumcleanup);
-    routine.amcostestimate = Some(amcostestimate);
+    routine.amcostestimate = Some(cost::amcostestimate);
     routine.amoptions = Some(options::amoptions);
     routine.amvalidate = Some(amvalidate);
     routine.ambeginscan = Some(scan::ambeginscan);
@@ -140,13 +141,6 @@ struct BuildState {
     width: usize,
     kind: VectorKind,
 }
-
-/// Cost that takes an index path out of contention. Finite on purpose: the
-/// planner derives an index path's run cost from `total - startup`, so two
-/// infinities would leave it `NaN`, and a `NaN` cost compares equal to
-/// everything — the path would then be dropped by luck of path ordering rather
-/// than by being expensive. Matches Postgres' own `disable_cost`.
-const DISABLED_COST: pg_sys::Cost = 1.0e10;
 
 /// Copy one indexed datum into an owned `Vec<f32>`, whichever type the column
 /// holds.
@@ -531,79 +525,6 @@ unsafe extern "C-unwind" fn amvacuumcleanup(
         result.estimated_count = (*info).estimated_count;
     }
     result.into_pg()
-}
-
-// Signature fixed by the index AM ABI.
-#[allow(clippy::too_many_arguments)]
-#[pg_guard]
-unsafe extern "C-unwind" fn amcostestimate(
-    root: *mut pg_sys::PlannerInfo,
-    path: *mut pg_sys::IndexPath,
-    loop_count: f64,
-    index_startup_cost: *mut pg_sys::Cost,
-    index_total_cost: *mut pg_sys::Cost,
-    index_selectivity: *mut pg_sys::Selectivity,
-    index_correlation: *mut f64,
-    index_pages: *mut f64,
-) {
-    // SAFETY: Postgres always passes valid, writable out-pointers to
-    // amcostestimate, and `path` is the candidate IndexPath being costed.
-
-    // Without an ORDER BY distance clause there is nothing to rank, so the scan
-    // degrades to reading every node and testing the predicate — correct (see
-    // `ScanSearch::start_unordered`) but linear, and a btree on the same column
-    // beats it every time. Price it out so the planner reaches for it only when
-    // nothing else can serve. A partial index gets here too, because a matching
-    // predicate alone is enough for the planner to build a candidate path.
-    //
-    // This used to say the AM had no search operators at all. It has them now —
-    // the attribute columns' comparisons — which is exactly why this path became
-    // reachable and had to start working rather than erroring.
-    if (*path).indexorderbys.is_null() {
-        *index_startup_cost = DISABLED_COST;
-        *index_total_cost = DISABLED_COST;
-        *index_selectivity = 0.0;
-        *index_correlation = 0.0;
-        *index_pages = 0.0;
-        return;
-    }
-    #[cfg(any(feature = "pg15", feature = "pg16"))]
-    list_clauses::restore(root, path);
-
-    // Cost the graph walk, not a full index read: descent visits about one
-    // neighbor list per layer above 0, and the expected top layer for `n` nodes
-    // under the level distribution (1/ln m) is log_m(n). Presetting this stops
-    // genericcostestimate from assuming every index tuple is visited, which is
-    // what lets a `LIMIT k` plan prefer this index over sorting the whole table.
-    // TODO: fold in `brindle.ef_search` on both axes. It sizes the scan's work,
-    // so a tuned-up session looks cheaper here than it is — and it is now also a
-    // ceiling on the *rows* a scan yields, which this estimate does not model at
-    // all: selectivity stays 1.0, so a scan returning `ef_search` rows is costed
-    // as returning every matching one, and plans above it are sized off that
-    // number.
-    let m = HnswParams::default().m.max(2) as f64;
-    let tuples = (*(*path).indexinfo).tuples.max(1.0);
-    let entry_level = (tuples.ln() / m.ln()).floor().max(0.0);
-
-    let mut costs = pg_sys::GenericCosts {
-        numIndexTuples: (entry_level + 2.0) * m,
-        // One walk however many values a list has. Left at 0, this would be read as
-        // one descent for each.
-        num_sa_scans: 1.0,
-        ..Default::default()
-    };
-    #[cfg(any(feature = "pg15", feature = "pg16"))]
-    list_clauses::cost(root, path, loop_count, &mut costs);
-    #[cfg(not(any(feature = "pg15", feature = "pg16")))]
-    pg_sys::genericcostestimate(root, path, loop_count, &mut costs);
-
-    // The search runs to completion before the first tuple comes back, so the
-    // startup cost is the whole index cost.
-    *index_startup_cost = costs.indexTotalCost;
-    *index_total_cost = costs.indexTotalCost;
-    *index_selectivity = costs.indexSelectivity;
-    *index_correlation = costs.indexCorrelation;
-    *index_pages = costs.numIndexPages;
 }
 
 #[pg_guard]

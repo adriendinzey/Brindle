@@ -39,6 +39,7 @@ use pgrx::spi::{SpiClient, SpiError};
 
 use brindle_core::fusion;
 
+use crate::guc;
 use crate::pg_vector::{self, BrindleVector, VectorError};
 
 /// Why a hybrid search could not run.
@@ -183,8 +184,9 @@ type HybridRow = (i64, f64, Option<i32>, Option<i32>);
 ///
 /// The vector operator is taken from the index's operator class, so the ORDER BY
 /// matches the metric the data was indexed under. `n` rows are pulled from each
-/// side before fusing (default `max(4·k, 40)`); the vector side is additionally
-/// capped by `brindle.ef_search`. `rrf_k` is RRF's damping constant. `config`
+/// side before fusing (default `max(4·k, 40)`); the vector side searches with
+/// `brindle.ef_search` raised to `n` if it is lower. `rrf_k` is RRF's damping
+/// constant. `config`
 /// names the text-search configuration, defaulting to the database's.
 #[allow(clippy::too_many_arguments)]
 #[pg_extern(stable)]
@@ -248,8 +250,7 @@ fn run(
     }
     // Default the per-side depth to a few multiples of k so RRF has enough
     // overlap to reward consensus, with a floor of 40 so a small k still fuses a
-    // useful window. The vector side is separately capped by `brindle.ef_search`
-    // (default 64), so realising a depth beyond that needs a larger GUC.
+    // useful window.
     let depth = n.unwrap_or_else(|| k.saturating_mul(4).max(40));
     if depth < 1 {
         return Err(HybridError::NonPositive {
@@ -265,7 +266,10 @@ fn run(
     Spi::connect(|client| {
         let resolved = resolve(client, relation, id_column, vector_column, text_column)?;
 
-        let vector_ids = vector_ids(client, &resolved, query_vec, depth)?;
+        // An index scan returns at most `ef_search` rows, and the planner does not
+        // choose one that would fall short.
+        let vector_ids =
+            guc::with_ef_search_for(depth, || vector_ids(client, &resolved, query_vec, depth))?;
         let text_ids = match query_text {
             Some(text) => text_ids(client, &resolved, text, config, depth)?,
             None => Vec::new(),
@@ -730,6 +734,42 @@ mod tests {
         assert_eq!(b.vector_rank, Some(1), "B is the nearest vector");
         assert_eq!(b.text_rank, None, "B matches no lexical query");
         assert!(c.text_rank.is_some(), "C hits the lexical query");
+    }
+
+    /// The vector side searches as deep as it was asked to, through the index, and
+    /// leaves the session's `ef_search` as it was.
+    #[pg_test]
+    fn a_depth_beyond_ef_search_is_searched() {
+        Spi::run(
+            "CREATE TABLE t_deep (id int, body text, embedding brindle_vector);
+             INSERT INTO t_deep SELECT i, 'word', format('[%s,%s]', i, i % 7)::brindle_vector
+                 FROM generate_series(1, 500) i;
+             CREATE INDEX t_deep_idx ON t_deep USING brindle (embedding);
+             SET LOCAL enable_seqscan = off;
+             SET LOCAL brindle.ef_search = 10;
+             PREPARE kept AS SELECT id FROM t_deep ORDER BY embedding <-> '[1,0]' LIMIT 5;
+             EXECUTE kept",
+        )
+        .expect("create");
+        let rows = hybrid(
+            "SELECT id, score, vector_rank, text_rank FROM brindle_hybrid(
+                 't_deep', 'id', 'embedding', 'body', '', '[1,0]'::brindle_vector,
+                 k => 80, n => 80)",
+        );
+        assert_eq!(rows.len(), 80);
+        let from_index = Spi::get_one::<i64>(
+            "SELECT idx_tup_fetch FROM pg_stat_xact_user_tables WHERE relname = 't_deep'",
+        );
+        // Besides the 5 rows of `kept`.
+        assert_eq!(from_index, Ok(Some(85)), "the index was not used");
+        let after = Spi::get_one::<String>("SHOW brindle.ef_search");
+        assert_eq!(after, Ok(Some("10".to_string())));
+
+        // The session's own plans were left alone: made now, this one would not use
+        // the index.
+        Spi::run("SET LOCAL enable_seqscan = on; SET LOCAL enable_indexscan = off").expect("set");
+        let plan = Spi::explain("EXECUTE kept").expect("explain").0.to_string();
+        assert!(plan.contains("t_deep_idx"), "{plan}");
     }
 
     /// An empty lexical query degrades to the vector ranking alone: the nearest
