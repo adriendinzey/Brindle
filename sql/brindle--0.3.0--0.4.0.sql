@@ -1,0 +1,2 @@
+-- 0.4.0 changes only the library, so there is nothing to alter. This file is what
+-- lets ALTER EXTENSION brindle UPDATE find its way from 0.3.0.

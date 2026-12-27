@@ -8,6 +8,18 @@ versions may break).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+`IN` lists inside the index, parallel index builds, and no more answers cut short by the
+choice of plan.
+
+**Upgrading:** install the new package, then run `ALTER EXTENSION brindle UPDATE;` in
+each database that uses it and reconnect. Existing indexes keep working and nothing in
+this release needs a `REINDEX`. **Look first for queries whose `LIMIT` is above
+`brindle.ef_search`, 64 by default:** they returned too few rows, and now read the whole
+table until you raise that setting. Coming from 0.1.0 or 0.2.0 with a cosine index, also do
+the check for zero vectors under [0.2.1](#021---2026-12-25).
+
 ### Added
 
 - **`IN` lists are part of the search.** `tenant_id IN (1, 2, 3)` and `status = ANY ($1)`
