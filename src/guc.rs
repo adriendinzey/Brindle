@@ -4,6 +4,7 @@
 //! `postgresql.conf`. Build-time knobs are per-index instead and live in
 //! [`crate::index_am::options`].
 
+use std::cell::Cell;
 use std::ffi::{c_void, CString};
 
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
@@ -56,7 +57,7 @@ pub fn init() {
 /// whole table. Postgres does the same for `session_replication_role`.
 #[pg_guard]
 unsafe extern "C-unwind" fn replan_on_change(value: i32, _extra: *mut c_void) {
-    if value != EF_SEARCH.get() {
+    if value != EF_SEARCH.get() && !KEEP_PLANS.get() {
         pg_sys::ResetPlanCache();
     }
 }
@@ -68,10 +69,17 @@ pub fn ef_search() -> usize {
     EF_SEARCH.get().max(MIN_EF_SEARCH) as usize
 }
 
+thread_local! {
+    /// Set while [`with_ef_search_for`] changes the setting.
+    static KEEP_PLANS: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Run `query` with `brindle.ef_search` raised to at least `rows`, so that an index
 /// scan inside it can return that many. The session's value is back afterwards.
 ///
 /// If `query` raises a Postgres error, ending the transaction restores the value.
+///
+/// The session's cached plans are left alone, so `query` must be planned afresh.
 pub fn with_ef_search_for<T>(rows: i32, query: impl FnOnce() -> T) -> T {
     let wanted = rows.min(MAX_EF_SEARCH);
     if EF_SEARCH.get() >= wanted {
@@ -80,6 +88,7 @@ pub fn with_ef_search_for<T>(rows: i32, query: impl FnOnce() -> T) -> T {
     let value = CString::new(wanted.to_string()).unwrap_or_default();
     // SAFETY: both strings outlive the call, which copies them. The nesting level is
     // closed below, as the function's own `SET` clause would do it.
+    KEEP_PLANS.set(true);
     let level = unsafe {
         let level = pg_sys::NewGUCNestLevel();
         pg_sys::set_config_option(
@@ -94,9 +103,12 @@ pub fn with_ef_search_for<T>(rows: i32, query: impl FnOnce() -> T) -> T {
         );
         level
     };
+    KEEP_PLANS.set(false);
     let result = query();
+    KEEP_PLANS.set(true);
     // SAFETY: `level` is the innermost level still open.
     unsafe { pg_sys::AtEOXact_GUC(true, level) };
+    KEEP_PLANS.set(false);
     result
 }
 

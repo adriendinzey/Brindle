@@ -241,7 +241,7 @@ and it builds in 252 s against 221 s:
 - A ranked scan returns at most `brindle.ef_search` rows, 64 by default. A query that
   needs more is answered by reading the whole table, which is complete but slow on a
   large one. That is a `LIMIT` above the setting, no `LIMIT`, or a `WHERE` on a column
-  outside the index expected to drop most of the 64. `SET brindle.ef_search` higher, or
+  outside the index expected to leave too few of them. `SET brindle.ef_search` higher, or
   put the column in the index, and it uses the index. A join that drops rows is not
   allowed for: raise `ef_search` there yourself.
 - Hybrid vector + full-text ranking with `brindle_hybrid()`.

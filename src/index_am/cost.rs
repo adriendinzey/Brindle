@@ -3,6 +3,8 @@
 //! Two questions, asked while a query is planned: how much of the index the search
 //! will read, and whether it can return as many rows as the query wants.
 
+use std::ptr;
+
 use pgrx::list::PgList;
 use pgrx::{pg_guard, pg_sys};
 
@@ -51,8 +53,9 @@ unsafe fn falls_short(
     let kept = kept_outside(root, path);
     let left = ef_search * kept;
     // How many of its nearest rows pass a filter varies from one query to the next.
-    // Two standard deviations of headroom, which is none when nothing is dropped.
-    wanted > left - 2.0 * (left * (1.0 - kept)).sqrt()
+    // Two standard deviations of headroom, which is none when nothing is dropped, and
+    // nothing said about less than a row.
+    wanted >= left - 2.0 * (left * (1.0 - kept)).sqrt() + 1.0
 }
 
 /// How many rows the query takes from the scan, or `None` for all of them.
@@ -67,19 +70,41 @@ unsafe fn rows_wanted(root: *mut pg_sys::PlannerInfo) -> Option<f64> {
     if (*root).limit_tuples > 0.0 {
         return Some((*root).limit_tuples);
     }
-    // A subquery without a limit of its own is told of the one around it. Not when
-    // either reads more rows than it returns.
+    // A subquery without a limit of its own is told of the one around it, however far
+    // out that is. It holds only if every level hands on each row it reads.
     let query = &*(*root).parse;
-    let around = (*root).parent_root;
-    let reads_on = !query.groupClause.is_null()
-        || !query.groupingSets.is_null()
-        || !query.distinctClause.is_null()
-        || query.hasAggs
-        || query.hasWindowFuncs
-        || query.hasTargetSRFs
-        || (!around.is_null() && (*(*around).parse).hasWindowFuncs);
     let limited = query.limitCount.is_null() && (*root).tuple_fraction >= 1.0;
-    (limited && !reads_on).then_some((*root).tuple_fraction)
+    let mut level = root;
+    while limited && !level.is_null() {
+        let query = &*(*level).parse;
+        let reads_on = !query.groupClause.is_null()
+            || !query.groupingSets.is_null()
+            || !query.distinctClause.is_null()
+            || query.hasAggs
+            || query.hasWindowFuncs
+            || query.hasTargetSRFs;
+        if reads_on || (level != root && has_filter(level)) {
+            return None;
+        }
+        if !query.limitCount.is_null() {
+            return Some((*root).tuple_fraction);
+        }
+        level = (*level).parent_root;
+    }
+    None
+}
+
+/// Whether the query at `level` filters what it reads. Whatever could be moved into a
+/// subquery has been by the time that is planned.
+///
+/// # Safety
+/// `level` must be the root of a query being planned.
+unsafe fn has_filter(level: *mut pg_sys::PlannerInfo) -> bool {
+    (1..(*level).simple_rel_array_size as usize).any(|i| {
+        // SAFETY: the array has this many entries, some of them null.
+        let rel = *(*level).simple_rel_array.add(i);
+        !rel.is_null() && !(*rel).baserestrictinfo.is_null()
+    })
 }
 
 /// The share of the scan's rows that pass the filters the index does not apply.
@@ -88,19 +113,85 @@ unsafe fn rows_wanted(root: *mut pg_sys::PlannerInfo) -> Option<f64> {
 /// `root` and `path` must be the arguments of a running `amcostestimate`.
 unsafe fn kept_outside(root: *mut pg_sys::PlannerInfo, path: *mut pg_sys::IndexPath) -> f64 {
     let index = (*path).indexinfo;
-    let mut outside = PgList::<pg_sys::RestrictInfo>::new();
+    let mut inside = PgList::<pg_sys::RestrictInfo>::new();
+    let mut all = PgList::<pg_sys::RestrictInfo>::new();
     for rinfo in PgList::<pg_sys::RestrictInfo>::from_pg((*index).indrestrictinfo).iter_ptr() {
-        let clause = (*rinfo).clause.cast::<pg_sys::NullTest>();
-        // True of every row a ranked scan returns.
-        let has_vector = (*clause).xpr.type_ == pg_sys::NodeTag::T_NullTest
-            && (*clause).nulltesttype == pg_sys::NullTestType::IS_NOT_NULL
-            && pg_sys::match_index_to_operand((*clause).arg.cast(), 0, index);
-        if !has_vector && !pg_sys::is_redundant_with_indexclauses(rinfo, (*path).indexclauses) {
-            outside.push(rinfo);
+        if pg_sys::is_redundant_with_indexclauses(rinfo, (*path).indexclauses) {
+            inside.push(rinfo);
+            all.push(rinfo);
+        } else if !drops_no_near_row(root, path, (*rinfo).clause) {
+            all.push(rinfo);
         }
     }
-    let join = pg_sys::JoinType::JOIN_INNER;
-    pg_sys::clauselist_selectivity(root, outside.into_pg(), 0, join, std::ptr::null_mut())
+    if all.len() == inside.len() {
+        return 1.0;
+    }
+    // Together, not the outside ones alone: extended statistics may know that a filter
+    // on one column follows from a filter on the other.
+    let share = |clauses: PgList<pg_sys::RestrictInfo>| {
+        let join = pg_sys::JoinType::JOIN_INNER;
+        // SAFETY: as for this function; these are clauses of the path's own table.
+        unsafe { pg_sys::clauselist_selectivity(root, clauses.into_pg(), 0, join, ptr::null_mut()) }
+    };
+    (share(all) / share(inside).max(f64::MIN_POSITIVE)).min(1.0)
+}
+
+/// Whether `clause` can be true of too few rows only by there being no more: it asks
+/// for a vector, which every row of a ranked scan has, or it caps the distance the scan
+/// is ordered by, which drops the farthest.
+///
+/// # Safety
+/// `root` and `path` must be the arguments of a running `amcostestimate`, and `clause`
+/// a filter on the path's table.
+unsafe fn drops_no_near_row(
+    root: *mut pg_sys::PlannerInfo,
+    path: *mut pg_sys::IndexPath,
+    clause: *mut pg_sys::Expr,
+) -> bool {
+    let index = (*path).indexinfo;
+    if (*clause).type_ == pg_sys::NodeTag::T_NullTest {
+        let test = clause.cast::<pg_sys::NullTest>();
+        return (*test).nulltesttype == pg_sys::NullTestType::IS_NOT_NULL
+            && pg_sys::match_index_to_operand((*test).arg.cast(), 0, index);
+    }
+    if (*clause).type_ != pg_sys::NodeTag::T_OpExpr {
+        return false;
+    }
+    let op = clause.cast::<pg_sys::OpExpr>();
+    let args = PgList::<pg_sys::Node>::from_pg((*op).args);
+    let distance = PgList::<pg_sys::Node>::from_pg((*path).indexorderbys).get_ptr(0);
+    let (Some(left), Some(right), Some(distance)) = (args.get_ptr(0), args.get_ptr(1), distance)
+    else {
+        return false;
+    };
+    let (cap, comparisons) = if pg_sys::equal(left.cast(), distance.cast()) {
+        (
+            right,
+            [
+                pg_sys::BTLessStrategyNumber,
+                pg_sys::BTLessEqualStrategyNumber,
+            ],
+        )
+    } else if pg_sys::equal(right.cast(), distance.cast()) {
+        (
+            left,
+            [
+                pg_sys::BTGreaterStrategyNumber,
+                pg_sys::BTGreaterEqualStrategyNumber,
+            ],
+        )
+    } else {
+        return false;
+    };
+    let table = (*(*index).rel).relid as i32;
+    // One that differs from row to row is a filter like any other.
+    !pg_sys::bms_is_member(table, pg_sys::pull_varnos(root, cap))
+        && !pg_sys::contain_volatile_functions(cap)
+        && PgList::<pg_sys::OpBtreeInterpretation>::from_pg(pg_sys::get_op_btree_interpretation(
+            (*op).opno,
+        ))
+        .iter_ptr()
+        .any(|meaning| comparisons.contains(&((*meaning).strategy as u32)))
 }
 
 // Signature fixed by the index AM ABI.
@@ -298,7 +389,12 @@ mod tests {
             assert!(!uses_index(&query), "{filter}");
             assert_eq!(lines(&query).len(), limit as usize, "{filter}");
         }
-        for (filter, limit) in [("id <= 1500", 10), ("id <= 2850", 40), ("bucket < 50", 64)] {
+        for (filter, limit) in [
+            ("id <= 1500", 10),
+            ("id <= 2850", 40),
+            ("id <> 5", 64),
+            ("bucket < 50", 64),
+        ] {
             assert!(uses_index(&query(filter, limit)), "{filter}");
         }
     }
@@ -337,6 +433,8 @@ mod tests {
             "SELECT (count(*) OVER ())::text FROM t_all ORDER BY q LIMIT 1",
             "SELECT count(*)::text FROM (SELECT id FROM t_all ORDER BY q) s LIMIT 1",
             "SELECT (count(*) OVER ())::text FROM (SELECT id FROM t_all ORDER BY q) s LIMIT 1",
+            "SELECT (count(*) OVER ())::text
+             FROM (SELECT * FROM (SELECT id FROM t_all ORDER BY q) s OFFSET 0) s LIMIT 1",
             "SELECT cardinality(array_agg(id ORDER BY q))::text FROM t_all LIMIT 1",
         ] {
             let query = query.replace("q", "embedding <-> ARRAY[1,2,3,4,5,6,7,8]::real[]");
@@ -353,6 +451,56 @@ mod tests {
         assert!(uses_index(&around(10)));
         assert!(!uses_index(&around(100)));
         assert_eq!(lines(&around(100)).len(), 100);
+
+        // The nearest 64 are all seen, which only the outer query knows.
+        Spi::run(&format!(
+            "CREATE TABLE t_seen AS {}; ANALYZE t_seen",
+            nearest("t_inner", "LIMIT 100")
+        ))
+        .expect("create");
+        let unseen = around(10).replace("LIMIT", "WHERE id NOT IN (SELECT id FROM t_seen) LIMIT");
+        assert!(!uses_index(&unseen));
+        assert_eq!(lines(&unseen).len(), 10);
+    }
+
+    /// Rows come nearest first, so a cap on the distance leaves out only rows after
+    /// which there are no more to find. A floor is another matter.
+    #[pg_test]
+    fn a_cap_on_the_distance_does_not_rule_the_index_out() {
+        create_table("t_cap", 3000, 8, 1000);
+        let distance = "embedding <-> ARRAY[1,2,3,4,5,6,7,8]::real[]";
+        let query = |filter: &str| nearest("t_cap", &format!("WHERE {filter} LIMIT 20"));
+        for filter in ["$ < 900", "$ <= 900", "900 > $", "900::real >= $"] {
+            assert!(
+                uses_index(&query(&filter.replace('$', distance))),
+                "{filter}"
+            );
+        }
+        for filter in ["$ > 900", "900 < $", "$ < id"] {
+            assert!(
+                !uses_index(&query(&filter.replace('$', distance))),
+                "{filter}"
+            );
+        }
+    }
+
+    /// Two columns, one of which says what the other can be. Taken as unrelated they
+    /// would leave a two-hundredth of the scan's rows, and not the half they do.
+    #[pg_test]
+    fn statistics_on_related_columns_are_used() {
+        create_table("t_pair", 3000, 8, 1000);
+        Spi::run(
+            "ALTER TABLE t_pair ADD half int;
+             UPDATE t_pair SET half = bucket * 2 + (id / 100) % 2;
+             SET LOCAL seq_page_cost = 100;
+             ANALYZE t_pair",
+        )
+        .expect("alter");
+        let query = nearest("t_pair", "WHERE bucket = 3 AND half = 6 LIMIT 10");
+        assert!(!uses_index(&query));
+        Spi::run("CREATE STATISTICS t_pair_s ON bucket, half FROM t_pair; ANALYZE t_pair")
+            .expect("statistics");
+        assert!(uses_index(&query));
     }
 
     /// A ranked scan leaves out rows without a vector, so asking for that drops nothing.

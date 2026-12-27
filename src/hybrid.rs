@@ -746,7 +746,9 @@ mod tests {
                  FROM generate_series(1, 500) i;
              CREATE INDEX t_deep_idx ON t_deep USING brindle (embedding);
              SET LOCAL enable_seqscan = off;
-             SET LOCAL brindle.ef_search = 10",
+             SET LOCAL brindle.ef_search = 10;
+             PREPARE kept AS SELECT id FROM t_deep ORDER BY embedding <-> '[1,0]' LIMIT 5;
+             EXECUTE kept",
         )
         .expect("create");
         let rows = hybrid(
@@ -758,9 +760,16 @@ mod tests {
         let from_index = Spi::get_one::<i64>(
             "SELECT idx_tup_fetch FROM pg_stat_xact_user_tables WHERE relname = 't_deep'",
         );
-        assert_eq!(from_index, Ok(Some(80)), "the index was not used");
+        // Besides the 5 rows of `kept`.
+        assert_eq!(from_index, Ok(Some(85)), "the index was not used");
         let after = Spi::get_one::<String>("SHOW brindle.ef_search");
         assert_eq!(after, Ok(Some("10".to_string())));
+
+        // The session's own plans were left alone: made now, this one would not use
+        // the index.
+        Spi::run("SET LOCAL enable_seqscan = on; SET LOCAL enable_indexscan = off").expect("set");
+        let plan = Spi::explain("EXECUTE kept").expect("explain").0.to_string();
+        assert!(plan.contains("t_deep_idx"), "{plan}");
     }
 
     /// An empty lexical query degrades to the vector ranking alone: the nearest
