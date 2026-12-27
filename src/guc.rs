@@ -4,7 +4,10 @@
 //! `postgresql.conf`. Build-time knobs are per-index instead and live in
 //! [`crate::index_am::options`].
 
+use std::ffi::CString;
+
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
+use pgrx::pg_sys;
 
 /// Backing storage for `brindle.ef_search`. The boot value matches
 /// [`brindle_core::hnsw::HnswParams::default`]'s `ef_construction`, so an
@@ -30,8 +33,9 @@ pub fn init() {
         c"brindle.ef_search",
         c"Candidate pool size for brindle index scans.",
         c"Larger values raise recall and cost. This is also the ceiling on how \
-         many rows a scan can return: a LIMIT above it comes back short, so \
-         raise this to see further. Applies per query, and needs no rebuild.",
+         many rows a scan can return, so a query with a larger LIMIT, or none, \
+         reads the whole table instead of the index. Raise this to at least the \
+         LIMIT. Applies per query, and needs no rebuild.",
         &EF_SEARCH,
         MIN_EF_SEARCH,
         MAX_EF_SEARCH,
@@ -45,6 +49,38 @@ pub fn ef_search() -> usize {
     // Postgres clamps assignments to the registered range, so this only guards
     // against a read before `init()` ran.
     EF_SEARCH.get().max(MIN_EF_SEARCH) as usize
+}
+
+/// Run `query` with `brindle.ef_search` raised to at least `rows`, so that an index
+/// scan inside it can return that many. The session's value is back afterwards.
+///
+/// If `query` raises a Postgres error, ending the transaction restores the value.
+pub fn with_ef_search_for<T>(rows: i32, query: impl FnOnce() -> T) -> T {
+    let wanted = rows.min(MAX_EF_SEARCH);
+    if EF_SEARCH.get() >= wanted {
+        return query();
+    }
+    let value = CString::new(wanted.to_string()).unwrap_or_default();
+    // SAFETY: both strings outlive the call, which copies them. The nesting level is
+    // closed below, as the function's own `SET` clause would do it.
+    let level = unsafe {
+        let level = pg_sys::NewGUCNestLevel();
+        pg_sys::set_config_option(
+            c"brindle.ef_search".as_ptr(),
+            value.as_ptr(),
+            pg_sys::GucContext::PGC_USERSET,
+            pg_sys::GucSource::PGC_S_SESSION,
+            pg_sys::GucAction::GUC_ACTION_SAVE,
+            true,
+            0,
+            false,
+        );
+        level
+    };
+    let result = query();
+    // SAFETY: `level` is the innermost level still open.
+    unsafe { pg_sys::AtEOXact_GUC(true, level) };
+    result
 }
 
 #[cfg(any(test, feature = "pg_test"))]

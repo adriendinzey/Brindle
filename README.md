@@ -237,8 +237,12 @@ and it builds in 252 s against 221 s:
 - A scan that returns *every* row matching a qual agrees with a sequential scan
   of the same query, including for rows whose vector is `NULL`, or all zeros under
   cosine — those cannot be ranked, so they are stored beside the graph rather than
-  in it. A *ranked* scan omits them, and returns at most `brindle.ef_search` rows in
-  any case.
+  in it. A *ranked* scan omits them.
+- A ranked scan returns at most `brindle.ef_search` rows, 64 by default. A query that
+  needs more is answered in full by reading the whole table, which is slow on a large
+  one. That is a `LIMIT` above the setting, no `LIMIT`, or a `WHERE` on a column outside
+  the index that drops most of the 64. `SET brindle.ef_search` higher, or put the column
+  in the index, and it uses the index.
 - Hybrid vector + full-text ranking with `brindle_hybrid()`.
 - The index lives in Postgres pages and is read through the shared buffer
   cache, as pgvector's is. Every page change is WAL-logged, so the index

@@ -20,12 +20,20 @@ versions may break).
   from finding 30% of the right rows to 95%. One matching 20% or more loses up to three
   points, as any filter that broad does.
 
-  Queries with a list are now planned like those with `=`, so more of them use the index,
-  and an index scan returns at most `brindle.ef_search` rows (64 by default). For a larger
-  `LIMIT`, raise that setting to at least the `LIMIT`.
-
 ### Changed
 
+- **A query for more rows than `brindle.ef_search` is no longer cut short.** An index scan
+  returns at most that many, 64 by default, so `LIMIT 100` could come back with 64 rows,
+  and `LIMIT 10` with none if a filter on a column outside the index dropped them all.
+  Postgres now reads the whole table when it expects that, and when there is no `LIMIT`:
+  every row is there, but on a large table it is much slower. **To use the index, set
+  `brindle.ef_search` to at least the `LIMIT`, and add the columns you filter on to the
+  index.**
+- **The planner knows what a search costs.** The price now grows with `ef_search` and with
+  filters that match few rows. Small tables, and very selective filters with an ordinary
+  index of their own, are more often answered without this index where that is faster.
+- **`brindle_hybrid()` searches as deep as it is asked to.** Its vector side stopped at
+  `ef_search` rows, so a `k` above 16 fused fewer candidates than intended.
 - **`CREATE INDEX` and `REINDEX` use several cores.** With Postgres's default settings a
   build now takes about 40% of the time it did: a million SIFT vectors in 252 s instead of
   623 s. `max_parallel_maintenance_workers` says how many threads may help, never more

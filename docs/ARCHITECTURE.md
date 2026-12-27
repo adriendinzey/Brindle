@@ -271,8 +271,8 @@ FROM brindle_hybrid(
        query_vec     => $1,
        k             => 10,       -- rows returned (default 10)
        n             => NULL,     -- per-side depth before fusing (default max(4k, 40));
-                                  --   the vector side is also capped by brindle.ef_search,
-                                  --   so raise that GUC to realize a larger n
+                                  --   the vector side raises brindle.ef_search to n
+                                  --   for its own search if it is lower
        rrf_k         => 60,       -- RRF damping constant (default 60)
        config        => NULL      -- text-search config (default: the database's)
      ) h

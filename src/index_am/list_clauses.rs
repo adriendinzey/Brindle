@@ -79,30 +79,17 @@ unsafe fn column_of_list(
     })
 }
 
-/// [`genericcostestimate`](pg_sys::genericcostestimate) for a path that may carry
-/// lists. This version of it charges for one descent a value and cannot be told
-/// otherwise, so the walk is priced without them.
+/// The clauses among `clauses` that do not compare with a list.
 ///
 /// # Safety
-/// As [`restore`].
-pub unsafe fn cost(
-    root: *mut pg_sys::PlannerInfo,
-    path: *mut pg_sys::IndexPath,
-    loop_count: f64,
-    costs: &mut pg_sys::GenericCosts,
-) {
-    pg_sys::genericcostestimate(root, path, loop_count, costs);
-    let selectivity = costs.indexSelectivity;
-
+/// `clauses` must be an index path's list of clauses.
+pub unsafe fn without_lists(clauses: *mut pg_sys::List) -> *mut pg_sys::List {
     let mut scalars = PgList::<pg_sys::IndexClause>::new();
-    for clause in PgList::<pg_sys::IndexClause>::from_pg((*path).indexclauses).iter_ptr() {
+    for clause in PgList::<pg_sys::IndexClause>::from_pg(clauses).iter_ptr() {
         let compared = (*(*clause).rinfo).clause.cast::<pg_sys::Node>();
         if (*compared).type_ != pg_sys::NodeTag::T_ScalarArrayOpExpr {
             scalars.push(clause);
         }
     }
-    let mut walk = *path;
-    walk.indexclauses = scalars.into_pg();
-    pg_sys::genericcostestimate(root, &mut walk, loop_count, costs);
-    costs.indexSelectivity = selectivity;
+    scalars.into_pg()
 }

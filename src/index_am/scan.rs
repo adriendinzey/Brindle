@@ -13,7 +13,8 @@
 //! anything. Its results are returned in distance order and then the scan ends —
 //! so `ORDER BY ... LIMIT n` yields **at most `ef_search` rows** — fewer when
 //! the walk converges early or routes through tombstoned nodes — and a caller
-//! who wants more raises the budget.
+//! who wants more raises the budget. The planner knows (`cost`), and does not choose
+//! this scan for a query that wants more than it can give.
 //!
 //! That ceiling is deliberate, and it is the whole reason this module is shaped
 //! this way. `amcanorderbyop` promises the planner that rows arrive in operator
@@ -379,7 +380,7 @@ mod tests {
 
     const DIM: usize = 8;
     /// Big enough that a graph search (rather than the exact tail) answers a
-    /// `LIMIT k` query, and that the planner prefers the index to a sort.
+    /// `LIMIT k` query.
     const ROWS: i64 = 1000;
     const K: usize = 10;
     /// An arbitrary point in the fixture's `[0,1]^DIM` cube.
@@ -400,9 +401,17 @@ mod tests {
         format!("'[{}]'::brindle_vector", elements.join(","))
     }
 
+    /// Take an index scan wherever one is possible. Reading tables as small as these
+    /// whole is cheaper, and the planner knows it; what it chooses is tested in
+    /// `super::cost`.
+    fn prefer_index() {
+        Spi::run("SET LOCAL enable_seqscan = off; SET LOCAL enable_sort = off").expect("set");
+    }
+
     /// A table of `rows` random `DIM`-dimensional vectors with a brindle index.
     /// `setseed` keeps a failing run reproducible.
     fn create_indexed_fixture(table: &str, rows: i64) {
+        prefer_index();
         Spi::run(&format!("CREATE TABLE {table} (id int, embedding real[])")).expect("create");
         Spi::run("SELECT setseed(0.42)").expect("seed");
         Spi::run(&format!(
@@ -466,6 +475,7 @@ mod tests {
     /// The same fixture in the `brindle_vector` type, indexed with the cosine
     /// operator class.
     fn create_cosine_fixture(table: &str, rows: i64) {
+        prefer_index();
         Spi::run(&format!(
             "CREATE TABLE {table} (id int, embedding brindle_vector)"
         ))
@@ -564,6 +574,7 @@ mod tests {
             ))
             .expect("insert");
         };
+        prefer_index();
         Spi::run("CREATE TABLE t_zeros (id int, embedding brindle_vector); SELECT setseed(0.42)")
             .expect("create");
         load(1, 1500);
@@ -608,6 +619,7 @@ mod tests {
     /// leaving the graph nothing to rank by.
     #[pg_test]
     fn a_cosine_index_ranks_vectors_of_extreme_length() {
+        prefer_index();
         for (table, scale) in [
             ("t_cos_1e20", "1e20"),
             ("t_cos_1e12", "1e12"),
@@ -664,12 +676,6 @@ mod tests {
                 "scale {scale}: recall {hits}/{K}\n  index: {approx:?}\n  exact: {exact:?}"
             );
         }
-    }
-
-    #[pg_test]
-    fn order_by_distance_plans_an_index_scan() {
-        create_indexed_fixture("t_plan", ROWS);
-        assert_uses_index(&approximate("t_plan"), "t_plan_idx");
     }
 
     #[pg_test]
@@ -845,6 +851,7 @@ mod tests {
     /// cosine ranks by angle alone, and data confined to one orthant would make
     /// every pair look alike, turning a cosine recall number into noise.
     fn create_recall_fixture(table: &str, column_type: &str, cast: &str, opclass: &str) {
+        prefer_index();
         Spi::run(&format!(
             "CREATE TABLE {table} (id int, embedding {column_type})"
         ))
@@ -1131,7 +1138,6 @@ mod tests {
         // Ask for far more rows than the budget holds. The scan returns what one
         // search found — no more, since producing more would mean widening, and
         // a wider search can beat a row already handed over.
-        Spi::run("SET LOCAL enable_seqscan = off").expect("set");
         Spi::run("SET LOCAL brindle.ef_search = 40").expect("set");
         let sql = format!(
             "SELECT id FROM t_drain ORDER BY embedding <-> {} LIMIT {}",
