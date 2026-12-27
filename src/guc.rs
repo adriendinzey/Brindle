@@ -4,10 +4,10 @@
 //! `postgresql.conf`. Build-time knobs are per-index instead and live in
 //! [`crate::index_am::options`].
 
-use std::ffi::CString;
+use std::ffi::{c_void, CString};
 
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
-use pgrx::pg_sys;
+use pgrx::{pg_guard, pg_sys};
 
 /// Backing storage for `brindle.ef_search`. The boot value matches
 /// [`brindle_core::hnsw::HnswParams::default`]'s `ef_construction`, so an
@@ -29,19 +29,36 @@ const MAX_EF_SEARCH: i32 = 10_000;
 
 /// Register brindle's GUCs. Call once from `_PG_init`.
 pub fn init() {
-    GucRegistry::define_int_guc(
-        c"brindle.ef_search",
-        c"Candidate pool size for brindle index scans.",
-        c"Larger values raise recall and cost. This is also the ceiling on how \
-         many rows a scan can return, so a query with a larger LIMIT, or none, \
-         reads the whole table instead of the index. Raise this to at least the \
-         LIMIT. Applies per query, and needs no rebuild.",
-        &EF_SEARCH,
-        MIN_EF_SEARCH,
-        MAX_EF_SEARCH,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
+    // SAFETY: the one hook is a `GucIntAssignHook`.
+    unsafe {
+        GucRegistry::define_int_guc_with_hooks(
+            c"brindle.ef_search",
+            c"Candidate pool size for brindle index scans.",
+            c"Larger values raise recall and cost. This is also the ceiling on how \
+             many rows a scan can return, so a query with a larger LIMIT, or none, \
+             reads the whole table instead of the index. Raise this to at least the \
+             LIMIT. Applies per query, and needs no rebuild.",
+            &EF_SEARCH,
+            MIN_EF_SEARCH,
+            MAX_EF_SEARCH,
+            GucContext::Userset,
+            GucFlags::default(),
+            None,
+            Some(replan_on_change),
+            None,
+        );
+    }
+}
+
+/// Drop the session's cached plans when `brindle.ef_search` changes. Whether an index
+/// scan can return enough rows is settled in planning, so a plan kept from a higher
+/// value would cut an answer short, and one from a lower value would go on reading the
+/// whole table. Postgres does the same for `session_replication_role`.
+#[pg_guard]
+unsafe extern "C-unwind" fn replan_on_change(value: i32, _extra: *mut c_void) {
+    if value != EF_SEARCH.get() {
+        pg_sys::ResetPlanCache();
+    }
 }
 
 /// The current session's search budget, for use by an index scan.

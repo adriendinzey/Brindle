@@ -3,6 +3,7 @@
 //! Two questions, asked while a query is planned: how much of the index the search
 //! will read, and whether it can return as many rows as the query wants.
 
+use pgrx::list::PgList;
 use pgrx::{pg_guard, pg_sys};
 
 #[cfg(any(feature = "pg15", feature = "pg16"))]
@@ -34,37 +35,72 @@ fn rows_read(ef_search: f64, matching: f64) -> f64 {
     filtered.min(200.0 * ef_search)
 }
 
-/// How many rows the scan would have to return for the query to get all it asks for,
-/// as far as the planner knows. The index conditions leave `in_index` rows; a filter
-/// on any other column drops some of those afterwards.
+/// Whether the query could get fewer rows than it asks for, because a scan returns at
+/// most `ef_search`.
 ///
 /// # Safety
 /// `root` and `path` must be the arguments of a running `amcostestimate`.
-unsafe fn rows_wanted(
+unsafe fn falls_short(
     root: *mut pg_sys::PlannerInfo,
     path: *mut pg_sys::IndexPath,
-    in_index: f64,
-) -> f64 {
-    let matching = (*path).path.rows;
-    // The two estimates of the same filter can differ by a rounding.
-    let kept = match matching / in_index {
-        share if share < 0.9 => share,
-        _ => 1.0,
+    ef_search: f64,
+) -> bool {
+    let Some(wanted) = rows_wanted(root) else {
+        return true;
     };
+    let kept = kept_outside(root, path);
+    let left = ef_search * kept;
+    // How many of its nearest rows pass a filter varies from one query to the next.
+    // Two standard deviations of headroom, which is none when nothing is dropped.
+    wanted > left - 2.0 * (left * (1.0 - kept)).sqrt()
+}
+
+/// How many rows the query takes from the scan, or `None` for all of them.
+///
+/// `None` also for a limit the planner cannot see, such as a parameter of a generic
+/// plan. Postgres then goes on planning the query for each value, where the index can
+/// win on a small one; a generic plan that used it would cut a large one short.
+///
+/// # Safety
+/// `root` must come from a running `amcostestimate`.
+unsafe fn rows_wanted(root: *mut pg_sys::PlannerInfo) -> Option<f64> {
     if (*root).limit_tuples > 0.0 {
-        return matching.min((*root).limit_tuples) / kept;
+        return Some((*root).limit_tuples);
     }
-    let limit = (*(*root).parse).limitCount;
-    let unlimited = limit.is_null()
-        || ((*limit).type_ == pg_sys::NodeTag::T_Const
-            && (*limit.cast::<pg_sys::Const>()).constisnull);
-    if unlimited {
-        matching / kept
-    } else {
-        // A limit the planner cannot see yet, such as a parameter of a generic plan.
-        // Most are small, so the index gets the benefit of the doubt.
-        0.0
+    // A subquery without a limit of its own is told of the one around it. Not when
+    // either reads more rows than it returns.
+    let query = &*(*root).parse;
+    let around = (*root).parent_root;
+    let reads_on = !query.groupClause.is_null()
+        || !query.groupingSets.is_null()
+        || !query.distinctClause.is_null()
+        || query.hasAggs
+        || query.hasWindowFuncs
+        || query.hasTargetSRFs
+        || (!around.is_null() && (*(*around).parse).hasWindowFuncs);
+    let limited = query.limitCount.is_null() && (*root).tuple_fraction >= 1.0;
+    (limited && !reads_on).then_some((*root).tuple_fraction)
+}
+
+/// The share of the scan's rows that pass the filters the index does not apply.
+///
+/// # Safety
+/// `root` and `path` must be the arguments of a running `amcostestimate`.
+unsafe fn kept_outside(root: *mut pg_sys::PlannerInfo, path: *mut pg_sys::IndexPath) -> f64 {
+    let index = (*path).indexinfo;
+    let mut outside = PgList::<pg_sys::RestrictInfo>::new();
+    for rinfo in PgList::<pg_sys::RestrictInfo>::from_pg((*index).indrestrictinfo).iter_ptr() {
+        let clause = (*rinfo).clause.cast::<pg_sys::NullTest>();
+        // True of every row a ranked scan returns.
+        let has_vector = (*clause).xpr.type_ == pg_sys::NodeTag::T_NullTest
+            && (*clause).nulltesttype == pg_sys::NullTestType::IS_NOT_NULL
+            && pg_sys::match_index_to_operand((*clause).arg.cast(), 0, index);
+        if !has_vector && !pg_sys::is_redundant_with_indexclauses(rinfo, (*path).indexclauses) {
+            outside.push(rinfo);
+        }
     }
+    let join = pg_sys::JoinType::JOIN_INNER;
+    pg_sys::clauselist_selectivity(root, outside.into_pg(), 0, join, std::ptr::null_mut())
 }
 
 // Signature fixed by the index AM ABI.
@@ -126,6 +162,11 @@ pub(super) unsafe extern "C-unwind" fn amcostestimate(
         search.indexclauses = list_clauses::without_lists((*path).indexclauses);
     }
     let ef_search = guc::ef_search() as f64;
+    // `genericcostestimate` charges for the pages these rows would fill, some 14 rows to
+    // a page at 128 dimensions, though a graph walk visits about a page for each. Left
+    // so: a walk's pages are mostly in memory, and at this price the planner's choice
+    // was the faster plan, or within about 2x of it, for tables of 1000 to a million
+    // rows, unless both took a few milliseconds.
     let mut costs = pg_sys::GenericCosts {
         numIndexTuples: rows_read(ef_search, matching.max(f64::MIN_POSITIVE)),
         // One walk however many values a list has. Left at 0, this would be read as
@@ -136,9 +177,8 @@ pub(super) unsafe extern "C-unwind" fn amcostestimate(
     pg_sys::genericcostestimate(root, &mut search, loop_count, &mut costs);
 
     let mut cost = costs.indexTotalCost;
-    // A scan returns at most `ef_search` rows. If the query wants more, any other plan
-    // is better than an answer cut short.
-    if rows_wanted(root, path, selectivity * table_rows) > ef_search {
+    // Any other plan is better than an answer cut short.
+    if falls_short(root, path, ef_search) {
         cost += DISABLED_COST;
     }
     // The search runs to completion before the first tuple comes back, so the
@@ -186,11 +226,12 @@ mod tests {
         plan.contains("Order By: (embedding <-> ")
     }
 
-    /// The nearest rows of `table`; `rest` is what follows the `ORDER BY`.
+    /// The nearest rows of `table`; `rest` is the query's `WHERE` and `LIMIT`, if any.
     fn nearest(table: &str, rest: &str) -> String {
+        let (filter, limit) = rest.split_at(rest.find("LIMIT").unwrap_or(rest.len()));
         format!(
-            "SELECT id::text FROM {table}
-             ORDER BY embedding <-> ARRAY[1,2,3,4,5,6,7,8]::real[] {rest}"
+            "SELECT id::text FROM {table} {filter}
+             ORDER BY embedding <-> ARRAY[1,2,3,4,5,6,7,8]::real[] {limit}"
         )
     }
 
@@ -215,6 +256,8 @@ mod tests {
             ("LIMIT 65", 65),
             ("LIMIT 10 OFFSET 60", 10),
             ("LIMIT 2000", 2000),
+            // However few rows it is expected to find: that is only an estimate.
+            ("WHERE bucket = 3 LIMIT 65", 30),
             ("LIMIT ALL", 3000),
             ("", 3000),
         ] {
@@ -241,30 +284,103 @@ mod tests {
     #[pg_test]
     fn a_filter_outside_the_index_is_not_cut_short() {
         create_table("t_after", 3000, 8, 1000);
-        let query = |filter: &str| {
-            nearest("t_after", "LIMIT 10").replace("ORDER", &format!("WHERE {filter} ORDER"))
-        };
-        // Of 64 rows, about one would be left.
-        for filter in ["id <= 60", "id <= 300 AND bucket < 50"] {
-            assert!(!uses_index(&query(filter)), "{filter}");
-            assert_eq!(lines(&query(filter)).len(), 10, "{filter}");
+        let query =
+            |filter: &str, limit: i32| nearest("t_after", &format!("WHERE {filter} LIMIT {limit}"));
+        // Of 64 rows these leave about 1, 6, 32 and 61.
+        for (filter, limit) in [
+            ("id <= 60", 10),
+            ("id <= 300 AND bucket < 50", 10),
+            ("id <= 1500", 32),
+            ("id <= 2850", 64),
+        ] {
+            let query = query(filter, limit);
+            assert!(!uses_index(&query), "{filter}");
+            assert_eq!(lines(&query).len(), limit as usize, "{filter}");
         }
-        for filter in ["id <= 1500", "bucket < 50"] {
-            assert!(uses_index(&query(filter)), "{filter}");
+        for (filter, limit) in [("id <= 1500", 10), ("id <= 2850", 40), ("bucket < 50", 64)] {
+            assert!(uses_index(&query(filter, limit)), "{filter}");
+        }
+    }
+
+    /// A prepared `LIMIT $1` starts out planned for each value. After five runs Postgres
+    /// may settle on one plan for all of them, which must not be one that cuts short.
+    #[pg_test]
+    fn a_prepared_limit_is_answered_in_full_every_time() {
+        create_table("t_later", 3000, 8, 1000);
+        let prepare = |name: &str| {
+            let query = nearest("t_later", "LIMIT $1");
+            Spi::run(&format!("PREPARE {name}(int) AS {query}")).expect("prepare");
+        };
+        prepare("many");
+        prepare("few");
+        for run in 1..=8 {
+            assert_eq!(lines("EXECUTE many(100)").len(), 100, "run {run}");
+            assert_eq!(lines("EXECUTE few(10)").len(), 10, "run {run}");
+        }
+        assert!(uses_index("EXECUTE few(10)"));
+        assert!(!uses_index(&nearest("t_later", "LIMIT (SELECT 100)")));
+    }
+
+    /// These read every row whatever the `LIMIT`, which the planner says in the same way
+    /// as "not known".
+    #[pg_test]
+    fn a_limit_on_something_computed_from_every_row_is_not_cut_short() {
+        create_table("t_all", 3000, 8, 1000);
+        // `q` is the nearest-first order.
+        for query in [
+            "SELECT (count(*) OVER ())::text FROM t_all ORDER BY q LIMIT 1",
+            "SELECT count(*)::text FROM (SELECT id FROM t_all ORDER BY q) s LIMIT 1",
+            "SELECT (count(*) OVER ())::text FROM (SELECT id FROM t_all ORDER BY q) s LIMIT 1",
+            "SELECT cardinality(array_agg(id ORDER BY q))::text FROM t_all LIMIT 1",
+        ] {
+            let query = query.replace("q", "embedding <-> ARRAY[1,2,3,4,5,6,7,8]::real[]");
+            assert!(!uses_index(&query), "{query}");
+            assert_eq!(lines(&query), ["3000"], "{query}");
         }
     }
 
     #[pg_test]
-    fn a_limit_not_known_yet_does_not_rule_the_index_out() {
-        create_table("t_later", 3000, 8, 1000);
+    fn a_limit_around_a_subquery_counts() {
+        create_table("t_inner", 3000, 8, 1000);
+        let around =
+            |limit: i32| format!("SELECT * FROM ({}) s LIMIT {limit}", nearest("t_inner", ""));
+        assert!(uses_index(&around(10)));
+        assert!(!uses_index(&around(100)));
+        assert_eq!(lines(&around(100)).len(), 100);
+    }
+
+    /// A ranked scan leaves out rows without a vector, so asking for that drops nothing.
+    #[pg_test]
+    fn asking_for_rows_with_a_vector_does_not_rule_the_index_out() {
+        create_table("t_full", 3000, 8, 1000);
+        Spi::run(
+            "CREATE TABLE t_gaps AS SELECT id, body, CASE id % 2 WHEN 1 THEN embedding END
+                 AS embedding FROM t_full;
+             CREATE INDEX ON t_gaps USING brindle (embedding);
+             ANALYZE t_gaps",
+        )
+        .expect("create");
+        let with = |filter: &str| nearest("t_gaps", &format!("WHERE {filter} LIMIT 64"));
+        assert!(uses_index(&with("embedding IS NOT NULL")));
+        assert_eq!(lines(&with("embedding IS NOT NULL")).len(), 64);
+        assert!(!uses_index(&with("body IS NOT NULL AND id % 2 = 1")));
+    }
+
+    /// The choice depends on the setting, so a plan made under another value is dropped.
+    #[pg_test]
+    fn changing_ef_search_replans_a_prepared_query() {
+        create_table("t_again", 3000, 8, 1000);
+        let query = nearest("t_again", "LIMIT 65");
+        // Without this, reading so small a table whole wins at 100 as well.
         Spi::run(&format!(
-            "SET LOCAL plan_cache_mode = force_generic_plan;
-             PREPARE later(int) AS {}",
-            nearest("t_later", "LIMIT $1")
+            "SET LOCAL seq_page_cost = 10; PREPARE again AS {query}"
         ))
         .expect("prepare");
-        assert!(uses_index("EXECUTE later(10)"));
-        assert!(uses_index(&nearest("t_later", "LIMIT (SELECT 10)")));
+        for (ef_search, index) in [(64, false), (100, true), (64, false)] {
+            set_ef_search(ef_search);
+            assert_eq!(uses_index("EXECUTE again"), index, "ef_search {ef_search}");
+            assert_eq!(lines("EXECUTE again").len(), 65, "ef_search {ef_search}");
+        }
     }
 
     /// Vectors this long are stored outside the table's own pages, and the planner

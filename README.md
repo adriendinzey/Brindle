@@ -239,10 +239,11 @@ and it builds in 252 s against 221 s:
   cosine — those cannot be ranked, so they are stored beside the graph rather than
   in it. A *ranked* scan omits them.
 - A ranked scan returns at most `brindle.ef_search` rows, 64 by default. A query that
-  needs more is answered in full by reading the whole table, which is slow on a large
-  one. That is a `LIMIT` above the setting, no `LIMIT`, or a `WHERE` on a column outside
-  the index that drops most of the 64. `SET brindle.ef_search` higher, or put the column
-  in the index, and it uses the index.
+  needs more is answered by reading the whole table, which is complete but slow on a
+  large one. That is a `LIMIT` above the setting, no `LIMIT`, or a `WHERE` on a column
+  outside the index expected to drop most of the 64. `SET brindle.ef_search` higher, or
+  put the column in the index, and it uses the index. A join that drops rows is not
+  allowed for: raise `ef_search` there yourself.
 - Hybrid vector + full-text ranking with `brindle_hybrid()`.
 - The index lives in Postgres pages and is read through the shared buffer
   cache, as pgvector's is. Every page change is WAL-logged, so the index
