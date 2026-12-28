@@ -1810,12 +1810,22 @@ fn descend<S: GraphStore>(
             keep_nearest(&mut live, start.cand);
         }
     }
+    // How far past the live nodes it has a walk goes while they are too few, so that one
+    // row in a layer of deleted ones does not send every search through all of them.
+    let mut spare = DESCENT_KEPT;
     while let Some(Reverse(next)) = frontier.pop() {
-        // A live node with no distance is farther than any that has one, and nearer than
-        // none: what is behind it still gets a look.
-        let enough = live.get(DESCENT_EXPLORED - 1);
-        if enough.is_some_and(|c| is_nearer(c.dist, next.dist)) {
-            break;
+        // Of nodes at one distance the lower id is the nearer, so that a crowd of identical
+        // rows counts too. Not when there is no distance: one of those may yet lead to a
+        // row that has one.
+        match live.get(DESCENT_EXPLORED - 1) {
+            Some(c) if !c.dist.is_nan() && *c < next => break,
+            None if live.first().is_some_and(|c| *c < next) => {
+                if spare == 0 {
+                    break;
+                }
+                spare -= 1;
+            }
+            _ => {}
         }
         tr.cost.expansions += 1;
         store.neighbors(next.id, layer, neighbors)?;
@@ -4760,6 +4770,35 @@ mod tests {
             descend(&h, &query, &mut starts, 1, &mut tr, &mut Vec::new()).unwrap();
             let ids: Vec<NodeRef> = starts.iter().map(|s| s.cand.id).collect();
             assert_eq!(ids, [40], "{metric:?}");
+        }
+    }
+
+    /// Neither a crowd of identical rows nor one of deleted rows is explored in full.
+    #[test]
+    fn the_way_down_stays_short_in_a_crowd() {
+        let past_the_live_one = 1 + DESCENT_KEPT;
+        for (what, deleted, a_layer) in [
+            ("identical", false, DESCENT_EXPLORED),
+            ("deleted", true, past_the_live_one),
+        ] {
+            let mut h = Hnsw::new(HnswParams {
+                metric: Metric::L2,
+                ..HnswParams::default()
+            });
+            // Each row is linked to the next eight, and the first one is always live.
+            for node in 0..1000u32 {
+                let x = if deleted { node as f32 } else { 1.0 };
+                GraphStoreMut::add_node(&mut h, 1, &[x], &[], ()).unwrap();
+                let next: Vec<u32> = (node + 1..(node + 9).min(1000)).collect();
+                h.set_neighbors(node as usize, 1, &next);
+                h.deleted[node as usize] = deleted && node > 0;
+            }
+            let mut tr = Traversal::unfiltered();
+            let mut starts = vec![Start::scored(&h, &[0.0], 0, &mut tr).unwrap()];
+            for _ in 0..2 {
+                descend(&h, &[0.0], &mut starts, 1, &mut tr, &mut Vec::new()).unwrap();
+            }
+            assert_eq!(tr.cost.expansions, 2 * a_layer, "{what}");
         }
     }
 
