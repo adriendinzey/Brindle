@@ -387,45 +387,53 @@ mod tests {
         }
     }
 
-    /// Rows in tight clusters far apart, which is where a search ends in the wrong one.
-    /// Placed by a search alone, some rows are linked to no other of their cluster.
+    /// On rows in tight clusters far apart, a search that keeps one node on the way down
+    /// sometimes ends in the wrong cluster. It then finds nothing near its query, and a
+    /// row placed by it is linked to no other of its cluster.
     #[test]
-    fn a_batch_strands_fewer_rows_than_single_inserts() {
+    fn searches_and_rows_end_up_in_their_own_cluster() {
         const CLUSTERS: usize = 16;
         let mut rng = 0x5EED;
         let mut unit = || (xorshift64(&mut rng) >> 40) as f32 / (1 << 24) as f32 - 0.5;
         let centers: Vec<Vec<f32>> = (0..CLUSTERS)
             .map(|_| (0..64).map(|_| unit()).collect())
             .collect();
-        let rows: Vec<Vec<f32>> = (0..8000)
-            .map(|i| {
-                centers[i % CLUSTERS]
-                    .iter()
-                    .map(|c| c + unit() * 0.25)
-                    .collect()
-            })
-            .collect();
-        let stranded = |graph: &Hnsw| {
-            let alone = |id: usize| {
-                let near = graph.neighbors(id, 0).iter();
-                near.filter(|&&n| n as usize % CLUSTERS == id % CLUSTERS)
-                    .count()
-                    == 0
-            };
-            (0..rows.len()).filter(|&id| alone(id)).count()
+        let mut near = |i: usize| -> Vec<f32> {
+            let center = &centers[i % CLUSTERS];
+            center.iter().map(|c| c + unit() * 0.25).collect()
         };
+        let rows: Vec<Vec<f32>> = (0..8000).map(&mut near).collect();
+        let queries: Vec<Vec<f32>> = (0..1000).map(&mut near).collect();
         // Short lists, so that so few rows are enough for it to happen.
         let params = HnswParams {
             m: 4,
             ef_construction: 16,
             ..params(Metric::L2)
         };
-        let single = stranded(&one_by_one(params, &rows));
-        let batched = stranded(&build(params, 4, (), &rows));
-        assert!(
-            batched * 2 < single,
-            "{batched} in batches, {single} one by one"
-        );
+        for (name, graph) in [
+            ("one by one", one_by_one(params, &rows)),
+            ("in batches", build(params, 4, (), &rows)),
+        ] {
+            let elsewhere = |i: usize, found: usize| found % CLUSTERS != i % CLUSTERS;
+            let stranded = (0..rows.len())
+                .filter(|&id| {
+                    let mut list = graph.neighbors(id, 0).iter();
+                    list.all(|&n| elsewhere(id, n as usize))
+                })
+                .count();
+            let lost = (0..queries.len())
+                .filter(|&i| {
+                    let found = graph.search(&queries[i], 1, 64).expect("search");
+                    elsewhere(i, found[0].1)
+                })
+                .count();
+            // With one node kept: 19 rows one by one and 5 in batches, and 2 queries.
+            assert!(
+                stranded <= 4,
+                "{name}: {stranded} rows are in the wrong place"
+            );
+            assert_eq!(lost, 0, "{name}: queries that found another cluster");
+        }
     }
 
     #[test]

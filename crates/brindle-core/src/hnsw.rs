@@ -1627,6 +1627,40 @@ fn bridge_out<S: GraphStore>(
     Ok(queued)
 }
 
+/// A node a layer's search starts from. It comes with its distance, because the layer
+/// above has already met it and reading it again would cost as much as a new one.
+#[derive(Clone, Copy)]
+struct Start {
+    cand: Cand,
+    /// Its tombstone, if known: see [`GraphStore::distance_and_tombstone`].
+    deleted: Option<bool>,
+}
+
+impl Start {
+    /// The graph's entry point, the one start that no layer above has met.
+    fn entry<S: GraphStore>(
+        store: &S,
+        query: &[f32],
+        node: NodeRef,
+        tr: &mut Traversal,
+    ) -> Result<Self, S::Error> {
+        let (dist, deleted) = store.distance_and_tombstone(query, node)?;
+        tr.cost.distances += 1;
+        Ok(Self {
+            cand: Cand { dist, id: node },
+            deleted,
+        })
+    }
+
+    /// A node another layer's search returned, so one that is not deleted.
+    fn found(&cand: &Cand) -> Self {
+        Self {
+            cand,
+            deleted: Some(false),
+        }
+    }
+}
+
 /// Greedy beam search within one layer (HNSW SEARCH-LAYER). Returns up to `ef`
 /// nearest candidates to `query`, ascending by distance. With a predicate, only
 /// matching nodes are returned and the `ef` budget is spent on those alone;
@@ -1636,7 +1670,7 @@ fn bridge_out<S: GraphStore>(
 fn search_layer<S: GraphStore>(
     store: &S,
     query: &[f32],
-    entry_points: &[NodeRef],
+    starts: &[Start],
     ef: usize,
     layer: usize,
     predicate: Option<&Predicate>,
@@ -1647,15 +1681,13 @@ fn search_layer<S: GraphStore>(
     let filtered = predicate_is_filtered(predicate);
     let mut beam = Beam::new(ef, tr);
 
-    for &ep in entry_points {
-        if beam.visited.insert(ep) {
-            let (d, deleted) = store.distance_and_tombstone(query, ep)?;
-            beam.tr.cost.distances += 1;
+    for &Start { cand, deleted } in starts {
+        if beam.visited.insert(cand.id) {
             // A seed routes even when tombstoned or non-matching: it may be the
             // only way into the region that does match.
             let admissible =
-                store_admissible(store, ep, deleted, predicate, &mut scratch.verdicts)?;
-            beam.push(Cand { dist: d, id: ep }, admissible);
+                store_admissible(store, cand.id, deleted, predicate, &mut scratch.verdicts)?;
+            beam.push(cand, admissible);
         }
     }
 
@@ -1730,6 +1762,42 @@ fn search_layer<S: GraphStore>(
     let mut out = beam.results.into_vec();
     out.sort_unstable();
     Ok(out)
+}
+
+/// Nodes a walk down the upper layers keeps on each of them, whether it is a search's, an
+/// insert's or a build's.
+///
+/// HNSW as published keeps one, the nearest. On rows in separate clusters that one is
+/// sometimes at the edge of the wrong cluster, and the layers below seldom lead from one
+/// cluster to another: such a search finds nothing near its query, and a row placed by it
+/// is linked to nothing near the row. The next few nodes are usually in other clusters.
+///
+/// Four end nearly all of these failures, for about 4% more distances at the default
+/// `ef_search` on SIFT vectors. Fewer are not enough, because placing rows better also
+/// takes away links between clusters that a narrow search depends on. Keeping fewer on the
+/// last layer is cheaper, but with many small clusters that is where searches go wrong.
+const DESCENT_WIDTH: usize = 4;
+
+/// Walk layer `layer` of the descent towards `query` from `starts`, and leave there the
+/// `width` nearest nodes, to start the next layer from. Nearest first.
+#[allow(clippy::too_many_arguments)]
+fn descend<S: GraphStore>(
+    store: &S,
+    query: &[f32],
+    starts: &mut Vec<Start>,
+    width: usize,
+    layer: usize,
+    tr: &mut Traversal,
+    scratch: &mut Scratch,
+    m: usize,
+) -> Result<(), S::Error> {
+    let near = search_layer(store, query, starts, width, layer, None, tr, scratch, m)?;
+    // A layer whose nodes are all deleted has none to give. The way in still leads on.
+    if !near.is_empty() {
+        starts.clear();
+        starts.extend(near.iter().map(Start::found));
+    }
+    Ok(())
 }
 
 /// Malkov's neighbor-selection heuristic (Alg. 4): prefer candidates closer to
@@ -1834,29 +1902,37 @@ fn choose_neighbors<S: GraphStore>(
     // Build never filters, so no allowance is ever drawn on; the counters ride
     // along because one layer search serves both paths.
     let mut build = Traversal::unfiltered();
-    let mut ep_ids: Vec<NodeRef> = entry.iter().map(|&(node, _)| node).collect();
+    let entry = match entry {
+        Some((node, level)) => Some((Start::entry(store, vector, node, &mut build)?, level)),
+        None => None,
+    };
+    let mut starts: Vec<Start> = entry.iter().map(|&(start, _)| start).collect();
 
-    // Greedy descent from the top down to just above the new node's level.
+    // From the top down to just above the new node's level.
     if let Some((_, entry_level)) = entry {
         for lc in ((level + 1)..=entry_level).rev() {
-            let w = search_layer(
-                store, vector, &ep_ids, 1, lc, None, &mut build, scratch, params.m,
+            descend(
+                store,
+                vector,
+                &mut starts,
+                DESCENT_WIDTH,
+                lc,
+                &mut build,
+                scratch,
+                params.m,
             )?;
-            if let Some(nearest) = w.first() {
-                ep_ids = vec![nearest.id];
-            }
         }
     }
 
-    let start = level.min(top);
-    let mut chosen = Vec::with_capacity(start + 1);
-    for lc in (0..=start).rev() {
+    let highest = level.min(top);
+    let mut chosen = Vec::with_capacity(highest + 1);
+    for lc in (0..=highest).rev() {
         let mut found = Vec::new();
-        if let Some((node, _)) = entry.filter(|&(_, entry_level)| lc <= entry_level) {
+        if let Some((start, _)) = entry.filter(|&(_, entry_level)| lc <= entry_level) {
             found = search_layer(
                 store,
                 vector,
-                &ep_ids,
+                &starts,
                 params.ef_construction,
                 lc,
                 None,
@@ -1864,9 +1940,10 @@ fn choose_neighbors<S: GraphStore>(
                 scratch,
                 params.m,
             )?;
-            ep_ids = found.iter().map(|c| c.id).collect();
-            if ep_ids.is_empty() {
-                ep_ids = vec![node];
+            starts.clear();
+            starts.extend(found.iter().map(Start::found));
+            if starts.is_empty() {
+                starts.push(start);
             }
         }
         if !peers.is_empty() {
@@ -1922,25 +1999,32 @@ pub fn search_generic<S: GraphStore>(
     if filtered {
         scratch.reserve_for_filtered(ef, m);
     }
-    let mut ep_ids = vec![entry];
-    let mut seeds: Vec<NodeRef> = Vec::new();
-    let mut probe: Vec<NodeRef> = Vec::new();
+    let mut starts = vec![Start::entry(store, query, entry, &mut tr)?];
+    let mut seeds: Vec<Start> = Vec::new();
+    let mut probe: Vec<Start> = Vec::new();
 
+    // A search that keeps fewer than that at the end asked to be cheap, not thorough.
+    let width = DESCENT_WIDTH.min(ef);
     for lc in (1..=entry_level).rev() {
-        // Navigation is the same greedy, unfiltered walk with or without a
-        // predicate: the answer to "which node is nearest" does not depend on the
-        // filter.
-        let w = search_layer(store, query, &ep_ids, 1, lc, None, &mut tr, &mut scratch, m)?;
-        if let Some(nearest) = w.first() {
-            ep_ids.clear();
-            ep_ids.push(nearest.id);
-        }
+        // Navigation is the same unfiltered walk with or without a predicate: the
+        // answer to "which nodes are nearest" does not depend on the filter.
+        descend(
+            store,
+            query,
+            &mut starts,
+            width,
+            lc,
+            &mut tr,
+            &mut scratch,
+            m,
+        )?;
         if filtered {
             // ...but *where to start looking* does: each upper layer is probed for
             // a node that matches, so layer 0 starts inside the matching region
             // rather than tens of hops from it. See `docs/FILTERING.md` § 2.
+            // The nearest node is way in enough: its neighbors are the other near ones.
             probe.clear();
-            probe.extend_from_slice(&ep_ids);
+            probe.extend(starts.first());
             probe.extend_from_slice(&seeds);
             let found = search_layer(
                 store,
@@ -1954,10 +2038,10 @@ pub fn search_generic<S: GraphStore>(
                 m,
             )?;
             seeds.clear();
-            seeds.extend(found.iter().map(|c| c.id));
+            seeds.extend(found.iter().map(Start::found));
         }
     }
-    ep_ids.extend_from_slice(&seeds);
+    starts.extend_from_slice(&seeds);
     if filtered {
         tr.refill_detours(ef);
     }
@@ -1965,7 +2049,7 @@ pub fn search_generic<S: GraphStore>(
     let mut w = search_layer(
         store,
         query,
-        &ep_ids,
+        &starts,
         ef,
         0,
         predicate,
@@ -4465,8 +4549,8 @@ mod tests {
 
     // ---- what the filtered path reads from storage ------------------------
 
-    /// Counts what a search asks its store for: attribute rows per node,
-    /// neighbor lists per node and layer, and tombstones on their own. The
+    /// Counts what a search asks its store for: distances and attribute rows per
+    /// node, neighbor lists per node and layer, and tombstones on their own. The
     /// in-memory graph makes a repeat cheap enough that nothing else would notice
     /// one; a paged store pays a buffer pin and lock for each.
     struct ReadCountingStore<'a> {
@@ -4475,6 +4559,7 @@ mod tests {
         together: bool,
         tombstones: std::cell::Cell<usize>,
         rows: std::cell::RefCell<HashMap<NodeRef, usize>>,
+        scored: std::cell::RefCell<HashMap<NodeRef, usize>>,
         lists: std::cell::RefCell<HashMap<(NodeRef, usize), usize>>,
     }
 
@@ -4485,6 +4570,7 @@ mod tests {
                 together: false,
                 tombstones: std::cell::Cell::new(0),
                 rows: std::cell::RefCell::new(HashMap::new()),
+                scored: std::cell::RefCell::new(HashMap::new()),
                 lists: std::cell::RefCell::new(HashMap::new()),
             }
         }
@@ -4523,6 +4609,7 @@ mod tests {
             GraphStore::neighbors(self.inner, node, layer, out)
         }
         fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, HnswError> {
+            *self.scored.borrow_mut().entry(node).or_default() += 1;
             GraphStore::distance(self.inner, query, node)
         }
         fn distance_and_tombstone(
@@ -4539,6 +4626,20 @@ mod tests {
         fn attrs(&self, node: NodeRef, out: &mut Vec<AttrValue>) -> Result<(), HnswError> {
             *self.rows.borrow_mut().entry(node).or_default() += 1;
             GraphStore::attrs(self.inner, node, out)
+        }
+    }
+
+    /// A search for the entry point itself starts every layer from it.
+    #[test]
+    fn a_node_a_layer_starts_from_is_not_scored_again() {
+        let (h, _) = build_labeled(3000, 16, 1.0);
+        let (entry, top) = GraphStore::entry(&h).unwrap();
+        assert!(top >= 2, "too few layers to tell");
+        for pred in [Predicate::All, selectivity(50)] {
+            let store = ReadCountingStore::new(&h);
+            let query = h.vector(entry as usize).to_vec();
+            search_generic(&store, &query, 10, 64, Some(&pred)).unwrap();
+            assert_eq!(store.scored.borrow()[&entry], 1, "{pred:?}");
         }
     }
 
