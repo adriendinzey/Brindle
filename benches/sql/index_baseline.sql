@@ -207,6 +207,7 @@ DECLARE
     started   timestamptz;
     found     int[];
     warm      int;
+    took      double precision;
 BEGIN
     -- The control asks for more rows than ef_search = 1 can return, which the planner
     -- would answer from the table.
@@ -231,14 +232,19 @@ BEGIN
         FOREACH ef IN ARRAY efs LOOP
             PERFORM set_config('brindle.ef_search', ef::text, false);
 
-            started := clock_timestamp();
-            SELECT array_agg(id) INTO found
-            FROM (SELECT id FROM bench_vectors
-                  ORDER BY embedding <-> q.embedding
-                  LIMIT k) s;
-            INSERT INTO bench_timings
-            VALUES ('query', ef, extract(epoch FROM clock_timestamp() - started) * 1000,
-                    q.id);
+            -- Changing brindle.ef_search makes Postgres plan the session's statements
+            -- again, each at its next use. Nobody who sets it once pays for that with
+            -- every query, so the first turn takes it. It asks for no rows, which is
+            -- planned but not searched, and so leaves the caches as they were.
+            FOR turn IN 1..2 LOOP
+                started := clock_timestamp();
+                SELECT array_agg(id) INTO found
+                FROM (SELECT id FROM bench_vectors
+                      ORDER BY embedding <-> q.embedding
+                      LIMIT CASE turn WHEN 1 THEN 0 ELSE k END) s;
+                took := extract(epoch FROM clock_timestamp() - started) * 1000;
+            END LOOP;
+            INSERT INTO bench_timings VALUES ('query', ef, took, q.id);
 
             -- Recall only where the budget can serve k rows. Below that the scan
             -- returns fewer than k, so any "recall" measures the ceiling.
