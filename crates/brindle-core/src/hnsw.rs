@@ -1637,8 +1637,8 @@ struct Start {
 }
 
 impl Start {
-    /// The graph's entry point, the one start that no layer above has met.
-    fn entry<S: GraphStore>(
+    /// A node that no search has met yet, such as the graph's entry point.
+    fn scored<S: GraphStore>(
         store: &S,
         query: &[f32],
         node: NodeRef,
@@ -1764,40 +1764,62 @@ fn search_layer<S: GraphStore>(
     Ok(out)
 }
 
-/// Nodes a walk down the upper layers keeps on each of them, whether it is a search's, an
-/// insert's or a build's.
+/// Nodes explored on each upper layer on the way down: the nearest met.
 ///
-/// HNSW as published keeps one, the nearest. On rows in separate clusters that one is
-/// sometimes at the edge of the wrong cluster, and the layers below seldom lead from one
-/// cluster to another: such a search finds nothing near its query, and a row placed by it
-/// is linked to nothing near the row. The next few nodes are usually in other clusters.
+/// HNSW as published explores one. On rows in separate clusters that one is sometimes at
+/// the edge of the wrong cluster, and the layers below seldom lead from one cluster to
+/// another, so a search finds nothing near its query and a new row is linked to nothing
+/// near itself. The second nearest is usually in another cluster.
 ///
-/// Four end nearly all of these failures, for about 4% more distances at the default
-/// `ef_search` on SIFT vectors. Fewer are not enough, because placing rows better also
-/// takes away links between clusters that a narrow search depends on. Keeping fewer on the
-/// last layer is cheaper, but with many small clusters that is where searches go wrong.
-const DESCENT_WIDTH: usize = 4;
+/// Exploring is what costs: it scores a node's whole list. More than two finds a little
+/// more and slows every search. A row must not be placed more thoroughly than searches
+/// look, either: the few rows in the wrong cluster are what leads searches out of it.
+const DESCENT_EXPLORED: usize = 2;
 
-/// Walk layer `layer` of the descent towards `query` from `starts`, and leave there the
-/// `width` nearest nodes, to start the next layer from. Nearest first.
-#[allow(clippy::too_many_arguments)]
+/// Nodes handed from one layer to the next. They are scored already, so they cost nothing
+/// more, and they save the next layer looking for them.
+const DESCENT_KEPT: usize = 16;
+
+/// Walk towards `query` on an upper layer until the [`DESCENT_EXPLORED`] nearest nodes met
+/// have been explored, and leave the [`DESCENT_KEPT`] nearest in `starts`, nearest first.
+///
+/// Deleted nodes count like any other: they lead on, and nothing met here is an answer yet.
 fn descend<S: GraphStore>(
     store: &S,
     query: &[f32],
     starts: &mut Vec<Start>,
-    width: usize,
     layer: usize,
     tr: &mut Traversal,
-    scratch: &mut Scratch,
-    m: usize,
+    neighbors: &mut Vec<NodeRef>,
 ) -> Result<(), S::Error> {
-    let near = search_layer(store, query, starts, width, layer, None, tr, scratch, m)?;
-    // A layer whose nodes are all deleted has none to give. The way in still leads on.
-    if !near.is_empty() {
-        starts.clear();
-        starts.extend(near.iter().map(Start::found));
+    let mut met: HashSet<NodeRef> = starts.iter().map(|s| s.cand.id).collect();
+    let mut explored: Vec<NodeRef> = Vec::new();
+    loop {
+        // While no node met has a distance, any of them may lead to one that does.
+        let astray = starts.first().is_some_and(|s| s.cand.dist.is_nan());
+        let reach = if astray {
+            starts.len()
+        } else {
+            DESCENT_EXPLORED
+        };
+        let mut nearest = starts.iter().take(reach).map(|s| s.cand.id);
+        let Some(node) = nearest.find(|id| !explored.contains(id)) else {
+            return Ok(());
+        };
+        explored.push(node);
+        tr.cost.expansions += 1;
+        store.neighbors(node, layer, neighbors)?;
+        for &n in neighbors.iter() {
+            if met.insert(n) {
+                let start = Start::scored(store, query, n, tr)?;
+                let at = starts.partition_point(|s| s.cand < start.cand);
+                if at < DESCENT_KEPT {
+                    starts.truncate(DESCENT_KEPT - 1);
+                    starts.insert(at, start);
+                }
+            }
+        }
     }
-    Ok(())
 }
 
 /// Malkov's neighbor-selection heuristic (Alg. 4): prefer candidates closer to
@@ -1903,7 +1925,7 @@ fn choose_neighbors<S: GraphStore>(
     // along because one layer search serves both paths.
     let mut build = Traversal::unfiltered();
     let entry = match entry {
-        Some((node, level)) => Some((Start::entry(store, vector, node, &mut build)?, level)),
+        Some((node, level)) => Some((Start::scored(store, vector, node, &mut build)?, level)),
         None => None,
     };
     let mut starts: Vec<Start> = entry.iter().map(|&(start, _)| start).collect();
@@ -1915,11 +1937,9 @@ fn choose_neighbors<S: GraphStore>(
                 store,
                 vector,
                 &mut starts,
-                DESCENT_WIDTH,
                 lc,
                 &mut build,
-                scratch,
-                params.m,
+                &mut scratch.neighbors,
             )?;
         }
     }
@@ -1999,12 +2019,10 @@ pub fn search_generic<S: GraphStore>(
     if filtered {
         scratch.reserve_for_filtered(ef, m);
     }
-    let mut starts = vec![Start::entry(store, query, entry, &mut tr)?];
+    let mut starts = vec![Start::scored(store, query, entry, &mut tr)?];
     let mut seeds: Vec<Start> = Vec::new();
     let mut probe: Vec<Start> = Vec::new();
 
-    // A search that keeps fewer than that at the end asked to be cheap, not thorough.
-    let width = DESCENT_WIDTH.min(ef);
     for lc in (1..=entry_level).rev() {
         // Navigation is the same unfiltered walk with or without a predicate: the
         // answer to "which nodes are nearest" does not depend on the filter.
@@ -2012,11 +2030,9 @@ pub fn search_generic<S: GraphStore>(
             store,
             query,
             &mut starts,
-            width,
             lc,
             &mut tr,
-            &mut scratch,
-            m,
+            &mut scratch.neighbors,
         )?;
         if filtered {
             // ...but *where to start looking* does: each upper layer is probed for
@@ -4001,7 +4017,7 @@ mod tests {
     /// unfiltered results to what they were *before* filtering was added. A
     /// deliberate change to unfiltered search must update the constant and say
     /// so in the commit message.
-    const SEARCH_REFERENCE_FINGERPRINT: u64 = 0x4746_07C6_BEFA_E8F9;
+    const SEARCH_REFERENCE_FINGERPRINT: u64 = 0x3DC7_5E66_D7FF_94C9;
 
     #[test]
     fn unfiltered_search_reproduces_pre_filter_results() {
@@ -4641,6 +4657,29 @@ mod tests {
             search_generic(&store, &query, 10, 64, Some(&pred)).unwrap();
             assert_eq!(store.scored.borrow()[&entry], 1, "{pred:?}");
         }
+    }
+
+    /// The nearest node next to the entry point is a dead end; the one after it is not.
+    #[test]
+    fn the_way_down_does_not_end_at_the_nearest_dead_end() {
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::L2,
+            ..HnswParams::default()
+        });
+        for x in [5.0, 3.0, 4.0, 0.1, 1.0, 2.0] {
+            GraphStoreMut::add_node(&mut h, 1, &[x], &[], ()).unwrap();
+        }
+        let lists: [&[u32]; 6] = [&[1, 2], &[0], &[0, 3], &[2, 4, 5], &[3], &[3]];
+        for (node, list) in lists.iter().enumerate() {
+            h.set_neighbors(node, 1, list);
+        }
+        let mut tr = Traversal::unfiltered();
+        let mut starts = vec![Start::scored(&h, &[0.0], 0, &mut tr).unwrap()];
+        descend(&h, &[0.0], &mut starts, 1, &mut tr, &mut Vec::new()).unwrap();
+        let ids: Vec<NodeRef> = starts.iter().map(|s| s.cand.id).collect();
+        assert_eq!(ids, [3, 4, 5, 1, 2, 0], "every node met, nearest first");
+        assert_eq!(tr.cost.distances, 6, "each scored once");
+        assert_eq!(tr.cost.expansions, 5, "all but node 5, the third nearest");
     }
 
     #[test]
