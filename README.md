@@ -164,26 +164,27 @@ same rows and same ground truth on every side:
 
 | rows matching the filter | Brindle | pgvector iterative | pgvector post-filter | exact scan |
 |---|---|---|---|---|
-| 50% | **0.943** / 1.13 ms | 0.847 / 0.75 ms | 0.690 / 0.88 ms | 1.000 / 27.0 ms |
-| 10% | **0.777** / 3.78 ms | 0.667 / 4.99 ms | 0.167 / 0.93 ms | 1.000 / 16.6 ms |
-| 5% | **0.693** / 4.18 ms | 0.640 / 5.38 ms | 0.113 / 0.95 ms | 1.000 / 15.3 ms |
-| 1% | **0.980** / 5.97 ms | 0.087 / 53.1 ms | 0.030 / 0.95 ms | 1.000 / 13.8 ms |
+| 50% | **0.933** / 1.07 ms | 0.803 / 0.55 ms | 0.657 / 0.77 ms | 1.000 / 27.2 ms |
+| 10% | **0.807** / 3.81 ms | 0.643 / 4.84 ms | 0.170 / 0.82 ms | 1.000 / 16.7 ms |
+| 5% | **0.710** / 4.19 ms | 0.633 / 5.22 ms | 0.113 / 0.82 ms | 1.000 / 15.2 ms |
+| 1% | **0.980** / 5.75 ms | 0.087 / 49.6 ms | 0.030 / 0.84 ms | 1.000 / 14.0 ms |
 
 *recall@10 / median latency.* **Recall is the result.** Under a correlated
 filter Brindle finds more of the true neighbours than either pgvector strategy
 at every selectivity: at 1%, eleven times as many as iterative scan, in about a
 ninth of the time. From 10% down, at this default beam, it is also faster than
 both iterative scan and the exact scan. Even given its best scan budget, pgvector's
-iterative scan stays below Brindle's recall at about 29 times its latency.
+iterative scan stays below Brindle's recall at about 26 times its latency.
 
 **Where it does not win.** With an *uncorrelated* filter, where matching rows are
 sprinkled through every neighbourhood, pgvector's iterative scan is faster in every
-measured cell: by 2% to 44% at the default beam, and by up to four times at a wide
-one.
-Recall there depends on which pgvector build you draw, because its build is
-randomised and Brindle's is not. With matches everywhere there is nothing for
-predicate-aware traversal to be clever about. With a wide beam (`ef_search` 256)
-and a correlated 1% filter, an exact scan is faster than Brindle. And under a
+measured cell: by about 20% to 40% at the default beam, and by up to five times at a
+wide one. Brindle's recall there is mostly level or better, though behind at 1% and the
+default beam. How the two compare depends on which pgvector build you draw, because its
+build is randomised and Brindle's is not. With matches everywhere there is nothing for
+predicate-aware traversal to be clever about.
+With a wide beam (`ef_search` 256)
+and a 1% filter of either kind, an exact scan is faster than Brindle. And under a
 tight correlated filter post-filtering is the cheapest arm of all, while answering
 a different, wrong question: 0.030<!--local,1,64,pgv_post,recall--> recall at 1%.
 
@@ -200,14 +201,14 @@ and the caveats):
 
 | `ef_search` = 64 | Brindle | pgvector |
 |---|---|---|
-| query latency p50 | 0.47 ms | **0.40 ms** |
-| recall@10 | **0.993** | 0.956 – 0.980 across 8 builds |
+| query latency p50 | 0.50 ms | **0.39 ms** |
+| recall@10 | **0.993** | 0.953 – 0.983 across 14 builds |
 | index size | **73 MB** | 79 MB |
-| build, default settings | 13.2 s | **11.6 s** |
-| build, one process each | 33.7 s | **24.6 s** |
+| build, default settings | 12.8 s | **10.5 s** |
+| build, one process each | 34.6 s | **22.2 s** |
 
-At the same `ef_search` Brindle is about a sixth slower per query, and it builds 14%
-slower. Its recall is higher on these rows: pgvector's randomised build lands
+At the same `ef_search` Brindle takes about a quarter longer per query, and a fifth longer
+to build. Its recall is higher on these rows: pgvector's randomised build lands
 anywhere in that range, while Brindle's seeded one gives 0.993 every time.
 
 The figures published with 0.1.0 were measured on a Postgres with assertions
@@ -216,8 +217,8 @@ compiled in, which hid part of that gap;
 
 That recall advantage does not carry over to public data. On
 [SIFT1M](http://corpus-texmex.irisa.fr), a million real image descriptors, recall is
-within half a point of pgvector's at every setting, Brindle takes 9–11% longer per query,
-and it builds in 252 s against 201 s:
+within half a point of pgvector's at every setting, Brindle takes 9–15% longer per query,
+and it builds in 255 s against 207 s:
 
 ![recall against queries per second on SIFT1M](docs/assets/sift1m.svg)
 
@@ -265,8 +266,8 @@ and it builds in 252 s against 201 s:
   (`crates/brindle-core/src/quantize.rs`), but the index still stores vectors at
   full `float4` width.
 - Recall is a property of the dataset as much as the index: on a *uniform*
-  128-dimensional fixture, recall@10 is 0.369 at `ef_search = 64` — and pgvector
-  scores 0.347 on the same data, because distances concentrate and a greedy
+  128-dimensional fixture, recall@10 is 0.361 at `ef_search = 64` — and pgvector
+  scores 0.354 on the same data, because distances concentrate and a greedy
   graph walk has no gradient to follow. `docs/BENCHMARKS.md` measures this
   directly rather than quietly picking a friendlier fixture.
 

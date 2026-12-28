@@ -179,6 +179,9 @@ END $$;
 DO $$
 DECLARE q brindle_vector; line text; uses_index bool := false;
 BEGIN
+    -- As when timing, below. A small table is cheaper to read whole.
+    SET LOCAL enable_seqscan = off;
+    SET LOCAL enable_sort = off;
     SELECT embedding INTO q FROM bench_queries ORDER BY id LIMIT 1;
     PERFORM set_config('brindle.ef_search', '64', false);
     -- EXPLAIN the exact shape the timing loop runs, aggregate and all. A bare
