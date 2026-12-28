@@ -8,6 +8,19 @@ versions may break).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+Searches that find the right cluster, on the indexes you already have, and an index that
+no longer depends on how it was built.
+
+**Upgrading:** install the new package, then run `ALTER EXTENSION brindle UPDATE;` in
+each database that uses it and reconnect. Existing indexes keep working and nothing in
+this release needs a `REINDEX`. **If you tuned `brindle.ef_search` for filtered queries,
+time them again:** they find more, and some take longer. Coming from 0.3.0 or earlier, also
+look for queries with a `LIMIT` above `brindle.ef_search`, as described under
+[0.4.0](#040---2026-12-26). Coming from 0.1.0 or 0.2.0 with a cosine index, do the check for
+zero vectors under [0.2.1](#021---2026-12-25).
+
 ### Changed
 
 - **Fewer searches miss everything.** On rows in separate clusters, a search sometimes
