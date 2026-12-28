@@ -1652,6 +1652,13 @@ impl Start {
         })
     }
 
+    fn is_deleted<S: GraphStore>(&self, store: &S) -> Result<bool, S::Error> {
+        match self.deleted {
+            Some(deleted) => Ok(deleted),
+            None => store.is_deleted(self.cand.id),
+        }
+    }
+
     /// A node another layer's search returned, so one that is not deleted.
     fn found(&cand: &Cand) -> Self {
         Self {
@@ -1776,14 +1783,17 @@ fn search_layer<S: GraphStore>(
 /// look, either: the few rows in the wrong cluster are what leads searches out of it.
 const DESCENT_EXPLORED: usize = 2;
 
-/// Nodes handed from one layer to the next. They are scored already, so they cost nothing
-/// more, and they save the next layer looking for them.
+/// Nodes handed from one layer to the next. They are scored already, so the next layer is
+/// spared looking for them. A filtered search does pay for them, by testing and exploring
+/// each at the bottom, and finds enough more to be worth it.
 const DESCENT_KEPT: usize = 16;
 
 /// Walk towards `query` on an upper layer until the [`DESCENT_EXPLORED`] nearest nodes met
 /// have been explored, and leave the [`DESCENT_KEPT`] nearest in `starts`, nearest first.
 ///
-/// Deleted nodes count like any other: they lead on, and nothing met here is an answer yet.
+/// Only live nodes count and are left there. Deleted ones lead on, however many there are:
+/// a search that started the bottom layer among nothing else might never leave them. If the
+/// layer has no live node within reach, `starts` stays as it was.
 fn descend<S: GraphStore>(
     store: &S,
     query: &[f32],
@@ -1793,32 +1803,49 @@ fn descend<S: GraphStore>(
     neighbors: &mut Vec<NodeRef>,
 ) -> Result<(), S::Error> {
     let mut met: HashSet<NodeRef> = starts.iter().map(|s| s.cand.id).collect();
-    let mut explored: Vec<NodeRef> = Vec::new();
-    loop {
-        // While no node met has a distance, any of them may lead to one that does.
-        let astray = starts.first().is_some_and(|s| s.cand.dist.is_nan());
-        let reach = if astray {
-            starts.len()
-        } else {
-            DESCENT_EXPLORED
-        };
-        let mut nearest = starts.iter().take(reach).map(|s| s.cand.id);
-        let Some(node) = nearest.find(|id| !explored.contains(id)) else {
-            return Ok(());
-        };
-        explored.push(node);
+    let mut frontier: BinaryHeap<Reverse<Cand>> = starts.iter().map(|s| Reverse(s.cand)).collect();
+    let mut live: Vec<Cand> = Vec::with_capacity(DESCENT_KEPT + 1);
+    for start in starts.iter() {
+        if !start.is_deleted(store)? {
+            keep_nearest(&mut live, start.cand);
+        }
+    }
+    while let Some(Reverse(next)) = frontier.pop() {
+        // A live node with no distance is farther than any that has one, and nearer than
+        // none: what is behind it still gets a look.
+        let enough = live.get(DESCENT_EXPLORED - 1);
+        if enough.is_some_and(|c| is_nearer(c.dist, next.dist)) {
+            break;
+        }
         tr.cost.expansions += 1;
-        store.neighbors(node, layer, neighbors)?;
+        store.neighbors(next.id, layer, neighbors)?;
         for &n in neighbors.iter() {
-            if met.insert(n) {
-                let start = Start::scored(store, query, n, tr)?;
-                let at = starts.partition_point(|s| s.cand < start.cand);
-                if at < DESCENT_KEPT {
-                    starts.truncate(DESCENT_KEPT - 1);
-                    starts.insert(at, start);
-                }
+            if !met.insert(n) {
+                continue;
+            }
+            let start = Start::scored(store, query, n, tr)?;
+            let enough = live.get(DESCENT_EXPLORED - 1);
+            if enough.is_none_or(|c| is_nearer(start.cand.dist, c.dist)) {
+                frontier.push(Reverse(start.cand));
+            }
+            if !start.is_deleted(store)? {
+                keep_nearest(&mut live, start.cand);
             }
         }
+    }
+    if !live.is_empty() {
+        starts.clear();
+        starts.extend(live.iter().map(Start::found));
+    }
+    Ok(())
+}
+
+/// Put `cand` in its place among the [`DESCENT_KEPT`] nearest, if it is one of them.
+fn keep_nearest(nearest: &mut Vec<Cand>, cand: Cand) {
+    let at = nearest.partition_point(|c| *c < cand);
+    if at < DESCENT_KEPT {
+        nearest.truncate(DESCENT_KEPT - 1);
+        nearest.insert(at, cand);
     }
 }
 
@@ -4017,7 +4044,7 @@ mod tests {
     /// unfiltered results to what they were *before* filtering was added. A
     /// deliberate change to unfiltered search must update the constant and say
     /// so in the commit message.
-    const SEARCH_REFERENCE_FINGERPRINT: u64 = 0x3DC7_5E66_D7FF_94C9;
+    const SEARCH_REFERENCE_FINGERPRINT: u64 = 0x4746_07C6_BEFA_E8F9;
 
     #[test]
     fn unfiltered_search_reproduces_pre_filter_results() {
@@ -4680,6 +4707,68 @@ mod tests {
         assert_eq!(ids, [3, 4, 5, 1, 2, 0], "every node met, nearest first");
         assert_eq!(tr.cost.distances, 6, "each scored once");
         assert_eq!(tr.cost.expansions, 5, "all but node 5, the third nearest");
+    }
+
+    /// More deleted rows than a layer hands on, all met before the one live row, which only
+    /// the last of them leads to. Once they are near the query, once they have no distance.
+    #[test]
+    fn the_way_down_leads_out_of_deleted_rows() {
+        for (metric, dead, alive) in [
+            (Metric::L2, [1.0, 0.0], [9.0, 0.0]),
+            (Metric::Cosine, [0.0, 0.0], [1.0, 1.0]),
+        ] {
+            let mut h = Hnsw::new(HnswParams {
+                metric,
+                ..HnswParams::default()
+            });
+            for node in 0..=40u32 {
+                let vector = if node == 40 { alive } else { dead };
+                GraphStoreMut::add_node(&mut h, 1, &vector, &[], ()).unwrap();
+                h.set_neighbors(
+                    node as usize,
+                    1,
+                    &[node.saturating_sub(1), (node + 1).min(40)],
+                );
+                h.deleted[node as usize] = node != 40;
+            }
+            let query = [1.0, 0.0];
+            let mut tr = Traversal::unfiltered();
+            let mut starts = vec![Start::scored(&h, &query, 0, &mut tr).unwrap()];
+            descend(&h, &query, &mut starts, 1, &mut tr, &mut Vec::new()).unwrap();
+            let ids: Vec<NodeRef> = starts.iter().map(|s| s.cand.id).collect();
+            assert_eq!(ids, [40], "{metric:?}");
+        }
+    }
+
+    /// A whole cluster deleted and vacuumed stays in the graph as dead rows.
+    #[test]
+    fn a_search_in_a_deleted_cluster_finds_the_rows_around_it() {
+        const CLUSTERS: usize = 4;
+        let mut rng = 11;
+        let mut near = |cluster: usize| -> Vec<f32> {
+            let at = |d: usize| if d == cluster { 20.0 } else { 0.0 };
+            (0..16).map(|d| at(d) + next_f64(&mut rng) as f32).collect()
+        };
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::L2,
+            ..HnswParams::default()
+        });
+        for i in 0..4000 {
+            h.insert(near(i % CLUSTERS)).unwrap();
+        }
+        for id in (0..h.len()).step_by(CLUSTERS) {
+            h.delete(id).unwrap();
+        }
+        for _ in 0..50 {
+            let found = h.search(&near(0), 10, 64).unwrap();
+            assert_eq!(found.len(), 10, "found only {found:?}");
+        }
+        // Rows loaded again where the deleted ones were.
+        let again: Vec<usize> = (0..50).map(|_| h.insert(near(0)).unwrap()).collect();
+        for &id in &again {
+            let found = h.search(&h.vector(id).to_vec(), 1, 64).unwrap();
+            assert_eq!(found[0].1, id, "a row put back cannot be found");
+        }
     }
 
     #[test]
