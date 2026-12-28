@@ -119,17 +119,24 @@ one is sparser, so a hop there covers far more ground. So the descent does two
 things per layer instead of one:
 
 ```
-nav  = search_layer(query, [nav], ef=1, layer=lc)              # unfiltered, as before
-seed = search_layer(query, [nav, seed], ef=1, layer=lc, pred)  # nearest match on this layer
+nav  = descend(query, nav, layer=lc)                              # unfiltered
+seed = search_layer(query, [nav[0], seed], ef=1, layer=lc, pred)  # nearest match on this layer
 ```
 
-Navigation is untouched: the nearest node to the query does not depend on the
-filter, and filtering that walk would move where an unfiltered search lands. The
-second call is the new one — a predicate-aware probe, seeded from where
-navigation just arrived *and* from what the layer above found, which hands one
-foothold in the matching set down to the next layer. Layer 0 is then entered
-from both: the usual entry point, and a node that actually matches. It starts
-inside the matching region instead of tens of hops from it.
+Navigation is the same with a filter or without: the nearest nodes to the query do
+not depend on it, and filtering that walk would move where an unfiltered search
+lands. The second call is the filter's own — a predicate-aware probe, seeded from
+the nearest node navigation just found *and* from what the layer above found, which
+hands one foothold in the matching set down to the next layer. Layer 0 is then
+entered from both: the usual entry points, and a node that actually matches. It
+starts inside the matching region instead of tens of hops from it.
+
+Navigation explores the two nearest nodes it meets on a layer, where plain HNSW
+explores one, and hands the sixteen nearest down. That is not about filters: on rows
+in separate clusters the nearest node is sometimes at the edge of the wrong cluster,
+and what is below seldom leads out of it. A filter makes a wrong turn dearer, though,
+because fewer nodes lead back.
+[BENCHMARKS.md](BENCHMARKS.md#two-ways-down-instead-of-one) has the measurements.
 
 One foothold per layer is enough; carrying 2, 4 or 8 down measured no better,
 because what the probe has to get right is *which region*, and the layer below
