@@ -4789,7 +4789,7 @@ mod tests {
         // Rows loaded again where the deleted ones were.
         let again: Vec<usize> = (0..50).map(|_| h.insert(near(0)).unwrap()).collect();
         for &id in &again {
-            let found = h.search(&h.vector(id).to_vec(), 1, 64).unwrap();
+            let found = h.search(h.vector(id), 1, 64).unwrap();
             assert_eq!(found[0].1, id, "a row put back cannot be found");
         }
     }
