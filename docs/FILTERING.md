@@ -129,13 +129,15 @@ lands. The second call is the filter's own — a predicate-aware probe, seeded f
 the nearest node navigation just found *and* from what the layer above found, which
 hands one foothold in the matching set down to the next layer. Layer 0 is then
 entered from both: the usual entry points, and a node that actually matches. It
-starts inside the matching region instead of tens of hops from it.
+starts inside the matching region instead of tens of hops from it. No more than
+`ef_search` of the usual ones are used, because each is explored out of the allowance
+[below](#what-bounds-all-this) whether it matches or not.
 
 Navigation explores the two nearest nodes it meets on a layer, where plain HNSW
-explores one, and hands the sixteen nearest down. That is not about filters: on rows
-in separate clusters the nearest node is sometimes at the edge of the wrong cluster,
-and what is below seldom leads out of it. A filter makes a wrong turn dearer, though,
-because fewer nodes lead back.
+explores one, and hands the sixteen nearest down. Deleted nodes lead on but do not count.
+That is not about filters: on rows in separate clusters the nearest node is sometimes at
+the edge of the wrong cluster, and what is below seldom leads out of it. A filter makes a
+wrong turn dearer, though, because fewer nodes lead back.
 [BENCHMARKS.md](BENCHMARKS.md#two-ways-down-instead-of-one) has the measurements.
 
 One foothold per layer is enough; carrying 2, 4 or 8 down measured no better,

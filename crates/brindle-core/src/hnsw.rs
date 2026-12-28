@@ -2084,10 +2084,13 @@ pub fn search_generic<S: GraphStore>(
             seeds.extend(found.iter().map(Start::found));
         }
     }
-    starts.extend_from_slice(&seeds);
     if filtered {
+        // Each start is explored whether it matches or not, and a filtered search can
+        // explore only so many nodes: a small one would spend them all on its way in.
+        starts.truncate(ef);
         tr.refill_detours(ef);
     }
+    starts.extend_from_slice(&seeds);
 
     let mut w = search_layer(
         store,
@@ -4707,6 +4710,26 @@ mod tests {
         assert_eq!(ids, [3, 4, 5, 1, 2, 0], "every node met, nearest first");
         assert_eq!(tr.cost.distances, 6, "each scored once");
         assert_eq!(tr.cost.expansions, 5, "all but node 5, the third nearest");
+    }
+
+    /// Next to no budget, and every match some way from the query: it must not go on
+    /// exploring the nodes the search came in by.
+    #[test]
+    fn a_tiny_filtered_search_still_gets_to_the_matching_rows() {
+        let h = build_correlated(10_000, 1.0);
+        let pred = selectivity(10);
+        let mut right = 0;
+        for i in 0..100 {
+            // From 5 to 45 columns away from the nearest match.
+            let q = [(i % 5 * 100 + 15 + i * 40 / 100) as f32, (i % 20) as f32];
+            let found = h.search_filtered(&q, 1, 2, &pred).unwrap();
+            let nearest = matching_truth(&h, &q, &pred, 1);
+            right += usize::from(found.iter().any(|&(_, id)| nearest.contains(&id)));
+        }
+        assert!(
+            right >= 50,
+            "{right} of 100 searches found the nearest match"
+        );
     }
 
     /// More deleted rows than a layer hands on, all met before the one live row, which only
