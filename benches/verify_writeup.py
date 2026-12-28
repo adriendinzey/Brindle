@@ -53,10 +53,8 @@ RATIO = re.compile(r"\d+(?:\.\d+)?\s*(?:x|×)")
 STRUCTURAL = {"1.0"}
 
 CROSS_RUN = {
-    "0.057": "pgvector rebuild range, low end, over the two runs for this version",
-    "0.120": "pgvector rebuild range, high end, over the two runs for this version",
-    "0.080": "pgvector rebuild range, low end, over six earlier runs",
-    "0.100": "pgvector rebuild range, high end, over six earlier runs",
+    "0.057": "pgvector rebuild range, low end, over 30 builds in earlier sessions",
+    "0.120": "pgvector rebuild range, high end, over 30 builds in earlier sessions",
     "0.53":  "the ef_search ceiling before the fragmentation fix, quoted from it",
     "0.004": "ctid/label correlation, measured once against the live fixture",
     "1.000": "the other half of that correlation pair, and the exact arm's ceiling",

@@ -10,6 +10,17 @@ versions may break).
 
 ### Changed
 
+- **Fewer searches miss everything.** On rows in separate clusters, a search sometimes
+  ended in the wrong one and found nothing right. It now explores two ways down through
+  the graph instead of one. **Existing indexes gain without a `REINDEX`.** On two indexes
+  built by 0.4.0, recall at the default `ef_search` went from 97.7% to 98.7% and from
+  98.6% to 99.9%. Filtered searches gain most: a 10% filter over 1000 clusters went from
+  74% to 90%.
+- **Some filtered searches take longer at the same `ef_search`,** mostly up to 15% and 41%
+  in the worst case measured, and find more for it. Getting the same answers from 0.4.0
+  took longer in ten of eleven cases. If yours were good enough already, lower `ef_search`.
+  Unfiltered searches take 1 to 2% longer.
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md#two-ways-down-instead-of-one) has the figures.
 - **A table gets the same index whatever `max_parallel_maintenance_workers` says.** At 0,
   or with parallelism off for the table or the server, 0.4.0 built a different index, and
   on rows in separate clusters one that found less: 97% of the right rows at the default

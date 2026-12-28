@@ -287,6 +287,7 @@ DECLARE
     found   int[];
     warm    int;
     col     text;
+    took    double precision;
 BEGIN
     SET LOCAL enable_seqscan = off;
 
@@ -347,16 +348,21 @@ BEGIN
             SET LOCAL enable_seqscan = off;
 
             FOREACH ef IN ARRAY efs LOOP
+                -- Each engine takes a turn that asks for no rows first, untimed: see
+                -- index_baseline.sql.
 
                 -- brindle: predicate pushed into the traversal
                 PERFORM set_config('brindle.ef_search', ef::text, false);
-                started := clock_timestamp();
-                EXECUTE format(
-                    'SELECT array_agg(id) FROM (SELECT id FROM bench_vectors '
-                    'WHERE %I <= %s ORDER BY embedding <-> $1 LIMIT %s) s',
-                    col, p.sel, k) INTO found USING q.embedding;
-                INSERT INTO sel_timings VALUES ('brindle', p.shape, p.sel, ef,
-                    extract(epoch FROM clock_timestamp() - started) * 1000, q.id);
+                FOR turn IN 1..2 LOOP
+                    started := clock_timestamp();
+                    EXECUTE format(
+                        'SELECT array_agg(id) FROM (SELECT id FROM bench_vectors '
+                        'WHERE %I <= %s ORDER BY embedding <-> $1 LIMIT %s) s',
+                        col, p.sel, CASE turn WHEN 1 THEN 0 ELSE k END)
+                        INTO found USING q.embedding;
+                    took := extract(epoch FROM clock_timestamp() - started) * 1000;
+                END LOOP;
+                INSERT INTO sel_timings VALUES ('brindle', p.shape, p.sel, ef, took, q.id);
                 INSERT INTO sel_recall
                 SELECT 'brindle', p.shape, p.sel, ef, q.id,
                        (SELECT count(*) FROM unnest(coalesce(found, '{}')) f WHERE f = ANY (t.ids))
@@ -366,13 +372,16 @@ BEGIN
                 -- pgvector post-filter: ef_search candidates, then the executor
                 PERFORM set_config('hnsw.ef_search', ef::text, false);
                 PERFORM set_config('hnsw.iterative_scan', 'off', false);
-                started := clock_timestamp();
-                EXECUTE format(
-                    'SELECT array_agg(id) FROM (SELECT id FROM pgv_vectors '
-                    'WHERE %I <= %s ORDER BY embedding <-> $1 LIMIT %s) s',
-                    col, p.sel, k) INTO found USING q.qv;
-                INSERT INTO sel_timings VALUES ('pgv_post', p.shape, p.sel, ef,
-                    extract(epoch FROM clock_timestamp() - started) * 1000, q.id);
+                FOR turn IN 1..2 LOOP
+                    started := clock_timestamp();
+                    EXECUTE format(
+                        'SELECT array_agg(id) FROM (SELECT id FROM pgv_vectors '
+                        'WHERE %I <= %s ORDER BY embedding <-> $1 LIMIT %s) s',
+                        col, p.sel, CASE turn WHEN 1 THEN 0 ELSE k END)
+                        INTO found USING q.qv;
+                    took := extract(epoch FROM clock_timestamp() - started) * 1000;
+                END LOOP;
+                INSERT INTO sel_timings VALUES ('pgv_post', p.shape, p.sel, ef, took, q.id);
                 INSERT INTO sel_recall
                 SELECT 'pgv_post', p.shape, p.sel, ef, q.id,
                        (SELECT count(*) FROM unnest(coalesce(found, '{}')) f WHERE f = ANY (t.ids))
@@ -381,13 +390,16 @@ BEGIN
 
                 -- pgvector iterative scan: keep pulling until k pass the filter
                 PERFORM set_config('hnsw.iterative_scan', 'relaxed_order', false);
-                started := clock_timestamp();
-                EXECUTE format(
-                    'SELECT array_agg(id) FROM (SELECT id FROM pgv_vectors '
-                    'WHERE %I <= %s ORDER BY embedding <-> $1 LIMIT %s) s',
-                    col, p.sel, k) INTO found USING q.qv;
-                INSERT INTO sel_timings VALUES ('pgv_iter', p.shape, p.sel, ef,
-                    extract(epoch FROM clock_timestamp() - started) * 1000, q.id);
+                FOR turn IN 1..2 LOOP
+                    started := clock_timestamp();
+                    EXECUTE format(
+                        'SELECT array_agg(id) FROM (SELECT id FROM pgv_vectors '
+                        'WHERE %I <= %s ORDER BY embedding <-> $1 LIMIT %s) s',
+                        col, p.sel, CASE turn WHEN 1 THEN 0 ELSE k END)
+                        INTO found USING q.qv;
+                    took := extract(epoch FROM clock_timestamp() - started) * 1000;
+                END LOOP;
+                INSERT INTO sel_timings VALUES ('pgv_iter', p.shape, p.sel, ef, took, q.id);
                 INSERT INTO sel_recall
                 SELECT 'pgv_iter', p.shape, p.sel, ef, q.id,
                        (SELECT count(*) FROM unnest(coalesce(found, '{}')) f WHERE f = ANY (t.ids))

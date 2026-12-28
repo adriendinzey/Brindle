@@ -102,6 +102,7 @@ DECLARE
     started timestamptz;
     found   int[];
     warm    int;
+    took    double precision;
 BEGIN
     -- Warmed and interleaved for the same reasons index_baseline.sql is, and it
     -- has to be: a comparison whose two sides are measured under different
@@ -122,13 +123,16 @@ BEGIN
         FOREACH ef IN ARRAY efs LOOP
             PERFORM set_config('hnsw.ef_search', ef::text, false);
 
-            started := clock_timestamp();
-            SELECT array_agg(id) INTO found
-            FROM (SELECT id FROM pgv_vectors
-                  ORDER BY embedding <-> q.embedding
-                  LIMIT k) s;
-            INSERT INTO pgv_timings
-            VALUES ('query', ef, extract(epoch FROM clock_timestamp() - started) * 1000, q.id);
+            -- A turn that asks for no rows first, as in index_baseline.sql.
+            FOR turn IN 1..2 LOOP
+                started := clock_timestamp();
+                SELECT array_agg(id) INTO found
+                FROM (SELECT id FROM pgv_vectors
+                      ORDER BY embedding <-> q.embedding
+                      LIMIT CASE turn WHEN 1 THEN 0 ELSE k END) s;
+                took := extract(epoch FROM clock_timestamp() - started) * 1000;
+            END LOOP;
+            INSERT INTO pgv_timings VALUES ('query', ef, took, q.id);
 
             -- Against the same ground truth brindle was scored on, and under the
             -- same rule: a sweep point below k measures the budget ceiling
