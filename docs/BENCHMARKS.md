@@ -49,7 +49,7 @@ this file should ever gate a merge.
 
 | | |
 |---|---|
-| Version | 0.4.0 plus what the changelog lists as unreleased |
+| Version | 0.5.0 |
 | Machine | Intel i7-9700K @ 3.6 GHz, 8 cores, 15 GB RAM, WSL2 (kernel 6.18) |
 | PostgreSQL | 17.10, built by `scripts/bench_postgres.sh`: `-O2`, no assertions. Default `postgresql.conf` except `shared_buffers = 1GB` (below) |
 | pgvector | 0.8.0, its default build flags |
