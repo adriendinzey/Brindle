@@ -236,7 +236,8 @@ impl<H: Host> GraphBuilder<H> {
                 let id = peer as NodeRef;
                 peers.push((Cand { dist, id }, graph.levels(peer) - 1));
             }
-            choose_neighbors(graph, vector, graph.levels(id) - 1, &peers, scratch)
+            let level = graph.levels(id) - 1;
+            choose_neighbors(graph, id as NodeRef, vector, level, &peers, scratch)
         })?;
 
         let nothing_known = self.memory.judged.is_empty();
@@ -279,12 +280,15 @@ impl<H: Host> GraphBuilder<H> {
                     return Ok(None);
                 }
                 scratch.pruning.clear();
-                scratch.pruning.extend(nodes[i].iter().map(|e| Cand {
+                let edges = nodes[i].iter();
+                scratch.pruning.extend(edges.map(|e| Cand {
                     dist: e.dist,
                     id: e.row,
                 }));
                 let candidates = memory.candidates(graph, id, layer, &mut scratch.pruning);
-                select_neighbors(graph, candidates, cap, &mut scratch.base).map(Some)
+                let base = graph.vector(id);
+                let selecting = &mut scratch.selecting;
+                select_neighbors(graph, node, base, candidates, cap, selecting).map(Some)
             })?;
             for (edges, pruned) in nodes.iter().zip(&lists) {
                 let BackEdge { node, layer, .. } = edges[0];
@@ -532,8 +536,6 @@ mod tests {
         }
     }
 
-    /// Rows in tight clusters far apart, which is where a search ends in the wrong one.
-    /// Placed by a search alone, some rows are linked to no other of their cluster.
     /// Rows of every awkward kind: many alike, some at equal distances, and some without
     /// a direction, which have no cosine distance to anything.
     fn awkward_rows() -> Vec<Vec<f32>> {
@@ -607,7 +609,9 @@ mod tests {
                     list.sort_unstable();
                     let fresh = list.into_iter().map(|c| (c, None));
                     let cap = graph.max_degree(layer);
-                    let again = select_neighbors(graph, fresh, cap, &mut Vec::new())
+                    let (node, base) = (id as NodeRef, graph.vector(id));
+                    let mut selecting = super::super::Selecting::default();
+                    let again = select_neighbors(graph, node, base, fresh, cap, &mut selecting)
                         .expect("a list of nodes there are");
                     assert_eq!(again.passed, known.passed as usize);
                     assert_eq!(again.ids().collect::<Vec<_>>(), was);
@@ -620,6 +624,110 @@ mod tests {
         }
     }
 
+    /// Boilerplate text and documents loaded twice give rows with equal vectors. They used
+    /// to take every place in each other's lists. A search that met them could not leave,
+    /// and all but the first forty or so could not be found.
+    #[test]
+    fn identical_rows_hide_no_others_and_are_all_found() {
+        const COUNT: usize = 1500;
+        type Kind = (&'static str, fn(usize) -> Option<usize>, f64);
+        // Which vector a row repeats, if any, and the least share of the ten nearest rows
+        // a search may find.
+        let kinds: [Kind; 5] = [
+            ("none", |_| None, 0.995),
+            ("a tenth", |i| (i % 10 == 5).then_some(0), 0.99),
+            ("the first fifth", |i| (i < COUNT / 5).then_some(0), 0.99),
+            (
+                "the rest, three vectors",
+                |i| (i > COUNT / 3).then_some(i % 3),
+                0.98,
+            ),
+            ("all, 100 times", |i| Some(i % (COUNT / 100)), 0.995),
+        ];
+        let mut rng = 0xC0B1E5;
+        let mut random = |count: usize| -> Vec<Vec<f32>> {
+            let mut unit = || (xorshift64(&mut rng) >> 40) as f32 / (1 << 24) as f32 - 0.5;
+            let mut row = || (0..DIM).map(|_| unit()).collect();
+            (0..count).map(|_| row()).collect()
+        };
+        let (plain, repeated, wanted) = (random(COUNT), random(COUNT / 100), random(100));
+
+        for (what, repeats, least) in kinds {
+            let row = |i: usize| repeats(i).map_or(&plain[i], |which| &repeated[which]);
+            let rows: Vec<Vec<f32>> = (0..COUNT).map(|i| row(i).clone()).collect();
+            for (metric, how, graph) in [
+                (
+                    Metric::L2,
+                    "in batches",
+                    build(params(Metric::L2), 2, (), &rows),
+                ),
+                (
+                    Metric::L2,
+                    "one by one",
+                    one_by_one(params(Metric::L2), &rows),
+                ),
+                (
+                    Metric::Cosine,
+                    "in batches",
+                    build(params(Metric::Cosine), 2, (), &rows),
+                ),
+            ] {
+                let what = format!("{metric:?}, {what}, {how}");
+                let found = graph.search(&repeated[0], COUNT, COUNT).expect("search");
+                let copies = |&id: &usize| repeats(id) == Some(0);
+                let found = found.iter().map(|&(_, id)| id).filter(copies).count();
+                assert_eq!(found, (0..COUNT).filter(copies).count(), "{what}");
+
+                let exact = |query| graph.brute_force(query, 10).expect("exact")[9].0;
+                let queries: Vec<_> = wanted.iter().map(|q| (q.clone(), exact(q))).collect();
+                let recall = recall(&graph, &queries, 64, None);
+                assert!(recall >= least, "{what}: {recall}");
+
+                // Whichever copy a search meets, it can go on from there. The first rows may
+                // have had nothing but copies to link to.
+                if repeats(0).is_some() && repeats(COUNT - 1).is_some() {
+                    continue; // Too few vectors to ask for many links.
+                }
+                for id in COUNT / 5..COUNT {
+                    let mut others: Vec<&[f32]> = graph
+                        .neighbors(id, 0)
+                        .iter()
+                        .map(|&n| graph.vector(n as usize))
+                        .filter(|&n| n != graph.vector(id))
+                        .collect();
+                    others.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
+                    others.dedup();
+                    let others = others.len();
+                    assert!(others >= 8, "{what}: row {id} leads to {others} others");
+                }
+            }
+        }
+    }
+
+    /// The chain is what finds every copy, however many there are. It has to hold under inner
+    /// product too, where a longer row can be nearer than a copy.
+    #[test]
+    fn each_copy_is_linked_to_the_next() {
+        let mut rows = rows(1200, false);
+        let same = rows[0].clone();
+        let copies: Vec<usize> = (0..rows.len()).filter(|i| i % 4 == 1).collect();
+        copies.iter().for_each(|&i| rows[i].clone_from(&same));
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            for (how, graph) in [
+                ("in batches", build(params(metric), 2, (), &rows)),
+                ("one by one", one_by_one(params(metric), &rows)),
+            ] {
+                let leads = |a: usize, b: usize| graph.neighbors(a, 0).contains(&(b as u32));
+                for pair in copies.windows(2) {
+                    let both = leads(pair[0], pair[1]) && leads(pair[1], pair[0]);
+                    assert!(both, "{metric:?}, {how}: {pair:?}");
+                }
+            }
+        }
+    }
+
+    /// Rows in tight clusters far apart, which is where a search ends in the wrong one.
+    /// Placed by a search alone, some rows are linked to no other of their cluster.
     #[test]
     fn a_batch_strands_fewer_rows_than_single_inserts() {
         const CLUSTERS: usize = 16;

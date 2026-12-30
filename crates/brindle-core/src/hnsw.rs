@@ -192,6 +192,33 @@ pub struct SearchCost {
     pub detours: usize,
 }
 
+/// What a walk that takes one row of each vector has met.
+struct Spread {
+    /// The [`fingerprint`]s of the vectors it has results for.
+    met: HashSet<u64>,
+    vector: Vec<f32>,
+    /// How many more copies of those it may go through. Some lead only to other copies, such
+    /// as those that were in the table before anything else. It is no smaller for a small
+    /// `ef`, because how many there are has nothing to do with that.
+    repeats: usize,
+}
+
+impl Spread {
+    fn new(ef: usize) -> Self {
+        Self {
+            met: HashSet::new(),
+            vector: Vec::new(),
+            repeats: ef.max(64),
+        }
+    }
+
+    /// Whether `node` is the first with its vector.
+    fn is_new<S: GraphStore>(&mut self, store: &S, node: NodeRef) -> Result<bool, S::Error> {
+        store.load_vector(node, &mut self.vector)?;
+        Ok(self.met.insert(fingerprint(&self.vector)))
+    }
+}
+
 /// The budgets one filtered search threads through its layers, and what it has
 /// spent so far.
 ///
@@ -229,6 +256,8 @@ struct Traversal {
     /// unfiltered search has always had it too.
     expansions: usize,
     cost: SearchCost,
+    /// For an insert, the distance of the new row from itself, so of each copy of it.
+    own: Option<f32>,
 }
 
 impl Traversal {
@@ -257,6 +286,7 @@ impl Traversal {
             detours: ef.saturating_mul(Self::DETOURS_PER_EF),
             expansions: ef.saturating_mul(Self::EXPANSIONS_PER_EF),
             cost: SearchCost::default(),
+            own: None,
         }
     }
 
@@ -267,6 +297,15 @@ impl Traversal {
             detours: 0,
             expansions: 0,
             cost: SearchCost::default(),
+            own: None,
+        }
+    }
+
+    /// State for the search an insert makes. `own` is the row's distance from itself.
+    fn inserting(own: f32) -> Self {
+        Self {
+            own: Some(own),
+            ..Self::unfiltered()
         }
     }
 
@@ -285,6 +324,13 @@ impl Traversal {
     /// fixed multiples of `ef`, so it is still flat in the size of the graph.
     fn refill_detours(&mut self, ef: usize) {
         self.detours = ef.saturating_mul(Self::DETOURS_PER_EF);
+    }
+
+    /// Allow as much again, for a layer that has to be walked again. That happens at most
+    /// twice, so the total still does not grow with the graph.
+    fn refill(&mut self, ef: usize) {
+        self.refill_detours(ef);
+        self.expansions = ef.saturating_mul(Self::EXPANSIONS_PER_EF);
     }
 }
 
@@ -315,6 +361,8 @@ struct Beam<'t> {
     /// not monotonic once anything has bridged, so the order they arrive in is
     /// not distance order.
     deferred: Vec<Cand>,
+    /// Set when one row of each vector is enough: those met so far.
+    spread: Option<Spread>,
     tr: &'t mut Traversal,
 }
 
@@ -326,6 +374,7 @@ impl<'t> Beam<'t> {
             results: BinaryHeap::new(),
             ef,
             deferred: Vec::new(),
+            spread: None,
             tr,
         }
     }
@@ -1210,6 +1259,7 @@ struct Scratch {
     cand_neighbors: Vec<NodeRef>,
     /// Scored candidates handed to the selection heuristic during a prune.
     pruning: Vec<Cand>,
+    selecting: Selecting,
 }
 
 /// Every predicate verdict one search has reached, so each node's attributes are
@@ -1486,7 +1536,16 @@ fn visit<S: GraphStore>(
     let (d, deleted) = store.distance_and_tombstone(query, node)?;
     beam.tr.cost.distances += 1;
     if beam.results.len() < beam.ef || is_nearer(d, beam.farthest()) {
-        let admissible = store_admissible(store, node, deleted, predicate, memo)?;
+        let mut admissible = store_admissible(store, node, deleted, predicate, memo)?;
+        if let Some(spread) = beam.spread.as_mut().filter(|_| admissible) {
+            admissible = spread.is_new(store, node)?;
+            if !admissible {
+                if spread.repeats == 0 {
+                    return Ok(false);
+                }
+                spread.repeats -= 1;
+            }
+        }
         beam.push(Cand { dist: d, id: node }, admissible);
         return Ok(true);
     }
@@ -1673,6 +1732,11 @@ impl Start {
 /// matching nodes are returned and the `ef` budget is spent on those alone;
 /// [`expand`] covers how traversal still reaches them across non-matching
 /// regions.
+///
+/// Rows with equal vectors are all at one distance, so once a walk has `ef` of them,
+/// nothing further away can lead it on. If that is how it ended, there is a second walk
+/// that takes one row of each vector and so passes through. A query has a third, from
+/// what both found, for the copies of whatever is nearest after all.
 #[allow(clippy::too_many_arguments)]
 fn search_layer<S: GraphStore>(
     store: &S,
@@ -1685,15 +1749,94 @@ fn search_layer<S: GraphStore>(
     scratch: &mut Scratch,
     m: usize,
 ) -> Result<Vec<Cand>, S::Error> {
+    let mut found = walk_layer(
+        store, query, starts, ef, layer, predicate, false, tr, scratch, m,
+    )?;
+    if !is_crowded(store, query, &found, ef, tr, &mut scratch.selecting)? {
+        return Ok(found);
+    }
+    tr.refill(ef);
+    let others = walk_layer(
+        store, query, starts, ef, layer, predicate, true, tr, scratch, m,
+    )?;
+    // A new row needs links to many different ones, and one copy leads to the rest.
+    if tr.own.is_some() {
+        return Ok(others);
+    }
+    found.extend(others);
+    found.sort_unstable();
+    found.dedup();
+    found.truncate(ef);
+    let starts: Vec<Start> = found.iter().map(Start::found).collect();
+    tr.refill(ef);
+    walk_layer(
+        store, query, &starts, ef, layer, predicate, false, tr, scratch, m,
+    )
+}
+
+/// Whether the results of a search are full of copies of a few rows. Finding none costs
+/// a look at a few of the distances.
+fn is_crowded<S: GraphStore>(
+    store: &S,
+    query: &[f32],
+    found: &[Cand],
+    ef: usize,
+    tr: &Traversal,
+    selecting: &mut Selecting,
+) -> Result<bool, S::Error> {
+    let few = (ef / 8).max(1);
+    let changes = found.windows(2).filter(|w| w[0].dist != w[1].dist);
+    if found.len() < ef.max(2) || changes.take(few).count() >= few {
+        return Ok(false);
+    }
+    // Different rows can be at one distance too, most of all if they hold small whole
+    // numbers. A search among those can go on.
+    let Selecting { vector, tied } = selecting;
+    tied.clear();
+    for cand in found {
+        store.load_vector(cand.id, vector)?;
+        // An insert that finds a copy of its own row is where it belongs.
+        if tr.own == Some(cand.dist) && vector == query {
+            return Ok(false);
+        }
+        let print = fingerprint(vector);
+        if !tied.contains(&print) {
+            tied.push(print);
+            if tied.len() > few {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// One walk of [`search_layer`]. If `spread`, it takes one row of each vector.
+#[allow(clippy::too_many_arguments)]
+fn walk_layer<S: GraphStore>(
+    store: &S,
+    query: &[f32],
+    starts: &[Start],
+    ef: usize,
+    layer: usize,
+    predicate: Option<&Predicate>,
+    spread: bool,
+    tr: &mut Traversal,
+    scratch: &mut Scratch,
+    m: usize,
+) -> Result<Vec<Cand>, S::Error> {
     let filtered = predicate_is_filtered(predicate);
     let mut beam = Beam::new(ef, tr);
+    beam.spread = spread.then(|| Spread::new(ef));
 
     for &Start { cand, deleted } in starts {
         if beam.visited.insert(cand.id) {
             // A seed routes even when tombstoned or non-matching: it may be the
             // only way into the region that does match.
-            let admissible =
+            let mut admissible =
                 store_admissible(store, cand.id, deleted, predicate, &mut scratch.verdicts)?;
+            if let Some(spread) = beam.spread.as_mut().filter(|_| admissible) {
+                admissible = spread.is_new(store, cand.id)?;
+            }
             beam.push(cand, admissible);
         }
     }
@@ -1874,32 +2017,76 @@ impl Selection {
     }
 }
 
-/// Malkov's neighbor-selection heuristic (Alg. 4): prefer candidates closer to
-/// the base than to any already-selected neighbor (keeps the graph diverse and
-/// navigable), backfilling with the nearest leftovers up to `m`.
+/// Buffers [`select_neighbors`] uses, kept from one list to the next.
+#[derive(Default)]
+struct Selecting {
+    /// The candidate being compared to the others. Holding its vector is the reason
+    /// [`GraphStore::load_vector`] exists.
+    vector: Vec<f32>,
+    /// The [`fingerprint`]s of the candidates before it at the same distance.
+    tied: Vec<u64>,
+}
+
+/// Malkov's neighbor-selection heuristic (Alg. 4) for the list of `node`, whose vector is
+/// `base`: prefer candidates closer to the base than to any already-selected neighbor
+/// (keeps the graph diverse and navigable), backfilling with the nearest leftovers up to
+/// `m`.
 ///
-/// `candidates` come nearest first, each with whether it passed the last time, if the
-/// rule was applied to this list before and everything that passed then is a candidate
-/// again. That saves comparisons and never changes the answer: a verdict stands until
-/// something new passes, or something that had passed no longer does.
+/// `candidates` come nearest first and by id where that is equal, each with whether it
+/// passed the last time, if the rule was applied to this list before and everything that
+/// passed then is a candidate again. That saves comparisons and never changes the answer:
+/// a verdict stands until something new passes, or something that had passed no longer does.
 ///
-/// `base_buf` holds one candidate's vector while it is compared to the selected
-/// set — the reason [`GraphStore::load_vector`] exists.
+/// Rows with equal vectors need two more rules, or a crowd of them takes every place in
+/// each other's lists and leaves no way out of it, and no way to its newer members.
+/// - Of `node`'s own copies, the [`copies_a_side`] with the nearest ids on each side pass,
+///   whatever else is there. That chains all of them together, and leaves half the list
+///   to other rows. Copies have no part in the rule itself: another candidate is as far
+///   from a copy of the base as from the base, so a copy never stands in its way.
+/// - A copy of a candidate already considered comes after everything else. It leads
+///   nowhere that one does not.
 fn select_neighbors<S: GraphStore>(
     store: &S,
+    node: NodeRef,
+    base: &[f32],
     candidates: impl IntoIterator<Item = (Cand, Option<bool>)>,
     m: usize,
-    base_buf: &mut Vec<f32>,
+    selecting: &mut Selecting,
 ) -> Result<Selection, S::Error> {
+    let Selecting { vector, tied } = selecting;
     let mut list: Vec<Cand> = Vec::with_capacity(m);
     let mut leftovers: Vec<Cand> = Vec::with_capacity(m);
     // Those in `list` that had not passed before, and whether one that had is missing.
     let mut new: Vec<Cand> = Vec::new();
     let mut missing = false;
 
+    // The node's own copies, and copies of other candidates.
+    let mut own: Vec<Cand> = Vec::new();
+    let mut copies: Vec<Cand> = Vec::new();
+    let reach = copies_within(store.params().metric, base)?;
+    let mut previous: Option<Cand> = None;
+
     for (cand, before) in candidates {
+        if cand.dist <= reach && is_copy(store, base, cand, vector)? {
+            own.push(cand);
+            continue;
+        }
         if list.len() >= m {
+            if cand.dist <= reach {
+                continue;
+            }
             break;
+        }
+        // Copies are at the same distance, so only a tie is worth a closer look.
+        match previous.replace(cand) {
+            Some(previous) if previous.dist == cand.dist => {
+                if repeats_a_tie(store, previous.id, cand.id, tied, vector)? {
+                    copies.push(cand);
+                    missing |= before == Some(true);
+                    continue;
+                }
+            }
+            _ => tied.clear(),
         }
         let rivals = match before {
             // It passed beside all the others that had.
@@ -1914,9 +2101,9 @@ fn select_neighbors<S: GraphStore>(
         let mut keep = true;
         // A candidate with nothing to be compared to is kept without loading its vector.
         if !rivals.is_empty() {
-            store.load_vector(cand.id, base_buf)?;
+            store.load_vector(cand.id, vector)?;
             for r in rivals {
-                let d = store.distance(base_buf, r.id)?;
+                let d = store.distance(vector, r.id)?;
                 if is_nearer(d, cand.dist) {
                     keep = false;
                     break;
@@ -1934,10 +2121,94 @@ fn select_neighbors<S: GraphStore>(
         }
     }
 
+    if !own.is_empty() {
+        place_own_copies(node, &mut own, &mut copies, m);
+        list.truncate(m - own.len());
+        list.append(&mut own);
+        list.sort_unstable();
+    }
     let passed = list.len();
     leftovers.truncate(m - passed);
+    if !copies.is_empty() {
+        copies.truncate(m - passed - leftovers.len());
+        leftovers.append(&mut copies);
+        leftovers.sort_unstable();
+    }
     list.append(&mut leftovers);
     Ok(Selection { list, passed })
+}
+
+/// How many of a node's copies to keep in a list of `m`, before it in id order and after.
+/// Always one, which is what makes a chain.
+fn copies_a_side(m: usize) -> usize {
+    (m / 4).max(1)
+}
+
+/// Leave in `own`, a node's copies by id, the ones its list of `m` must have. The others
+/// go in front of `spare`.
+fn place_own_copies(node: NodeRef, own: &mut Vec<Cand>, spare: &mut Vec<Cand>, m: usize) {
+    let after = own.partition_point(|c| c.id < node);
+    let first = after.saturating_sub(copies_a_side(m));
+    let last = own.len().min(after + copies_a_side(m)).min(first + m);
+    spare.splice(..0, own.drain(last..));
+    spare.splice(..0, own.drain(..first));
+}
+
+/// No copy of `base` is further from it than this. Nearly every list has no copies, and
+/// for two of the metrics this shows it without a look at `base`, which is seldom in the
+/// cache.
+fn copies_within(metric: Metric, base: &[f32]) -> Result<f32, HnswError> {
+    Ok(match metric {
+        Metric::L2 => 0.0,
+        // Rounding can put them a little off zero.
+        Metric::Cosine => 1e-5,
+        Metric::InnerProduct => metric.distance(base, base)?,
+    })
+}
+
+#[cold]
+fn is_copy<S: GraphStore>(
+    store: &S,
+    base: &[f32],
+    cand: Cand,
+    vector: &mut Vec<f32>,
+) -> Result<bool, S::Error> {
+    store.load_vector(cand.id, vector)?;
+    Ok(vector == base)
+}
+
+/// Whether `node` is a copy of one of the candidates before it at the same distance, the
+/// last of which is `previous`. `tied` has their [`fingerprint`]s, or nothing yet if there
+/// is only that one.
+#[cold]
+fn repeats_a_tie<S: GraphStore>(
+    store: &S,
+    previous: NodeRef,
+    node: NodeRef,
+    tied: &mut Vec<u64>,
+    vector: &mut Vec<f32>,
+) -> Result<bool, S::Error> {
+    if tied.is_empty() {
+        store.load_vector(previous, vector)?;
+        tied.push(fingerprint(vector));
+    }
+    store.load_vector(node, vector)?;
+    let print = fingerprint(vector);
+    let repeats = tied.contains(&print);
+    if !repeats {
+        tied.push(print);
+    }
+    Ok(repeats)
+}
+
+/// A number that is the same for equal vectors, and for others almost never is. Taking two
+/// different ones for copies would only move one of them down a list.
+fn fingerprint(vector: &[f32]) -> u64 {
+    vector.iter().fold(0, |hash: u64, x| {
+        // The sum makes both zeros the same.
+        let bits = u64::from((x + 0.0).to_bits());
+        (hash.rotate_left(5) ^ bits).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    })
 }
 
 /// Leave in `scratch.cand_neighbors` what `node`'s list at `layer` becomes once
@@ -1963,14 +2234,100 @@ fn list_with<S: GraphStore>(
         }
         scratch.pruning.sort_unstable();
         let candidates = scratch.pruning.iter().map(|&cand| (cand, None));
-        let kept = select_neighbors(store, candidates, max_deg, &mut scratch.base)?;
+        let selecting = &mut scratch.selecting;
+        let kept = select_neighbors(store, node, &scratch.base, candidates, max_deg, selecting)?;
         scratch.cand_neighbors.clear();
         scratch.cand_neighbors.extend(kept.ids());
     }
     Ok(())
 }
 
-/// The neighbors a new node at `level` should have, as `(layer, neighbors)` from the
+/// The most links [`nearest_copy`] follows on a layer. The layer above leaves few to
+/// follow, unless it had no copy to start from.
+const CHAIN_STEPS: usize = 256;
+
+/// The copy of the new node `id` with the nearest id on a layer, if there is one to start
+/// from: `known`, from the layer above, or one of `met`, nodes at the distance of a copy.
+/// Only that copy and those next to it will keep a link back to the new node.
+///
+/// Among nodes at one distance a search has nothing to go by. The chain of copies does lead
+/// there, deleted ones included.
+fn nearest_copy<S: GraphStore>(
+    store: &S,
+    id: NodeRef,
+    vector: &[f32],
+    layer: usize,
+    known: Option<NodeRef>,
+    met: impl Iterator<Item = NodeRef>,
+    scratch: &mut Scratch,
+) -> Result<Option<NodeRef>, S::Error> {
+    let buffer = &mut scratch.selecting.vector;
+    // The distance is not enough. Under cosine, twice the row is as near as a copy.
+    let mut is_copy = |node: NodeRef| -> Result<bool, S::Error> {
+        store.load_vector(node, buffer)?;
+        Ok(buffer == vector)
+    };
+
+    let mut nearest = known;
+    for node in met {
+        let nearer = nearest.is_none_or(|n| id.abs_diff(node) < id.abs_diff(n));
+        if nearer && is_copy(node)? {
+            nearest = Some(node);
+        }
+    }
+    let Some(mut nearest) = nearest else {
+        return Ok(None);
+    };
+    for _ in 0..CHAIN_STEPS {
+        let from = nearest;
+        store.neighbors(from, layer, &mut scratch.neighbors)?;
+        for &node in &scratch.neighbors {
+            if id.abs_diff(node) < id.abs_diff(nearest) && is_copy(node)? {
+                nearest = node;
+            }
+        }
+        if nearest == from {
+            break;
+        }
+    }
+    Ok(Some(nearest))
+}
+
+/// Add `copy`, a copy of a new row, and its links to `found`. `own` is the distance of a
+/// copy from the row.
+///
+/// The rows around the two are the same, so the new one can have the same links to other
+/// rows. Its own search may have met nothing but copies, and a copy with links to other
+/// copies only would be a dead end.
+fn borrow_links<S: GraphStore>(
+    store: &S,
+    vector: &[f32],
+    own: f32,
+    layer: usize,
+    copy: NodeRef,
+    found: &mut Vec<Cand>,
+    scratch: &mut Scratch,
+) -> Result<(), S::Error> {
+    store.neighbors(copy, layer, &mut scratch.neighbors)?;
+    scratch.neighbors.push(copy);
+    for &id in &scratch.neighbors {
+        if found.iter().any(|c| c.id == id) {
+            continue;
+        }
+        let (dist, deleted) = store.distance_and_tombstone(vector, id)?;
+        let deleted = match deleted {
+            Some(deleted) => deleted,
+            None => store.is_deleted(id)?,
+        };
+        // Deleted copies are links in the chain like any other.
+        if dist == own || !deleted {
+            found.push(Cand { dist, id });
+        }
+    }
+    Ok(())
+}
+
+/// The neighbors the new node `id` at `level` should have, as `(layer, neighbors)` from the
 /// top layer down: the half of an insert that only reads.
 ///
 /// `peers` are nodes the graph does not lead to yet but the new one may still link
@@ -1978,6 +2335,7 @@ fn list_with<S: GraphStore>(
 /// batch passes the rows that come before this one in it.
 fn choose_neighbors<S: GraphStore>(
     store: &S,
+    id: NodeRef,
     vector: &[f32],
     level: usize,
     peers: &[(Cand, usize)],
@@ -1992,12 +2350,17 @@ fn choose_neighbors<S: GraphStore>(
     };
     // Build never filters, so no allowance is ever drawn on; the counters ride
     // along because one layer search serves both paths.
-    let mut build = Traversal::unfiltered();
+    let own = params.metric.distance(vector, vector);
+    let own = own.map_err(HnswError::from)?;
+    let mut build = Traversal::inserting(own);
     let entry = match entry {
         Some((node, level)) => Some((Start::scored(store, vector, node, &mut build)?, level)),
         None => None,
     };
     let mut starts: Vec<Start> = entry.iter().map(|&(start, _)| start).collect();
+
+    // The copy of the new node with the nearest id so far.
+    let mut copy = None;
 
     // From the top down to just above the new node's level.
     if let Some((_, entry_level)) = entry {
@@ -2010,6 +2373,9 @@ fn choose_neighbors<S: GraphStore>(
                 &mut build,
                 &mut scratch.neighbors,
             )?;
+            let met = starts.iter().filter(|s| s.cand.dist == own);
+            let met = met.map(|s| s.cand.id);
+            copy = nearest_copy(store, id, vector, lc, copy, met, scratch)?;
         }
     }
 
@@ -2034,16 +2400,26 @@ fn choose_neighbors<S: GraphStore>(
             if starts.is_empty() {
                 starts.push(start);
             }
+            let met = found.iter().filter(|c| c.dist == own).map(|c| c.id);
+            copy = nearest_copy(store, id, vector, lc, copy, met, scratch)?;
+            if let Some(copy) = copy {
+                borrow_links(store, vector, own, lc, copy, &mut found, scratch)?;
+            }
         }
         if !peers.is_empty() {
             let here = peers.iter().filter(|&&(_, level)| lc <= level);
             found.extend(here.map(|&(cand, _)| cand));
         }
         found.sort_unstable();
-        found.truncate(params.ef_construction);
+        let m = params.max_degree(lc);
+        // Neither copies of the row nor the rest may keep the others out.
+        let mut others = 0;
+        found.retain(|c| {
+            others += usize::from(c.dist != own);
+            c.dist == own || others <= params.ef_construction
+        });
         let candidates = found.into_iter().map(|cand| (cand, None));
-        let selected =
-            select_neighbors(store, candidates, params.max_degree(lc), &mut scratch.base)?;
+        let selected = select_neighbors(store, id, vector, candidates, m, &mut scratch.selecting)?;
         chosen.push((lc, selected));
     }
     Ok(chosen)
@@ -2236,7 +2612,7 @@ pub fn insert_into<S: GraphStoreMut>(
     // layer's search reads only that layer's lists, and the new node is not
     // reachable at a layer until its back-edges there are written.
     let mut scratch = Scratch::default();
-    let chosen = choose_neighbors(store, vector, level, &[], &mut scratch)?;
+    let chosen = choose_neighbors(store, id, vector, level, &[], &mut scratch)?;
     let chosen: Vec<(usize, Vec<NodeRef>)> = chosen
         .into_iter()
         .map(|(lc, selected)| (lc, selected.ids().collect()))
@@ -5034,5 +5410,165 @@ mod tests {
             store.rows.borrow().is_empty(),
             "the match-all predicate read attribute rows"
         );
+    }
+
+    /// More copies than a search has room for, and nearer the query than either row on the
+    /// only way to the answer, which is several copies itself. Only the first few copies
+    /// lead there. Of the rows' attribute, only those on the way have a 0.
+    const CROWD: u32 = 100;
+    const ANSWERS: std::ops::Range<u32> = CROWD + 2..CROWD + 22;
+    const PAST_THE_CROWD: [f32; 1] = [10.0];
+
+    fn crowd_in_the_way() -> Hnsw {
+        const WAY: [u32; 2] = [CROWD, CROWD + 1];
+        let mut h = Hnsw::new(HnswParams::default());
+        let crowd = std::iter::repeat_n(0.0, CROWD as usize);
+        for x in crowd.chain([-1.0, 21.0]).chain([11.5; 20]) {
+            let attr = AttrValue::Int(i64::from(x != -1.0 && x != 21.0));
+            GraphStoreMut::add_node(&mut h, 0, &[x], &[attr], ()).unwrap();
+        }
+        let beside = |id: u32, among: std::ops::Range<u32>| {
+            let near = id.saturating_sub(4).max(among.start)..(id + 5).min(among.end);
+            near.filter(move |&n| n != id)
+        };
+        for id in 0..CROWD {
+            let out = (id < 5).then_some(WAY[0]);
+            let list: Vec<u32> = beside(id, 0..CROWD).chain(out).collect();
+            h.set_neighbors(id as usize, 0, &list);
+        }
+        h.set_neighbors(WAY[0] as usize, 0, &[0, WAY[1]]);
+        h.set_neighbors(WAY[1] as usize, 0, &[WAY[0], ANSWERS.start]);
+        for id in ANSWERS {
+            let list: Vec<u32> = beside(id, ANSWERS).collect();
+            h.set_neighbors(id as usize, 0, &list);
+        }
+        h
+    }
+
+    fn past_the_crowd(
+        h: &Hnsw,
+        starts: std::ops::Range<u32>,
+        ef: usize,
+        predicate: Option<&Predicate>,
+        tr: &mut Traversal,
+    ) -> Vec<u32> {
+        let starts: Vec<Start> = starts
+            .map(|id| Start::scored(h, &PAST_THE_CROWD, id.into(), tr).unwrap())
+            .collect();
+        let scratch = &mut Scratch::default();
+        let (query, m) = (&PAST_THE_CROWD, 16);
+        let found = search_layer(h, query, &starts, ef, 0, predicate, tr, scratch, m);
+        found.unwrap().iter().map(|c| c.id as u32).collect()
+    }
+
+    #[test]
+    fn a_search_gets_past_more_copies_than_it_has_room_for() {
+        let h = crowd_in_the_way();
+        // From one copy, or as many as a layer hands down.
+        for starts in [0..1, 50..51, 1..17, 40..56] {
+            for ef in [4, 5, 10, 20, 64] {
+                let tr = &mut Traversal::unfiltered();
+                let found = past_the_crowd(&h, starts.clone(), ef, None, tr);
+                assert_eq!(found.len(), ef, "{starts:?}, ef {ef}");
+                let (answers, rest) = found.split_at(ef.min(20));
+                assert!(
+                    ANSWERS.zip(answers).all(|(a, &b)| a == b),
+                    "{starts:?}, ef {ef}"
+                );
+                assert!(rest.iter().all(|&id| id < CROWD), "{starts:?}, ef {ef}");
+            }
+        }
+    }
+
+    /// Getting to the crowd may take all the allowance a filtered search has.
+    #[test]
+    fn a_filtered_search_has_something_left_to_get_past_copies() {
+        let h = crowd_in_the_way();
+        let predicate = Predicate::And(vec![Atom::Eq {
+            col: 0,
+            value: AttrValue::Int(1),
+        }]);
+        let mut tr = Traversal::for_ef(64);
+        tr.detours = 0;
+        let found = past_the_crowd(&h, 0..1, 64, Some(&predicate), &mut tr);
+        assert_eq!(found[..20], ANSWERS.collect::<Vec<_>>());
+    }
+
+    /// New rows must not be linked to deleted ones, except to stay in line: the copies
+    /// before it lead to the new one through those that were deleted.
+    #[test]
+    fn a_copy_of_deleted_rows_borrows_no_links_to_deleted_rows() {
+        let mut rng = 0xDE1E7Eu64;
+        let mut row = || -> Vec<f32> {
+            let mut unit = || (xorshift64(&mut rng) >> 40) as f32 / (1 << 24) as f32 - 0.5;
+            (0..8).map(|_| unit()).collect()
+        };
+        let mut h = Hnsw::new(HnswParams::default());
+        let same = vec![0.0; 8];
+        for _ in 0..300 {
+            h.insert(row()).unwrap();
+        }
+        for _ in 0..200 {
+            h.insert(same.clone()).unwrap();
+        }
+        // Every other row around the copies, and the last of the copies.
+        for id in (0..300).filter(|id| id % 2 == 0).chain(460..500) {
+            h.deleted[id] = true;
+        }
+        for _ in 0..20 {
+            let id = h.insert(same.clone()).unwrap();
+            let list = h.neighbors(id, 0);
+            let others = list.iter().filter(|&&n| n < 300);
+            assert!(others.clone().count() >= 8);
+            assert!(others.clone().all(|&n| n % 2 == 1), "{list:?}");
+        }
+        let found = h.search(&same, 180, 600).unwrap();
+        assert!(found.iter().all(|&(dist, _)| dist == 0.0));
+        assert_eq!(found.iter().filter(|&&(_, id)| id >= 500).count(), 20);
+    }
+
+    /// Under cosine a row is as near to twice itself as to a copy. The first row with its
+    /// vector has none, so it needs links of its own to others, and so do its later copies.
+    #[test]
+    fn a_crowd_at_the_distance_of_a_copy_is_no_reason_to_stay() {
+        let mut rng = 0x2B1D;
+        let mut unit = || (xorshift64(&mut rng) >> 40) as f32 / (1 << 24) as f32 - 0.5;
+        let mut row = || -> Vec<f32> { (0..16).map(|_| unit()).collect() };
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::Cosine,
+            ..HnswParams::default()
+        });
+        let same: Vec<f32> = row();
+        for _ in 0..300 {
+            h.insert(row()).unwrap();
+        }
+        for _ in 0..300 {
+            h.insert(same.iter().map(|x| x * 2.0).collect()).unwrap();
+        }
+        for _ in 0..100 {
+            let id = h.insert(same.clone()).unwrap();
+            let others = h.neighbors(id, 0).iter().filter(|&&n| n < 300);
+            assert!(others.count() >= 8, "{:?}", h.neighbors(id, 0));
+        }
+        let found = h.search(&same, 400, 800).unwrap();
+        assert_eq!(found.iter().filter(|&&(_, id)| id >= 300).count(), 400);
+    }
+
+    /// Ids on disk are addresses, so the new one can be far from all of its copies.
+    #[test]
+    fn the_chain_leads_to_the_nearest_copy() {
+        let h = crowd_in_the_way();
+        for id in [1 << 40, CROWD.into()] {
+            let scratch = &mut Scratch::default();
+            let mut from = |known, met: &[NodeRef]| {
+                nearest_copy(&h, id, &[0.0], 0, known, met.iter().copied(), scratch).unwrap()
+            };
+            let last = Some(NodeRef::from(CROWD - 1));
+            assert_eq!(from(Some(0), &[]), last);
+            assert_eq!(from(None, &[3]), last);
+            // One that is no copy.
+            assert_eq!(from(None, &[ANSWERS.start.into()]), None);
+            assert_eq!(from(None, &[]), None);
+        }
     }
 }
