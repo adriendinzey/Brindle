@@ -697,6 +697,28 @@ mod tests {
         }
     }
 
+    /// The chain is what finds every copy, however many there are. It has to hold under inner
+    /// product too, where a longer row can be nearer than a copy.
+    #[test]
+    fn each_copy_is_linked_to_the_next() {
+        let mut rows = rows(1200, false);
+        let same = rows[0].clone();
+        let copies: Vec<usize> = (0..rows.len()).filter(|i| i % 4 == 1).collect();
+        copies.iter().for_each(|&i| rows[i].clone_from(&same));
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            for (how, graph) in [
+                ("in batches", build(params(metric), 2, (), &rows)),
+                ("one by one", one_by_one(params(metric), &rows)),
+            ] {
+                let leads = |a: usize, b: usize| graph.neighbors(a, 0).contains(&(b as u32));
+                for pair in copies.windows(2) {
+                    let both = leads(pair[0], pair[1]) && leads(pair[1], pair[0]);
+                    assert!(both, "{metric:?}, {how}: {pair:?}");
+                }
+            }
+        }
+    }
+
     /// Rows in tight clusters far apart, which is where a search ends in the wrong one.
     /// Placed by a search alone, some rows are linked to no other of their cluster.
     #[test]

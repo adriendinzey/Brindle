@@ -9,7 +9,8 @@ versions may break).
 ## [Unreleased]
 
 **If a table has many rows with the same vector, `REINDEX` its index.** This lists the
-vectors that more than 30 rows share. If it returns nothing, you have nothing to do:
+vectors that more than 30 rows share. If it returns nothing, you have nothing to do. (For an
+index built `WITH (m = …)` below 16, look for more than `2 * m` rows instead of 30.)
 
 ```sql
 SELECT count(*) AS copies, min(ctid) AS example FROM docs
