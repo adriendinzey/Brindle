@@ -7,7 +7,8 @@
 //!    the batch and among the batch's earlier rows — shared out between threads;
 //! 2. one thread writes those lists, and groups the back-edges by the node they lead
 //!    back from;
-//! 3. every such node's list is extended and pruned — shared out again;
+//! 3. every such node's list is extended and pruned, starting from what the build
+//!    remembers of the last time ([`Memory`]) — shared out again;
 //! 4. one thread writes the results.
 //!
 //! What a step computes depends on the rows and their order, never on which thread
@@ -26,8 +27,8 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::{
-    check_vector, choose_neighbors, list_with, Cand, GraphStore, Hnsw, HnswError, HnswParams,
-    NodeRef, Scratch,
+    check_vector, choose_neighbors, select_neighbors, Cand, GraphStore, Hnsw, HnswError,
+    HnswParams, NodeRef, Scratch, Selection,
 };
 use crate::filter::AttrValue;
 
@@ -46,7 +47,7 @@ const BATCH_ROWS: usize = if cfg!(test) { 64 } else { 512 };
 /// How many lists a thread takes at a time in step 3, where one is quick to do.
 const LISTS_AT_ONCE: usize = 16;
 
-/// Neighbors held in memory in step 3 before they are written: 4 MB of them. A whole
+/// Neighbors held in memory in step 3 before they are written: 8 MB of them. A whole
 /// batch fits at the default parameters. With the densest graphs it could come to
 /// gigabytes, so there the step is taken in parts.
 const NEIGHBORS_HELD: usize = if cfg!(test) { 1 << 11 } else { 1 << 19 };
@@ -73,11 +74,110 @@ pub trait Host {
 /// A [`Host`] with no requests.
 impl Host for () {}
 
+/// What a build remembers of every neighbor list, so that pruning one again costs
+/// little more than looking at what was added to it.
+///
+/// Nearly every new link lands in a full list, most of which was judged the last time
+/// that happened. Finding the same verdicts again took nine in ten of the distances a
+/// build of clustered rows computed. The price is about 140 bytes a row at the default
+/// parameters, until the build is finished.
+#[derive(Default)]
+struct Memory {
+    /// How far each neighbor is from the node whose list it is in, slot for slot beside
+    /// [`Hnsw`]'s `links`.
+    dists: Vec<f32>,
+    /// What the rule said of each list, beside `link_counts`.
+    judged: Vec<Judged>,
+}
+
+/// The part of a neighbor list the rule has been applied to. Neighbors past `all` were
+/// added since, while there was room.
+#[derive(Clone, Copy, Default)]
+struct Judged {
+    /// This many neighbors, at the front of the list, passed.
+    passed: u32,
+    /// This many were judged. The ones that failed come after the ones that passed.
+    all: u32,
+}
+
+impl Memory {
+    /// Make room for the graph's newest nodes.
+    fn grow(&mut self, graph: &Hnsw) {
+        self.dists.resize(graph.links.len(), 0.0);
+        let lists = graph.link_counts.len();
+        self.judged.resize(lists, Judged::default());
+    }
+
+    /// Measure the lists of the first `count` nodes, which were linked without a memory.
+    fn catch_up(&mut self, graph: &Hnsw, count: usize) -> Result<(), HnswError> {
+        for id in 0..count {
+            for layer in 0..graph.levels(id) {
+                let dists = &mut self.dists[graph.layer_slot(id, layer)..];
+                for (dist, &n) in dists.iter_mut().zip(graph.neighbors(id, layer)) {
+                    let n = graph.vector(n as usize);
+                    *dist = graph.metric.distance(graph.vector(id), n)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `id`'s neighbors at `layer` and the rows in `added`, nearest first, each with its
+    /// verdict if it has one. `added` can be in any order, and is used as a buffer.
+    fn candidates<'a>(
+        &'a self,
+        graph: &'a Hnsw,
+        id: usize,
+        layer: usize,
+        added: &'a mut Vec<Cand>,
+    ) -> impl Iterator<Item = (Cand, Option<bool>)> + 'a {
+        let Judged { passed, all } = self.judged[graph.layer_base[id] as usize + layer];
+        let (passed, all) = (passed as usize, all as usize);
+        let ids = graph.neighbors(id, layer);
+        let dists = &self.dists[graph.layer_slot(id, layer)..];
+        let cand = move |i: usize| Cand {
+            dist: dists[i],
+            id: NodeRef::from(ids[i]),
+        };
+        added.extend((all..ids.len()).map(cand));
+        added.sort_unstable();
+        // Three runs, each in order already, so there is nothing left to sort.
+        let mut passed = (0..passed).map(cand).peekable();
+        let mut failed = (passed.len()..all).map(cand).peekable();
+        let mut unjudged = added.iter().copied().peekable();
+        std::iter::from_fn(move || {
+            let first = |a: Option<&Cand>, b: Option<&Cand>| match (a, b) {
+                (Some(a), Some(b)) => a < b,
+                (a, _) => a.is_some(),
+            };
+            let (p, f, u) = (passed.peek(), failed.peek(), unjudged.peek());
+            if first(f, p) && first(f, u) {
+                Some((failed.next()?, Some(false)))
+            } else if first(p, u) {
+                Some((passed.next()?, Some(true)))
+            } else {
+                Some((unjudged.next()?, None))
+            }
+        })
+    }
+}
+
+/// A new link back to a row from a neighbor it chose.
+struct BackEdge {
+    /// The neighbor, whose list the row joins.
+    node: NodeRef,
+    layer: usize,
+    row: NodeRef,
+    /// The same in both directions, so the neighbor need not work it out again.
+    dist: f32,
+}
+
 /// Builds an [`Hnsw`] from rows added in order.
 pub struct GraphBuilder<H: Host = ()> {
     graph: Hnsw,
     /// Nodes `linked..` are stored in `graph` but nothing leads to them yet.
     linked: usize,
+    memory: Memory,
     threads: usize,
     host: H,
 }
@@ -89,6 +189,7 @@ impl<H: Host> GraphBuilder<H> {
         Self {
             graph: Hnsw::new(params),
             linked: 0,
+            memory: Memory::default(),
             threads: threads.max(1),
             host,
         }
@@ -138,35 +239,59 @@ impl<H: Host> GraphBuilder<H> {
             choose_neighbors(graph, vector, graph.levels(id) - 1, &peers, scratch)
         })?;
 
-        // (the node a back-edge leaves, its layer, the new row it leads to)
-        let mut back: Vec<(NodeRef, usize, NodeRef)> = Vec::new();
+        let nothing_known = self.memory.judged.is_empty();
+        self.memory.grow(&self.graph);
+        if nothing_known {
+            self.memory.catch_up(&self.graph, first)?;
+        }
+        let mut back: Vec<BackEdge> = Vec::new();
         for (id, lists) in (first..).zip(&chosen) {
-            for (layer, neighbors) in lists {
-                self.set_neighbors(id, *layer, neighbors);
-                back.extend(neighbors.iter().map(|&n| (n, *layer, id as NodeRef)));
+            for (layer, selected) in lists {
+                let layer = *layer;
+                self.set_list(id, layer, selected);
+                back.extend(selected.list.iter().map(|c| BackEdge {
+                    node: c.id,
+                    layer,
+                    row: id as NodeRef,
+                    dist: c.dist,
+                }));
             }
         }
-        back.sort_unstable();
-        let mut nodes: Vec<_> = back.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).collect();
+        back.sort_unstable_by_key(|e| (e.node, e.layer, e.row));
+        let mut nodes: Vec<_> = back
+            .chunk_by(|a, b| (a.node, a.layer) == (b.node, b.layer))
+            .collect();
         // Any order gives the same lists. In this one, lists worked out in a row belong
         // to nodes near each other, and need many of the same vectors. That made builds
         // of clustered rows a fifth faster on one thread than going node by node.
-        nodes.sort_unstable_by_key(|edges| (edges[0].2, edges[0].1, edges[0].0));
+        nodes.sort_unstable_by_key(|edges| (edges[0].row, edges[0].layer, edges[0].node));
 
         // A list depends on no other, so writing some before the rest are worked out
         // changes nothing.
         let part = (NEIGHBORS_HELD / self.graph.max_degree(0)).max(1);
         for nodes in nodes.chunks(part) {
+            let memory = &self.memory;
             let lists = self.share_out(nodes.len(), LISTS_AT_ONCE, |graph, i, scratch| {
-                let (node, layer, _) = nodes[i][0];
-                let added = nodes[i].iter().map(|&(_, _, row)| row);
+                let BackEdge { node, layer, .. } = nodes[i][0];
+                let id = node as usize;
                 let cap = graph.max_degree(layer);
-                list_with(graph, node, layer, added, cap, scratch)?;
-                Ok(scratch.cand_neighbors.clone())
+                if graph.neighbors(id, layer).len() + nodes[i].len() <= cap {
+                    return Ok(None);
+                }
+                scratch.pruning.clear();
+                scratch.pruning.extend(nodes[i].iter().map(|e| Cand {
+                    dist: e.dist,
+                    id: e.row,
+                }));
+                let candidates = memory.candidates(graph, id, layer, &mut scratch.pruning);
+                select_neighbors(graph, candidates, cap, &mut scratch.base).map(Some)
             })?;
-            for (edges, neighbors) in nodes.iter().zip(&lists) {
-                let (node, layer, _) = edges[0];
-                self.set_neighbors(node as usize, layer, neighbors);
+            for (edges, pruned) in nodes.iter().zip(&lists) {
+                let BackEdge { node, layer, .. } = edges[0];
+                match pruned {
+                    Some(kept) => self.set_list(node as usize, layer, kept),
+                    None => self.append(node as usize, layer, edges),
+                }
             }
         }
 
@@ -181,9 +306,29 @@ impl<H: Host> GraphBuilder<H> {
         Ok(())
     }
 
-    fn set_neighbors(&mut self, id: usize, layer: usize, neighbors: &[NodeRef]) {
-        let ids: Vec<u32> = neighbors.iter().map(|&n| n as u32).collect();
+    /// Replace a node's list with one the rule has just been applied to.
+    fn set_list(&mut self, id: usize, layer: usize, selected: &Selection) {
+        let ids: Vec<u32> = selected.ids().map(|n| n as u32).collect();
         self.graph.set_neighbors(id, layer, &ids);
+        let from = self.graph.layer_slot(id, layer);
+        for (dist, cand) in self.memory.dists[from..].iter_mut().zip(&selected.list) {
+            *dist = cand.dist;
+        }
+        self.memory.judged[self.graph.layer_base[id] as usize + layer] = Judged {
+            passed: selected.passed as u32,
+            all: selected.list.len() as u32,
+        };
+    }
+
+    /// Add to a node's list, which has room for all of `edges`.
+    fn append(&mut self, id: usize, layer: usize, edges: &[BackEdge]) {
+        let list = self.graph.layer_base[id] as usize + layer;
+        let from = self.graph.layer_slot(id, layer) + self.graph.link_counts[list] as usize;
+        for (slot, edge) in (from..).zip(edges) {
+            self.graph.links[slot] = edge.row as u32;
+            self.memory.dists[slot] = edge.dist;
+        }
+        self.graph.link_counts[list] += edges.len() as u32;
     }
 
     /// `[task(0), task(1), …, task(count - 1)]`, worked out by all the threads,
@@ -389,6 +534,92 @@ mod tests {
 
     /// Rows in tight clusters far apart, which is where a search ends in the wrong one.
     /// Placed by a search alone, some rows are linked to no other of their cluster.
+    /// Rows of every awkward kind: many alike, some at equal distances, and some without
+    /// a direction, which have no cosine distance to anything.
+    fn awkward_rows() -> Vec<Vec<f32>> {
+        let mut rows = rows(ROWS, false);
+        for i in 0..rows.len() {
+            match i % 10 {
+                0 => rows[i] = rows[i % 7].clone(),
+                1 => rows[i] = vec![0.0; DIM],
+                2 => rows[i].iter_mut().for_each(|x| *x = x.round()),
+                _ => {}
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn remembering_verdicts_does_not_change_the_graph() {
+        for (metric, m, gamma, rows) in [
+            (Metric::L2, 16, 1.0, awkward_rows()),
+            (Metric::Cosine, 16, 1.0, awkward_rows()),
+            (Metric::InnerProduct, 4, 1.0, awkward_rows()),
+            (Metric::L2, 4, 2.5, rows(ROWS, false)),
+            (Metric::Cosine, 4, 1.0, rows(ROWS, true)),
+        ] {
+            let params = HnswParams {
+                m,
+                gamma,
+                ..params(metric)
+            };
+            let mut builder = GraphBuilder::new(params, 3, ());
+            let mut forgetful = GraphBuilder::new(params, 1, ());
+            for row in rows {
+                builder.add(row.clone(), Vec::new()).expect("a good row");
+                forgetful.add(row, Vec::new()).expect("a good row");
+                forgetful.memory.judged.fill(Judged::default());
+            }
+            let graph = builder.finish().expect("a graph").to_bytes();
+            let forgetful = forgetful.finish().expect("a graph").to_bytes();
+            assert!(graph == forgetful, "{metric:?}, m {m}, gamma {gamma}");
+        }
+    }
+
+    #[test]
+    fn a_build_remembers_its_lists_as_they_are() {
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let mut builder = GraphBuilder::new(params(metric), 1, ());
+            for row in awkward_rows() {
+                builder.add(row, Vec::new()).expect("a good row");
+            }
+            builder.link_batch().expect("a batch");
+            let (graph, memory) = (&builder.graph, &builder.memory);
+            let mut judged = 0;
+            for id in 0..graph.len() {
+                for layer in 0..graph.levels(id) {
+                    let dists = &memory.dists[graph.layer_slot(id, layer)..];
+                    let neighbors = graph.neighbors(id, layer);
+                    let mut list = Vec::new();
+                    for (&n, dist) in neighbors.iter().zip(dists) {
+                        let (a, b) = (graph.vector(id), graph.vector(n as usize));
+                        let d = metric.distance(a, b).expect("equal dimensions");
+                        assert!(d.to_bits() == dist.to_bits() || d.is_nan() && dist.is_nan());
+                        list.push(Cand {
+                            dist: d,
+                            id: n.into(),
+                        });
+                    }
+                    let known = memory.judged[graph.layer_base[id] as usize + layer];
+                    list.truncate(known.all as usize);
+                    judged += list.len();
+                    let was: Vec<NodeRef> = list.iter().map(|c| c.id).collect();
+                    list.sort_unstable();
+                    let fresh = list.into_iter().map(|c| (c, None));
+                    let cap = graph.max_degree(layer);
+                    let again = select_neighbors(graph, fresh, cap, &mut Vec::new())
+                        .expect("a list of nodes there are");
+                    assert_eq!(again.passed, known.passed as usize);
+                    assert_eq!(again.ids().collect::<Vec<_>>(), was);
+                }
+            }
+            assert!(
+                judged > graph.len(),
+                "{metric:?}: hardly anything was judged"
+            );
+        }
+    }
+
     #[test]
     fn a_batch_strands_fewer_rows_than_single_inserts() {
         const CLUSTERS: usize = 16;
