@@ -1752,7 +1752,7 @@ fn search_layer<S: GraphStore>(
     let mut found = walk_layer(
         store, query, starts, ef, layer, predicate, false, tr, scratch, m,
     )?;
-    if !is_crowded(store, &found, ef, tr, &mut scratch.selecting)? {
+    if !is_crowded(store, query, &found, ef, tr, &mut scratch.selecting)? {
         return Ok(found);
     }
     tr.refill(ef);
@@ -1778,6 +1778,7 @@ fn search_layer<S: GraphStore>(
 /// a look at a few of the distances.
 fn is_crowded<S: GraphStore>(
     store: &S,
+    query: &[f32],
     found: &[Cand],
     ef: usize,
     tr: &Traversal,
@@ -1788,16 +1789,16 @@ fn is_crowded<S: GraphStore>(
     if found.len() < ef.max(2) || changes.take(few).count() >= few {
         return Ok(false);
     }
-    // An insert that finds copies of its own row is where it belongs.
-    if tr.own == Some(found[0].dist) {
-        return Ok(false);
-    }
     // Different rows can be at one distance too, most of all if they hold small whole
     // numbers. A search among those can go on.
     let Selecting { vector, tied } = selecting;
     tied.clear();
     for cand in found {
         store.load_vector(cand.id, vector)?;
+        // An insert that finds a copy of its own row is where it belongs.
+        if tr.own == Some(cand.dist) && vector == query {
+            return Ok(false);
+        }
         let print = fingerprint(vector);
         if !tied.contains(&print) {
             tied.push(print);
@@ -5524,6 +5525,33 @@ mod tests {
         let found = h.search(&same, 180, 600).unwrap();
         assert!(found.iter().all(|&(dist, _)| dist == 0.0));
         assert_eq!(found.iter().filter(|&&(_, id)| id >= 500).count(), 20);
+    }
+
+    /// Under cosine a row is as near to twice itself as to a copy. The first row with its
+    /// vector has none, so it needs links of its own to others, and so do its later copies.
+    #[test]
+    fn a_crowd_at_the_distance_of_a_copy_is_no_reason_to_stay() {
+        let mut rng = 0x2B1D;
+        let mut unit = || (xorshift64(&mut rng) >> 40) as f32 / (1 << 24) as f32 - 0.5;
+        let mut row = || -> Vec<f32> { (0..16).map(|_| unit()).collect() };
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::Cosine,
+            ..HnswParams::default()
+        });
+        let same: Vec<f32> = row();
+        for _ in 0..300 {
+            h.insert(row()).unwrap();
+        }
+        for _ in 0..300 {
+            h.insert(same.iter().map(|x| x * 2.0).collect()).unwrap();
+        }
+        for _ in 0..100 {
+            let id = h.insert(same.clone()).unwrap();
+            let others = h.neighbors(id, 0).iter().filter(|&&n| n < 300);
+            assert!(others.count() >= 8, "{:?}", h.neighbors(id, 0));
+        }
+        let found = h.search(&same, 400, 800).unwrap();
+        assert_eq!(found.iter().filter(|&&(_, id)| id >= 300).count(), 400);
     }
 
     /// Ids on disk are addresses, so the new one can be far from all of its copies.
