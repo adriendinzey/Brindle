@@ -622,7 +622,9 @@ what the code does today:
    state) last.
 5. WAL-log the fork with `log_newpage_range`, as the build path already does.
 
-The build still holds the whole graph in memory, unchanged from today. Making
+The build still holds the whole graph in memory, unchanged from today. Until the graph is
+finished it also holds each link's distance and which links the selection rule has already
+judged, about 140 bytes a row at `m = 16`, so that pruning a list does not start over. Making
 build spill to disk under `maintenance_work_mem` is a separate, later concern.
 
 `ambuildempty` writes a metapage-only image (no elements, entry point invalid)

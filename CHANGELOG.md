@@ -8,6 +8,15 @@ versions may break).
 
 ## [Unreleased]
 
+### Changed
+
+- **Index builds are faster:** 40% less time for 100 000 clustered rows and 22% less for a
+  million SIFT vectors, at the default settings. That is now as fast as pgvector or faster on
+  all three benchmark data sets. The index comes out the same, byte for byte, so there is
+  nothing to gain from a `REINDEX`. A build uses more memory while it runs, about 120 MB for
+  a million rows. [docs/BENCHMARKS.md](docs/BENCHMARKS.md#what-a-build-remembers) has the
+  figures.
+
 ## [0.5.0] - 2026-12-28
 
 Searches that find the right cluster, on the indexes you already have, and an index that
