@@ -8,6 +8,25 @@ versions may break).
 
 ## [Unreleased]
 
+**If a table has many rows with the same vector, `REINDEX` its index.** This lists the
+vectors that more than 30 rows share. If it returns nothing, you have nothing to do:
+
+```sql
+SELECT count(*) AS copies, min(ctid) AS example FROM docs
+GROUP BY embedding::text HAVING count(*) > 30 ORDER BY copies DESC LIMIT 10;
+```
+
+### Fixed
+
+- **Rows with the same vector are all found, and no longer hide other rows.** Boilerplate
+  text, default values and documents loaded twice all give such rows. Past the first 30 to
+  50, a search could not find them whatever `brindle.ef_search` was, and a search for
+  something else could end among them and return nothing else. With 1 000 identical rows
+  among 100 000, a search now finds all 1 000 instead of 46, and recall@10 for other queries
+  is 0.995 instead of 0.869. An index built by an earlier version stays as it was until a
+  `REINDEX`, and does not find copies inserted since either. Tables without such rows get
+  the same index as before and the same answers.
+
 ### Changed
 
 - **Index builds are faster:** 40% less time for 100 000 clustered rows and 22% less for a
