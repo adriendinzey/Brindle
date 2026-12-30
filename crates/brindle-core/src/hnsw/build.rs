@@ -135,10 +135,7 @@ impl Memory {
         let (passed, all) = (passed as usize, all as usize);
         let ids = graph.neighbors(id, layer);
         let dists = &self.dists[graph.layer_slot(id, layer)..];
-        let cand = move |i: usize| Cand {
-            dist: dists[i],
-            id: NodeRef::from(ids[i]),
-        };
+        let cand = move |i: usize| Cand::new(dists[i], NodeRef::from(ids[i]));
         added.extend((all..ids.len()).map(cand));
         added.sort_unstable();
         // Three runs, each in order already, so there is nothing left to sort.
@@ -233,10 +230,11 @@ impl<H: Host> GraphBuilder<H> {
             let mut peers = Vec::with_capacity(i);
             for peer in first..id {
                 let dist = graph.metric.distance(vector, graph.vector(peer))?;
-                let id = peer as NodeRef;
-                peers.push((Cand { dist, id }, graph.levels(peer) - 1));
+                let cand = Cand::new(dist, peer as NodeRef);
+                peers.push((cand, graph.levels(peer) - 1));
             }
-            choose_neighbors(graph, vector, graph.levels(id) - 1, &peers, scratch)
+            let level = graph.levels(id) - 1;
+            choose_neighbors(graph, id as NodeRef, vector, level, &peers, scratch)
         })?;
 
         let nothing_known = self.memory.judged.is_empty();
@@ -279,12 +277,14 @@ impl<H: Host> GraphBuilder<H> {
                     return Ok(None);
                 }
                 scratch.pruning.clear();
-                scratch.pruning.extend(nodes[i].iter().map(|e| Cand {
-                    dist: e.dist,
-                    id: e.row,
-                }));
+                let edges = nodes[i].iter();
+                scratch
+                    .pruning
+                    .extend(edges.map(|e| Cand::new(e.dist, e.row)));
                 let candidates = memory.candidates(graph, id, layer, &mut scratch.pruning);
-                select_neighbors(graph, candidates, cap, &mut scratch.base).map(Some)
+                let base = graph.vector(id);
+                let selecting = &mut scratch.selecting;
+                select_neighbors(graph, node, base, candidates, cap, selecting).map(Some)
             })?;
             for (edges, pruned) in nodes.iter().zip(&lists) {
                 let BackEdge { node, layer, .. } = edges[0];
@@ -595,10 +595,7 @@ mod tests {
                         let (a, b) = (graph.vector(id), graph.vector(n as usize));
                         let d = metric.distance(a, b).expect("equal dimensions");
                         assert!(d.to_bits() == dist.to_bits() || d.is_nan() && dist.is_nan());
-                        list.push(Cand {
-                            dist: d,
-                            id: n.into(),
-                        });
+                        list.push(Cand::new(d, n.into()));
                     }
                     let known = memory.judged[graph.layer_base[id] as usize + layer];
                     list.truncate(known.all as usize);
@@ -607,7 +604,9 @@ mod tests {
                     list.sort_unstable();
                     let fresh = list.into_iter().map(|c| (c, None));
                     let cap = graph.max_degree(layer);
-                    let again = select_neighbors(graph, fresh, cap, &mut Vec::new())
+                    let (node, base) = (id as NodeRef, graph.vector(id));
+                    let mut selecting = super::super::Selecting::default();
+                    let again = select_neighbors(graph, node, base, fresh, cap, &mut selecting)
                         .expect("a list of nodes there are");
                     assert_eq!(again.passed, known.passed as usize);
                     assert_eq!(again.ids().collect::<Vec<_>>(), was);
