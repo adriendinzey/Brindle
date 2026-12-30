@@ -135,7 +135,10 @@ impl Memory {
         let (passed, all) = (passed as usize, all as usize);
         let ids = graph.neighbors(id, layer);
         let dists = &self.dists[graph.layer_slot(id, layer)..];
-        let cand = move |i: usize| Cand::new(dists[i], NodeRef::from(ids[i]));
+        let cand = move |i: usize| Cand {
+            dist: dists[i],
+            id: NodeRef::from(ids[i]),
+        };
         added.extend((all..ids.len()).map(cand));
         added.sort_unstable();
         // Three runs, each in order already, so there is nothing left to sort.
@@ -230,8 +233,8 @@ impl<H: Host> GraphBuilder<H> {
             let mut peers = Vec::with_capacity(i);
             for peer in first..id {
                 let dist = graph.metric.distance(vector, graph.vector(peer))?;
-                let cand = Cand::new(dist, peer as NodeRef);
-                peers.push((cand, graph.levels(peer) - 1));
+                let id = peer as NodeRef;
+                peers.push((Cand { dist, id }, graph.levels(peer) - 1));
             }
             let level = graph.levels(id) - 1;
             choose_neighbors(graph, id as NodeRef, vector, level, &peers, scratch)
@@ -278,9 +281,10 @@ impl<H: Host> GraphBuilder<H> {
                 }
                 scratch.pruning.clear();
                 let edges = nodes[i].iter();
-                scratch
-                    .pruning
-                    .extend(edges.map(|e| Cand::new(e.dist, e.row)));
+                scratch.pruning.extend(edges.map(|e| Cand {
+                    dist: e.dist,
+                    id: e.row,
+                }));
                 let candidates = memory.candidates(graph, id, layer, &mut scratch.pruning);
                 let base = graph.vector(id);
                 let selecting = &mut scratch.selecting;
@@ -593,7 +597,10 @@ mod tests {
                         let (a, b) = (graph.vector(id), graph.vector(n as usize));
                         let d = metric.distance(a, b).expect("equal dimensions");
                         assert!(d.to_bits() == dist.to_bits() || d.is_nan() && dist.is_nan());
-                        list.push(Cand::new(d, n.into()));
+                        list.push(Cand {
+                            dist: d,
+                            id: n.into(),
+                        });
                     }
                     let known = memory.judged[graph.layer_base[id] as usize + layer];
                     list.truncate(known.all as usize);
