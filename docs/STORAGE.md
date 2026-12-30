@@ -645,6 +645,9 @@ paged `GraphStore`:
    4 go on to compare the same nodes with each other many times over: about
    16 000 distances among 1 700 nodes at `m = 16`. The writer lock is what makes
    that safe — no tombstone can change under it — so a scan must not do the same.
+   If the search meets rows with the same vector, the insert also follows their links to the
+   one with the nearest id, at most 256 per layer, and considers that one's neighbors too.
+   Only that row and those next to it will link back.
 3. Allocate and write the node (`add_node`): one **empty** neighbor chunk per
    layer, then the element tuple naming them (heap TID, attributes, vector,
    `neighbor_ptr[]`). Chunks before the element that points at them, so a write
