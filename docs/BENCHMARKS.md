@@ -49,7 +49,7 @@ this file should ever gate a merge.
 
 | | |
 |---|---|
-| Version | 0.5.0 |
+| Version | 0.5.0. Build times are of the code after it, which [prunes with less work](#what-a-build-remembers) and builds the same index |
 | Machine | Intel i7-9700K @ 3.6 GHz, 8 cores, 15 GB RAM, WSL2 (kernel 6.18) |
 | PostgreSQL | 17.10, built by `scripts/bench_postgres.sh`: `-O2`, no assertions. Default `postgresql.conf` except `shared_buffers = 1GB` (below) |
 | pgvector | 0.8.0, its default build flags |
@@ -87,8 +87,8 @@ locally dense, globally separated.
 | 128 | 0.65 ms | 1.19 ms | 1.000 |
 | 256 | 0.88 ms | 1.74 ms | 1.000 |
 
-Build: **12.8 s** at the default settings, which let two threads help the backend's
-own, and 34.6 s without them (means of six runs). Index: **73 MB** (heap: 56 MB).
+Build: **8.8 s** at the default settings, which let two threads help the backend's
+own (the middle of six runs), and 20.2 s without them (the mean of two). Index: **73 MB** (heap: 56 MB).
 
 Every query reads the index through the shared buffer cache. The table is warm in
 the ordinary Postgres sense: the index fits in `shared_buffers` and the sweep runs
@@ -116,7 +116,7 @@ Every component independent and uniform.
 | 128 | 2.21 ms | 3.36 ms | 0.517 |
 | 256 | 4.20 ms | 5.28 ms | 0.672 |
 
-Build: **23.9 s** at the default settings, 69.2 s on one thread. Index: **73 MB**.
+Build: **18.7 s** at the default settings, 49.9 s on one thread. Index: **73 MB**.
 
 Recall of 0.14 looks like a broken index. It isn't. In 128 uniform dimensions
 distances concentrate: the benchmark measures it directly, and the 1000th
@@ -144,8 +144,8 @@ The clustered fixture is not generated that way and is the same everywhere.
 
 ## What changed since 0.1.0
 
-Three things since 0.2.0 are described below the table: reading each row once, the
-parallel build, and two ways down instead of one. The table itself compares the released 0.1.0 with the code that became
+Four things since 0.2.0 are described below the table: reading each row once, the
+parallel build, what a build remembers, and two ways down instead of one. The table itself compares the released 0.1.0 with the code that became
 0.2.0, on the same server, the same night, runs alternating. Clustered fixture:
 
 | | 0.1.0 | 0.2.0 |
@@ -206,12 +206,12 @@ After 0.3.0, a build can use several threads. Past the first 1000 rows it links 
 
 | | one thread | two helpers (default) | |
 |---|---|---|---|
-| 100 000 rows, clustered | 33.7 s | **13.2 s** | 2.6× |
-| 100 000 rows, uniform | 68.5 s | **24.1 s** | 2.8× |
-| SIFT1M | 722 s | **252 s** | 2.9× |
+| 100 000 rows, clustered | 20.2 s | **8.8 s** | 2.3× |
+| 100 000 rows, uniform | 49.9 s | **18.7 s** | 2.7× |
+| SIFT1M | 532 s | **204 s** | 2.6× |
 
-Each is the mean of two builds, except SIFT1M on one thread, which was built once. Seven
-helpers built the clustered fixture in 7.4 s with 0.4.0 (one-off).
+With helpers, the generated rows are the middle of six builds and SIFT1M is the mean of two.
+On one thread they are the mean of two, and SIFT1M was built once.
 
 **Every build of the same rows gives the same index,** byte for byte. In 0.4.0 one without
 helpers still linked rows one at a time, as 0.3.0 did, and its index found less: recall at
@@ -227,10 +227,10 @@ cluster when linked one at a time, and 7 to 15 with batches (five seeds, outside
 Postgres). With that comparison turned off, batches found no more than single rows did.
 The next section is about the search itself.
 
-**What it costs without helpers.** 0.4.0 and the code after it took turns on the same
-tables, twice each on the generated rows and once on SIFT1M:
+**What batches cost without helpers.** 0.4.0 and the code that became 0.5.0 took turns on
+the same tables, twice each on the generated rows and once on SIFT1M:
 
-| | 0.4.0 | now |
+| | 0.4.0 | 0.5.0 |
 |---|---|---|
 | clustered, one thread | 34.4 – 35.7 s | 34.2 – 35.4 s |
 | clustered, two helpers | 15.1 – 15.9 s | **13.3 – 13.5 s** |
@@ -239,14 +239,15 @@ tables, twice each on the generated rows and once on SIFT1M:
 | SIFT1M, one thread | **763 s** | 816 s |
 | SIFT1M, two helpers | 266 s | 256 s |
 
-So a million rows take 7% longer on one thread, for an index that finds the same there.
-That is the price of a setting not deciding what an index finds, and only a server with
-parallelism turned off pays it. The two one-thread builds of SIFT1M ran side by side.
+So a million rows took 7% longer on one thread, for an index that finds the same there.
+That was the price of a setting not deciding what an index finds, and only a server with
+parallelism turned off paid it. The next section more than makes up for it. The two
+one-thread builds of SIFT1M ran side by side.
 Build times here move by up to a fifth from one day to another, pgvector's too, so
 compare figures within a table and not between them.
 
 Batches save work as well as adding some. A row that many new ones link to has its list
-pruned once for the whole batch, and lists that need the same vectors are now pruned one
+pruned once for the whole batch, and lists that need the same vectors are pruned one
 after another, while those are still in the processor's cache.
 
 **One kind of search got slower with batches.** Both graphs were compared with the queries
@@ -254,6 +255,40 @@ taking turns, unfiltered and with four filters, at `ef_search` 64 and 256 (one-o
 timed passes). In nine of the ten cases the pages read were within 2% and the median time
 within 7% either way. The tenth, scattered matches at 1% with `ef_search` 256, read 9%
 more pages and took 26% longer.
+
+### What a build remembers
+
+Nearly every new link lands in a full neighbour list, which is then pruned: of its
+neighbours and the new one, keep those that lead in different directions. Up to 0.5.0 each
+prune started from nothing. It worked out every distance in the list and compared the
+neighbours with each other again, though most of them had been judged the time before.
+That was nine in ten of the distances a build of clustered rows computed. A build now keeps
+those distances and verdicts, and looks only at what is new and what that may have changed.
+
+**The index is the same,** byte for byte, so nothing else on this page moves. 0.5.0, the code
+after it and pgvector took turns on the same tables:
+
+| | 0.5.0 | now | | pgvector |
+|---|---|---|---|---|
+| clustered, two helpers | 14.8 s | **8.8 s** | −40% | 10.0 s |
+| clustered, one process | 34.9 s | **20.2 s** | −42% | 25.7 s |
+| uniform, two helpers | 25.3 s | **18.7 s** | −26% | 23.5 s |
+| uniform, one process | 70.5 s | **49.9 s** | −29% | 64.6 s |
+| SIFT1M, two helpers | 261 s | **204 s** | −22% | 206 s |
+| SIFT1M, one process | 705 s* | 532 s | −25% | **525 s** |
+
+Two helpers on the generated rows are the middle of six builds each, one process the mean of
+two. SIFT1M with helpers is the mean of two (0.5.0: one), and one process one build each.
+\* Two days earlier, so that row is a rougher comparison than the others. Another project was
+running tests on the machine during the six rounds; builds with helpers varied by up to a
+third, and the new code was the fastest of the three in all but one of the twelve rounds.
+
+**It costs memory while building:** 802 MB at the peak for SIFT1M where it was 685 MB, so
+about 120 bytes a row at the default `m`. pgvector's build on one process peaked at 1172 MB.
+It is freed before the index is written.
+
+Rows that arrive sorted by cluster gain least, about 5% in a trial outside Postgres: many new
+links reach each list at once there, so few prunes repeat.
 
 ### Two ways down instead of one
 
@@ -380,7 +415,7 @@ of 0.2.0 was made: the released 0.2.1, 0.3.0 and 0.4.0, run in turn with this ve
 a tenfold growth neither column rises. A single-row statement costs more because it
 is a transaction of its own, and waits for its commit to reach disk.
 
-A row still costs about five times what an in-memory build spends on it (the same
+A row still costs about five times what an in-memory build spent on it in 0.5.0 (the same
 run's 2 000-row build took 242 ms on one thread, about 0.12 ms a row), and writers to
 one index queue behind each other. So a bulk load is still faster as `COPY` followed
 by `CREATE INDEX` than as inserts into an existing index.
@@ -408,8 +443,8 @@ side, which makes a comparison partly a comparison of protocols.
 
 | | Brindle | pgvector |
 |---|---|---|
-| build, default settings (two helpers) | 12.8 s | **10.5 s** |
-| build, `max_parallel_maintenance_workers = 0` | 34.6 s | **22.2 s** |
+| build, default settings (two helpers) | **8.8 s** | 10.0 s |
+| build, `max_parallel_maintenance_workers = 0` | **20.2 s** | 25.7 s |
 | index size | **73 MB** | 79 MB |
 
 **Latency at equal `ef_search`: level at a small beam, behind as it grows.** Brindle
@@ -425,9 +460,9 @@ at 64 and 11–14% at 256, in three repeats on these same rows, with 0.2.0. Whet
 query is planned each time or its plan reused makes no difference to that: planning
 costs either engine 0.03 to 0.04 ms.
 
-**Build: 21% slower** with the settings both engines ship with, and 1.6× on one process
-each. The engines took turns, six builds of each kind, and the table has the means. An
-earlier session had 14% and 1.4×. pgvector's helpers are Postgres parallel workers, Brindle's are
+**Build: 12% faster** with the settings both engines ship with, and 21% on one process
+each. It was 21% slower and 1.6× before a build [remembered its
+prunes](#what-a-build-remembers), which says how these were measured. pgvector's helpers are Postgres parallel workers, Brindle's are
 threads of the one backend, and the same setting limits both.
 
 **Index size: Brindle's is about 8% smaller.**
@@ -484,9 +519,9 @@ Latency follows the same pattern as the clustered fixture: 1.19 ms against 1.04 
 at `ef_search = 64`.
 
 On one process both sides also build at least twice as slowly on this fixture (Brindle
-69.2 s against 34.6 s; pgvector 58.2 s against 22.2 s): structure makes neighbour
+49.9 s against 20.2 s; pgvector 64.6 s against 25.7 s): structure makes neighbour
 selection converge faster, for both implementations. With the default helpers the two
-take 23.9 s and 21.2 s.
+take 18.7 s and 23.5 s.
 
 ### Ways this comparison is still not apples to apples
 
@@ -538,15 +573,15 @@ BENCH_PGRX_HOME=~/.pgrx-bench scripts/bench_ann.sh   # about 35 minutes, under 8
 
 | | Brindle | pgvector |
 |---|---|---|
-| build, default settings (two helpers) | 255 s | **207 s** |
-| build, one process | 705 s | **510 s** |
+| build, default settings (two helpers) | 204 s | 206 s |
+| build, one process | 532 s | 525 s |
 | index size | **726 MB** | 782 MB |
 
 **The same recall, a little over 10% slower.** At equal `ef_search` the two are within half
 a point of recall of each other everywhere, and Brindle's median latency is 9–15% higher
 at the eleven points measured, most at the smallest. It was 9–11% the time before, when a
-search still had [one way down](#two-ways-down-instead-of-one). The build is 23% slower,
-and 1.4× on one process. This is
+search still had [one way down](#two-ways-down-instead-of-one). Builds take
+as long as each other. This is
 the job pgvector is built for, and Brindle's design does nothing extra for it. How much
 of the gap comes from that design is not known: pgvector is also compiled for this
 processor and Brindle is not ([the
@@ -554,8 +589,10 @@ asymmetries](#ways-this-comparison-is-still-not-apples-to-apples) apply here too
 
 How it was measured:
 
-- **Build times** are of one build of each kind, with nothing beside it. The night before,
-  two builds of each engine with helpers took 256 and 249 s, and 200 and 202 s.
+- **Build times** were measured two days after the searches, with [the code after
+  0.5.0](#what-a-build-remembers), which builds the same index. With helpers they are the mean
+  of two builds of each engine, taking turns: 213 and 194 s, 211 and 201 s. On one process
+  each was built once.
 - **Recall** is over all 10 000 queries. A returned row counts as right when it is
   as near as the true tenth neighbour, not when its id is in the published list:
   SIFT's vectors hold small integers and tie often. That is the ann-benchmarks rule.
@@ -819,10 +856,8 @@ and § 2(d).
 - **Two smaller page re-reads in the scan.** It looks up the heap address of every
   row it found before any is asked for, and reads a node again to learn where its
   neighbor list is.
-- **Cheaper pruning.** On the clustered fixture three threads spent 8.8 of 14.2 s
-  cutting full neighbour lists back to size, and computed most distances for that again
-  each time (one-off, outside Postgres). A better order has since saved about 2 s of it.
-  pgvector remembers the distances.
+- **Cheaper inserts.** A build remembers what it found out about each neighbour list. An
+  insert into an existing index still judges every list it changes from the start.
 - **Smaller inline attributes.** Every value takes nine bytes beside every edge,
   and most are small integers. Packing them would shrink an index with attribute
   columns, and with it the cost to unfiltered queries.

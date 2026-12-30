@@ -1859,33 +1859,64 @@ fn keep_nearest(nearest: &mut Vec<Cand>, cand: Cand) {
     }
 }
 
+/// A neighbor list as [`select_neighbors`] leaves it.
+struct Selection {
+    /// First the neighbors that passed the rule, then the leftovers there was room for,
+    /// both nearest first.
+    list: Vec<Cand>,
+    /// How many passed.
+    passed: usize,
+}
+
+impl Selection {
+    fn ids(&self) -> impl Iterator<Item = NodeRef> + '_ {
+        self.list.iter().map(|c| c.id)
+    }
+}
+
 /// Malkov's neighbor-selection heuristic (Alg. 4): prefer candidates closer to
 /// the base than to any already-selected neighbor (keeps the graph diverse and
 /// navigable), backfilling with the nearest leftovers up to `m`.
 ///
+/// `candidates` come nearest first, each with whether it passed the last time, if the
+/// rule was applied to this list before and everything that passed then is a candidate
+/// again. That saves comparisons and never changes the answer: a verdict stands until
+/// something new passes, or something that had passed no longer does.
+///
 /// `base_buf` holds one candidate's vector while it is compared to the selected
 /// set — the reason [`GraphStore::load_vector`] exists.
-fn select_neighbors_heuristic<S: GraphStore>(
+fn select_neighbors<S: GraphStore>(
     store: &S,
-    candidates: &[Cand],
+    candidates: impl IntoIterator<Item = (Cand, Option<bool>)>,
     m: usize,
     base_buf: &mut Vec<f32>,
-) -> Result<Vec<NodeRef>, S::Error> {
-    let mut sorted = candidates.to_vec();
-    sorted.sort_unstable(); // ascending by distance to the base
-    let mut selected: Vec<NodeRef> = Vec::with_capacity(m);
+) -> Result<Selection, S::Error> {
+    let mut list: Vec<Cand> = Vec::with_capacity(m);
+    let mut leftovers: Vec<Cand> = Vec::with_capacity(m);
+    // Those in `list` that had not passed before, and whether one that had is missing.
+    let mut new: Vec<Cand> = Vec::new();
+    let mut missing = false;
 
-    for cand in &sorted {
-        if selected.len() >= m {
+    for (cand, before) in candidates {
+        if list.len() >= m {
             break;
         }
+        let rivals = match before {
+            // It passed beside all the others that had.
+            Some(true) => &new,
+            // What it failed beside is nearer than it, and still in the list.
+            Some(false) if !missing => {
+                leftovers.push(cand);
+                continue;
+            }
+            _ => &list,
+        };
         let mut keep = true;
-        // A candidate with nothing yet selected is kept without a comparison, so
-        // its vector is only loaded once the selected set is non-empty.
-        if !selected.is_empty() {
+        // A candidate with nothing to be compared to is kept without loading its vector.
+        if !rivals.is_empty() {
             store.load_vector(cand.id, base_buf)?;
-            for &r in &selected {
-                let d = store.distance(base_buf, r)?;
+            for r in rivals {
+                let d = store.distance(base_buf, r.id)?;
                 if is_nearer(d, cand.dist) {
                     keep = false;
                     break;
@@ -1893,22 +1924,20 @@ fn select_neighbors_heuristic<S: GraphStore>(
             }
         }
         if keep {
-            selected.push(cand.id);
+            list.push(cand);
+            if before != Some(true) {
+                new.push(cand);
+            }
+        } else {
+            leftovers.push(cand);
+            missing |= before == Some(true);
         }
     }
 
-    if selected.len() < m {
-        for cand in &sorted {
-            if selected.len() >= m {
-                break;
-            }
-            if !selected.contains(&cand.id) {
-                selected.push(cand.id);
-            }
-        }
-    }
-
-    Ok(selected)
+    let passed = list.len();
+    leftovers.truncate(m - passed);
+    list.append(&mut leftovers);
+    Ok(Selection { list, passed })
 }
 
 /// Leave in `scratch.cand_neighbors` what `node`'s list at `layer` becomes once
@@ -1932,8 +1961,11 @@ fn list_with<S: GraphStore>(
             let d = store.distance(&scratch.base, nn)?;
             scratch.pruning.push(Cand { dist: d, id: nn });
         }
-        scratch.cand_neighbors =
-            select_neighbors_heuristic(store, &scratch.pruning, max_deg, &mut scratch.base)?;
+        scratch.pruning.sort_unstable();
+        let candidates = scratch.pruning.iter().map(|&cand| (cand, None));
+        let kept = select_neighbors(store, candidates, max_deg, &mut scratch.base)?;
+        scratch.cand_neighbors.clear();
+        scratch.cand_neighbors.extend(kept.ids());
     }
     Ok(())
 }
@@ -1950,7 +1982,7 @@ fn choose_neighbors<S: GraphStore>(
     level: usize,
     peers: &[(Cand, usize)],
     scratch: &mut Scratch,
-) -> Result<Vec<(usize, Vec<NodeRef>)>, S::Error> {
+) -> Result<Vec<(usize, Selection)>, S::Error> {
     let params = store.params();
     let entry = store.entry();
     // Nothing has a neighbor above the highest node there is.
@@ -2006,11 +2038,12 @@ fn choose_neighbors<S: GraphStore>(
         if !peers.is_empty() {
             let here = peers.iter().filter(|&&(_, level)| lc <= level);
             found.extend(here.map(|&(cand, _)| cand));
-            found.sort_unstable();
-            found.truncate(params.ef_construction);
         }
+        found.sort_unstable();
+        found.truncate(params.ef_construction);
+        let candidates = found.into_iter().map(|cand| (cand, None));
         let selected =
-            select_neighbors_heuristic(store, &found, params.max_degree(lc), &mut scratch.base)?;
+            select_neighbors(store, candidates, params.max_degree(lc), &mut scratch.base)?;
         chosen.push((lc, selected));
     }
     Ok(chosen)
@@ -2204,6 +2237,10 @@ pub fn insert_into<S: GraphStoreMut>(
     // reachable at a layer until its back-edges there are written.
     let mut scratch = Scratch::default();
     let chosen = choose_neighbors(store, vector, level, &[], &mut scratch)?;
+    let chosen: Vec<(usize, Vec<NodeRef>)> = chosen
+        .into_iter()
+        .map(|(lc, selected)| (lc, selected.ids().collect()))
+        .collect();
     for (lc, selected) in &chosen {
         store.set_neighbors(id, *lc, selected)?;
     }
