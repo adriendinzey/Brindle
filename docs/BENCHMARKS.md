@@ -49,7 +49,7 @@ this file should ever gate a merge.
 
 | | |
 |---|---|
-| Version | 0.5.0. Build times are of the code after it, which [prunes with less work](#what-a-build-remembers) and builds the same index |
+| Version | 0.5.0. Build times are of 0.5.1, which [prunes with less work](#what-a-build-remembers) and builds the same index |
 | Machine | Intel i7-9700K @ 3.6 GHz, 8 cores, 15 GB RAM, WSL2 (kernel 6.18) |
 | PostgreSQL | 17.10, built by `scripts/bench_postgres.sh`: `-O2`, no assertions. Default `postgresql.conf` except `shared_buffers = 1GB` (below) |
 | pgvector | 0.8.0, its default build flags |
