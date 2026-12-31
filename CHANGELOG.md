@@ -26,6 +26,13 @@ SELECT min(-(embedding <#> embedding)) AS shortest,
   How bad it was depends on the data: with lengths that vary by 2% it was 0.2% of the rows.
   An index built by an earlier version stays as it was until a `REINDEX`. Indexes for L2 and
   cosine, and for vectors of one length, come out the same as before, byte for byte.
+- **Filtered searches find the right cluster when there are many small ones.** With 100 000
+  rows in 1 000 clusters, one search in nine under a filter that a tenth of the rows pass came
+  back with nothing right, and a higher `brindle.ef_search` hardly helped. Now it is one in
+  220, and recall@10 at the default setting is 0.987 instead of 0.867. Existing indexes gain
+  without a `REINDEX`, and searches without a filter are unchanged. A filtered search takes
+  up to 5% longer for it at the same setting.
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md#looking-further-under-a-filter) has the figures.
 
 ### Changed
 

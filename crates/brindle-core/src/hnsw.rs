@@ -249,12 +249,12 @@ struct Traversal {
     /// whatever the predicate does.
     ///
     /// It bounds the predicate-aware layer searches, which is not the whole of a
-    /// query: the descent's navigation half runs unfiltered and is left exactly
-    /// as it was, and an unfiltered layer search has this same missing stop
-    /// condition when nothing is admissible. That is unreachable while any live
-    /// row exists — navigation admits every live node whatever the predicate
-    /// says — and shows up only with the whole table tombstoned, where plain
-    /// unfiltered search has always had it too.
+    /// query: the descent's navigation half admits every live node, matching or
+    /// not, and draws on no allowance, and an unfiltered layer search has this
+    /// same missing stop condition when nothing is admissible. That is
+    /// unreachable while any live row exists — navigation admits every live node
+    /// whatever the predicate says — and shows up only with the whole table
+    /// tombstoned, where plain unfiltered search has always had it too.
     expansions: usize,
     cost: SearchCost,
     /// For an insert, the distance of the new row from itself, so of each copy of it.
@@ -270,8 +270,8 @@ impl Traversal {
     /// uncorrelated filter — recall and cost there are identical at 1× and 4×,
     /// to the distance — because a detour is only ever charged where two hops
     /// turn up no match at all, which there is almost nowhere. What it does
-    /// cost is ~3× on a predicate nothing satisfies (144 expansions per query
-    /// at 1×, 528 at 4×), a bill that stays flat in the size of the graph
+    /// cost is ~3× on a predicate nothing satisfies (175 expansions per query
+    /// at 1×, 559 at 4×), a bill that stays flat in the size of the graph
     /// either way.
     const DETOURS_PER_EF: usize = 4;
 
@@ -1461,9 +1461,7 @@ impl PredicateMemo {
 /// of the search shows it nothing a slower search could not have seen.
 ///
 /// The unfiltered path expands each node once and reads no bridges, so it
-/// bypasses this. That includes the navigation walk a filtered search makes on
-/// each upper layer before probing it, so an upper-layer list can be read twice:
-/// once by that walk, once by the probe.
+/// bypasses this.
 #[derive(Default)]
 struct NeighborMemo {
     /// The layer the held lists belong to. A search descends and never returns
@@ -2094,8 +2092,18 @@ const DESCENT_EXPLORED: usize = 2;
 /// each at the bottom, and finds enough more to be worth it.
 const DESCENT_KEPT: usize = 16;
 
+/// Matching nodes a filtered search explores on layer 1, if it meets that many among the
+/// [`DESCENT_KEPT`] nearest. Otherwise it explores all of those.
+///
+/// About one way down in seven misses the query's own cluster when clusters are small. The
+/// bottom layer makes up for that as long as every node there leads on, and a filter leaves
+/// too few that do. So the fewer nodes match, the harder this looks, and it looks where that
+/// is cheap: a list on layer 1 is half as long as one below it.
+const DESCENT_MATCHING: usize = 4;
+
 /// Walk towards `query` on an upper layer until the [`DESCENT_EXPLORED`] nearest nodes met
 /// have been explored, and leave the [`DESCENT_KEPT`] nearest in `starts`, nearest first.
+/// With a `filter`, layer 1 is explored further: see [`DESCENT_MATCHING`].
 ///
 /// Only live nodes count and are left there. Deleted ones lead on, however many there are:
 /// a search that started the bottom layer among nothing else might never leave them. If the
@@ -2105,47 +2113,77 @@ fn descend<S: GraphStore>(
     query: &[f32],
     starts: &mut Vec<Start>,
     layer: usize,
+    filter: Option<&Predicate>,
     tr: &mut Traversal,
-    neighbors: &mut Vec<NodeRef>,
+    scratch: &mut Scratch,
 ) -> Result<(), S::Error> {
+    let Scratch {
+        neighbors,
+        lists,
+        verdicts,
+        ..
+    } = scratch;
+    let wide = filter.is_some() && layer == 1;
+    let explored = if wide { DESCENT_KEPT } else { DESCENT_EXPLORED };
     let mut met: HashSet<NodeRef> = starts.iter().map(|s| s.cand.id).collect();
     let mut frontier: BinaryHeap<Reverse<Cand>> = starts.iter().map(|s| Reverse(s.cand)).collect();
     let mut live: Vec<Cand> = Vec::with_capacity(DESCENT_KEPT + 1);
+    // The nearest of those that match, if this walk is a wide one.
+    let mut matching: Vec<Cand> = Vec::new();
     for start in starts.iter() {
         if !start.is_deleted(store)? {
-            keep_nearest(&mut live, start.cand);
+            keep_nearest(&mut live, start.cand, DESCENT_KEPT);
+            if wide && store_node_matches(store, start.cand.id, filter, verdicts)? {
+                keep_nearest(&mut matching, start.cand, DESCENT_MATCHING);
+            }
         }
     }
-    // How far past the live nodes it has a walk goes while they are too few, so that one
-    // row in a layer of deleted ones does not send every search through all of them.
+    // How many deleted nodes a walk explores past the first live ones, so that a few rows in
+    // a layer of deleted ones do not send every search through all of them.
     let mut spare = DESCENT_KEPT;
     while let Some(Reverse(next)) = frontier.pop() {
         // Of nodes at one distance the lower id is the nearer, so that a crowd of identical
         // rows counts too. Not when there is no distance: one of those may yet lead to a
         // row that has one.
-        match live.get(DESCENT_EXPLORED - 1) {
-            Some(c) if !c.dist.is_nan() && *c < next => break,
-            None if live.first().is_some_and(|c| *c < next) => {
-                if spare == 0 {
-                    break;
-                }
-                spare -= 1;
+        let is_past = |c: &Cand| !c.dist.is_nan() && *c < next;
+        if matching.get(DESCENT_MATCHING - 1).is_some_and(is_past)
+            || live.get(explored - 1).is_some_and(is_past)
+        {
+            break;
+        }
+        let is_extra = match live.get(DESCENT_EXPLORED - 1) {
+            // Deleted copies of a live row are as near as it is, and may have lower ids.
+            Some(c) => wide && !is_nearer(next.dist, c.dist),
+            None => live.last().is_some_and(|c| *c < next),
+        };
+        // A live node this near would be in `live`.
+        if is_extra && live.binary_search(&next).is_err() {
+            if spare == 0 {
+                break;
             }
-            _ => {}
+            spare -= 1;
         }
         tr.cost.expansions += 1;
-        store.neighbors(next.id, layer, neighbors)?;
+        match filter {
+            // The probe that follows reads many of the same lists.
+            Some(filter) => lists.read(store, next.id, layer, filter, neighbors, verdicts)?,
+            None => store.neighbors(next.id, layer, neighbors)?,
+        }
         for &n in neighbors.iter() {
             if !met.insert(n) {
                 continue;
             }
             let start = Start::scored(store, query, n, tr)?;
-            let enough = live.get(DESCENT_EXPLORED - 1);
+            let enough = live.get(explored - 1);
             if enough.is_none_or(|c| is_nearer(start.cand.dist, c.dist)) {
                 frontier.push(Reverse(start.cand));
             }
-            if !start.is_deleted(store)? {
-                keep_nearest(&mut live, start.cand);
+            if !start.is_deleted(store)?
+                && keep_nearest(&mut live, start.cand, DESCENT_KEPT)
+                && wide
+                && store_node_matches(store, n, filter, verdicts)?
+            {
+                keep_nearest(&mut matching, start.cand, DESCENT_MATCHING);
             }
         }
     }
@@ -2156,13 +2194,15 @@ fn descend<S: GraphStore>(
     Ok(())
 }
 
-/// Put `cand` in its place among the [`DESCENT_KEPT`] nearest, if it is one of them.
-fn keep_nearest(nearest: &mut Vec<Cand>, cand: Cand) {
+/// Put `cand` in its place among the `most` nearest, if it is one of them. Reports whether
+/// it is.
+fn keep_nearest(nearest: &mut Vec<Cand>, cand: Cand, most: usize) -> bool {
     let at = nearest.partition_point(|c| *c < cand);
-    if at < DESCENT_KEPT {
-        nearest.truncate(DESCENT_KEPT - 1);
+    if at < most {
+        nearest.truncate(most - 1);
         nearest.insert(at, cand);
     }
+    at < most
 }
 
 /// A neighbor list as [`select_neighbors`] leaves it.
@@ -2834,14 +2874,7 @@ fn find_neighbors<S: GraphStore>(
     // From the top down to just above the new node's level.
     if let Some((_, entry_level)) = entry {
         for lc in ((level + 1)..=entry_level).rev() {
-            descend(
-                store,
-                vector,
-                &mut starts,
-                lc,
-                &mut build,
-                &mut scratch.neighbors,
-            )?;
+            descend(store, vector, &mut starts, lc, None, &mut build, scratch)?;
             let met = starts.iter().filter(|s| s.cand.dist == own);
             let met = met.map(|s| s.cand.id);
             copy = nearest_copy(store, id, vector, lc, copy, met, scratch)?;
@@ -2936,21 +2969,32 @@ pub fn search_generic<S: GraphStore>(
     let mut probe: Vec<Start> = Vec::new();
 
     for lc in (1..=entry_level).rev() {
-        // Navigation is the same unfiltered walk with or without a predicate: the
-        // answer to "which nodes are nearest" does not depend on the filter.
-        descend(
-            store,
-            query,
-            &mut starts,
-            lc,
-            &mut tr,
-            &mut scratch.neighbors,
-        )?;
+        // Navigation looks for the nearest nodes whether they match or not: the answer to
+        // "which are nearest" does not depend on the filter, only how hard to look does.
+        let filter = active_filter(predicate);
+        descend(store, query, &mut starts, lc, filter, &mut tr, &mut scratch)?;
         if filtered {
-            // ...but *where to start looking* does: each upper layer is probed for
-            // a node that matches, so layer 0 starts inside the matching region
-            // rather than tens of hops from it. See `docs/FILTERING.md` § 2.
-            // The nearest node is way in enough: its neighbors are the other near ones.
+            // ...but *where to start looking* does: layer 0 needs a node that matches, to
+            // start inside the matching region rather than tens of hops from it. See
+            // `docs/FILTERING.md` § 2. Usually navigation has met one.
+            let mut near = None;
+            for start in &starts {
+                let Start { cand, deleted } = *start;
+                if store_admissible(store, cand.id, deleted, predicate, &mut scratch.verdicts)? {
+                    near = Some(*start);
+                    break;
+                }
+            }
+            if let Some(near) = near {
+                // The one from the layer above can still be the nearer.
+                if seeds.first().is_none_or(|seed| near.cand < seed.cand) {
+                    seeds.clear();
+                    seeds.push(near);
+                }
+                continue;
+            }
+            // If not, the layer is probed for one. The nearest node is way in enough: its
+            // neighbors are the other near ones.
             probe.clear();
             probe.extend(starts.first());
             probe.extend_from_slice(&seeds);
@@ -5427,11 +5471,13 @@ mod tests {
                     .search_filtered_with_cost(&q, 10, 64, &never)
                     .expect("filtered search");
                 assert!(res.is_empty());
-                // Observed at most 616 distances and 528 expansions, at both
-                // sizes — flat in the graph, which is the property that matters.
+                // Observed at most 751 distances and 559 expansions at n = 20 000,
+                // and 832 and 564 at 60 000: flat in the graph, which is the
+                // property that matters. At n = 2000 the search runs out of nodes
+                // to look at before it runs out of allowance, at 498 and 439.
                 // The bars also hold the allowance's *per-node* charge: charge
                 // it once per stranded expansion instead, letting one unit queue
-                // a whole neighbour list, and this measures 1744 and 1034.
+                // a whole neighbour list, and this measured 1744 and 1034.
                 assert!(
                     cost.distances <= 1000,
                     "n={n}: {} distances for a predicate nothing satisfies",
@@ -5457,8 +5503,8 @@ mod tests {
         //
         // Only the matching rows are deleted here, which is the case the
         // allowance actually bounds. Tombstone the *whole* table and the
-        // descent's unfiltered navigation has nothing admissible either, so it
-        // sweeps as a plain unfiltered search always has: 363 expansions at
+        // descent's navigation has nothing admissible either, so it
+        // sweeps as a plain unfiltered search always has: 622 expansions at
         // n = 2000 and 2353 at n = 20 000, against a 1024 allowance. Bounding
         // that means changing where an unfiltered search stops.
         let pred = selectivity(10);
@@ -5484,11 +5530,11 @@ mod tests {
         // The expansion allowance is 16x ef, so a tenfold graph may cost at most
         // the slack between the small case and that ceiling — never tenfold.
         //
-        // The extra ef is what the descent's *navigation* spends: it runs
-        // unfiltered and so draws on no allowance. It stays small here because
+        // The extra ef is what the descent's *navigation* spends: it goes through
+        // every live node and so draws on no allowance. It stays small here because
         // only the matching rows are deleted, leaving navigation plenty that is
         // admissible; tombstone the whole table and that term is unbounded, as
-        // it is for a plain unfiltered search. Observed 1036 of 1088.
+        // it is for a plain unfiltered search. Observed 1052 of 1088.
         let ceiling = 16 * 64 + 64;
         assert!(
             costs[1] <= ceiling,
@@ -5732,6 +5778,114 @@ mod tests {
         }
     }
 
+    /// [`descend`], on its own.
+    fn way_down(
+        h: &Hnsw,
+        query: &[f32],
+        starts: &mut Vec<Start>,
+        layer: usize,
+        filter: Option<&Predicate>,
+        tr: &mut Traversal,
+    ) {
+        descend(h, query, starts, layer, filter, tr, &mut Scratch::default()).unwrap();
+    }
+
+    /// Rows in a line away from the query, each linked to the next.
+    #[test]
+    fn the_fewer_rows_match_the_further_the_way_down_goes() {
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::L2,
+            ..HnswParams::default()
+        });
+        for node in 0..100u32 {
+            let label = AttrValue::Int(i64::from(node % 10));
+            GraphStoreMut::add_node(&mut h, 2, &[node as f32], &[label], ()).unwrap();
+            for layer in [1, 2] {
+                h.set_neighbors(node as usize, layer, &[(node + 1).min(99)]);
+            }
+        }
+        // The label is the last digit, so below 2 it is rows 0, 1, 10 and 11.
+        for (layer, filter, explored) in [
+            (1, None, DESCENT_EXPLORED),
+            (1, Some(selectivity(10)), 4),
+            (1, Some(selectivity(2)), 12),
+            (1, Some(selectivity(1)), DESCENT_KEPT),
+            (1, Some(selectivity(0)), DESCENT_KEPT),
+            (2, Some(selectivity(1)), DESCENT_EXPLORED),
+        ] {
+            let mut tr = Traversal::unfiltered();
+            let mut starts = vec![Start::scored(&h, &[0.0], 0, &mut tr).unwrap()];
+            way_down(&h, &[0.0], &mut starts, layer, filter.as_ref(), &mut tr);
+            assert_eq!(tr.cost.expansions, explored, "layer {layer}, {filter:?}");
+        }
+    }
+
+    /// The probe finds node 3 on layer 2. Layer 1 leads only to node 4, which matches too but
+    /// is further away, and nothing on the bottom layer leads from there to the answer.
+    #[test]
+    fn a_nearer_match_from_the_layer_above_is_kept() {
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::L2,
+            ..HnswParams::default()
+        });
+        let rows = [(1.0, 9), (2.0, 9), (3.0, 9), (5.0, 0), (-6.0, 0), (4.5, 0)];
+        for (x, label) in rows {
+            GraphStoreMut::add_node(&mut h, 2, &[x], &[AttrValue::Int(label)], ()).unwrap();
+        }
+        GraphStoreMut::set_entry(&mut h, 0, 2).unwrap();
+        let links: [(usize, usize, &[u32]); 7] = [
+            (0, 2, &[1]),
+            (1, 2, &[0, 2]),
+            (2, 2, &[1, 3]),
+            (0, 1, &[1]),
+            (1, 1, &[0, 4]),
+            (3, 0, &[5]),
+            (5, 0, &[3]),
+        ];
+        for (node, layer, list) in links {
+            h.set_neighbors(node, layer, list);
+        }
+        let found = h.search_filtered(&[0.0], 1, 1, &selectivity(5)).unwrap();
+        assert_eq!(found, [(4.5 * 4.5, 5)]);
+    }
+
+    /// 200 clusters of 50 rows, far apart, and one row in ten matches: about five a cluster.
+    /// Before a filtered search looked further on its way down, 42 of these 500 found nothing
+    /// right. Observed: none.
+    #[test]
+    fn a_filtered_search_reaches_small_clusters() {
+        const CLUSTERS: usize = 200;
+        let mut rng = 2;
+        let mut uniform = || next_f64(&mut rng) as f32 - 0.5;
+        let centers: Vec<Vec<f32>> = (0..CLUSTERS)
+            .map(|_| (0..32).map(|_| uniform()).collect())
+            .collect();
+        let mut near = |i: usize| -> Vec<f32> {
+            let center = &centers[i % CLUSTERS];
+            center.iter().map(|x| x + uniform() * 0.05).collect()
+        };
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::L2,
+            seed: 2,
+            ..HnswParams::default()
+        });
+        let mut label_rng = 3;
+        for i in 0..10_000 {
+            let label = (next_f64(&mut label_rng) * 100.0) as i64;
+            h.insert_with_attrs(near(i), vec![AttrValue::Int(label)])
+                .unwrap();
+        }
+        let pred = selectivity(10);
+        let lost = (0..500).filter(|&i| {
+            let query = near(i);
+            let right = matching_truth(&h, &query, &pred, 10);
+            let found = h.search_filtered(&query, 10, 64, &pred).unwrap();
+            !found.iter().any(|(_, id)| right.contains(id))
+        });
+        let lost = lost.count();
+        assert!(lost <= 15, "{lost} of 500 searches found nothing right");
+    }
+
     /// The nearest node next to the entry point is a dead end; the one after it is not.
     #[test]
     fn the_way_down_does_not_end_at_the_nearest_dead_end() {
@@ -5748,7 +5902,7 @@ mod tests {
         }
         let mut tr = Traversal::unfiltered();
         let mut starts = vec![Start::scored(&h, &[0.0], 0, &mut tr).unwrap()];
-        descend(&h, &[0.0], &mut starts, 1, &mut tr, &mut Vec::new()).unwrap();
+        way_down(&h, &[0.0], &mut starts, 1, None, &mut tr);
         let ids: Vec<NodeRef> = starts.iter().map(|s| s.cand.id).collect();
         assert_eq!(ids, [3, 4, 5, 1, 2, 0], "every node met, nearest first");
         assert_eq!(tr.cost.distances, 6, "each scored once");
@@ -5800,38 +5954,88 @@ mod tests {
             let query = [1.0, 0.0];
             let mut tr = Traversal::unfiltered();
             let mut starts = vec![Start::scored(&h, &query, 0, &mut tr).unwrap()];
-            descend(&h, &query, &mut starts, 1, &mut tr, &mut Vec::new()).unwrap();
+            way_down(&h, &query, &mut starts, 1, None, &mut tr);
             let ids: Vec<NodeRef> = starts.iter().map(|s| s.cand.id).collect();
             assert_eq!(ids, [40], "{metric:?}");
         }
     }
 
-    /// Neither a crowd of identical rows nor one of deleted rows is explored in full.
+    /// Neither a crowd of identical rows nor one of deleted rows is explored in full, whether
+    /// or not a filter has the search look further.
     #[test]
     fn the_way_down_stays_short_in_a_crowd() {
-        let past_the_live_one = 1 + DESCENT_KEPT;
-        for (what, deleted, a_layer) in [
-            ("identical", false, DESCENT_EXPLORED),
-            ("deleted", true, past_the_live_one),
+        const ROWS: u32 = 1000;
+        let (all, none) = (selectivity(100), selectivity(0));
+        let past = |live: usize| live + DESCENT_KEPT;
+        for (what, live, filter, a_layer) in [
+            ("identical", ROWS, None, DESCENT_EXPLORED),
+            ("identical", ROWS, Some(&all), DESCENT_MATCHING),
+            ("identical", ROWS, Some(&none), DESCENT_KEPT),
+            ("in a line", 1, None, past(1)),
+            ("in a line", 1, Some(&all), past(1)),
+            ("in a line", 3, Some(&all), past(3)),
+            ("in a line", 3, Some(&none), past(3)),
+            ("last one far", 3, None, DESCENT_EXPLORED),
+            ("last one far", 3, Some(&all), past(DESCENT_EXPLORED)),
         ] {
             let mut h = Hnsw::new(HnswParams {
                 metric: Metric::L2,
                 ..HnswParams::default()
             });
-            // Each row is linked to the next eight, and the first one is always live.
-            for node in 0..1000u32 {
-                let x = if deleted { node as f32 } else { 1.0 };
-                GraphStoreMut::add_node(&mut h, 1, &[x], &[], ()).unwrap();
-                let next: Vec<u32> = (node + 1..(node + 9).min(1000)).collect();
+            // Each row is linked to the next eight, and only the first ones are live.
+            for node in 0..ROWS {
+                let x = match what {
+                    "identical" => 1.0,
+                    "last one far" if node + 1 == live => 5000.0,
+                    _ => node as f32,
+                };
+                let label = AttrValue::Int(50);
+                GraphStoreMut::add_node(&mut h, 1, &[x], &[label], ()).unwrap();
+                let next: Vec<u32> = (node + 1..(node + 9).min(ROWS)).collect();
                 h.set_neighbors(node as usize, 1, &next);
-                h.deleted[node as usize] = deleted && node > 0;
+                h.deleted[node as usize] = node >= live;
             }
             let mut tr = Traversal::unfiltered();
             let mut starts = vec![Start::scored(&h, &[0.0], 0, &mut tr).unwrap()];
             for _ in 0..2 {
-                descend(&h, &[0.0], &mut starts, 1, &mut tr, &mut Vec::new()).unwrap();
+                way_down(&h, &[0.0], &mut starts, 1, filter, &mut tr);
             }
-            assert_eq!(tr.cost.expansions, 2 * a_layer, "{what}");
+            let explored = tr.cost.expansions;
+            assert_eq!(explored, 2 * a_layer, "{what}, {live} live, {filter:?}");
+        }
+    }
+
+    /// The live rows come last, so every deleted one has a lower id. All of them are at one
+    /// distance from the query, or at none.
+    #[test]
+    fn the_way_down_stays_short_among_deleted_copies() {
+        let all = selectivity(100);
+        for (metric, row, query) in [
+            (Metric::L2, [1.0, 0.0], [0.0, 0.0]),
+            (Metric::Cosine, [1.0, 0.0], [0.0, 0.0]),
+        ] {
+            let mut h = Hnsw::new(HnswParams {
+                metric,
+                ..HnswParams::default()
+            });
+            // Each row is linked to the eight before it.
+            for node in 0..1000u32 {
+                let label = AttrValue::Int(50);
+                GraphStoreMut::add_node(&mut h, 1, &row, &[label], ()).unwrap();
+                let before: Vec<u32> = (node.saturating_sub(8)..node).collect();
+                h.set_neighbors(node as usize, 1, &before);
+                h.deleted[node as usize] = node < 997;
+            }
+            for filter in [None, Some(&all)] {
+                let mut tr = Traversal::unfiltered();
+                let mut starts = vec![Start::scored(&h, &query, 999, &mut tr).unwrap()];
+                way_down(&h, &query, &mut starts, 1, filter, &mut tr);
+                let explored = tr.cost.expansions;
+                assert!(
+                    explored <= 3 + DESCENT_KEPT,
+                    "{metric:?}, {filter:?}: {explored} explored"
+                );
+            }
         }
     }
 
@@ -5886,19 +6090,11 @@ mod tests {
                     n, 1,
                     "{pct}%, query {q:?}: node {node}'s row read {n} times"
                 );
-                // Layer 0 only: the upper layers also run the unfiltered
-                // navigation walk, which reads lists the filtered probe on the
-                // same layer reads again. That walk is a handful of hops.
                 let lists = store.lists.borrow();
-                let layer0: HashMap<NodeRef, usize> = lists
-                    .iter()
-                    .filter(|&(&(_, layer), _)| layer == 0)
-                    .map(|(&(node, _), &n)| (node, n))
-                    .collect();
-                let (node, n) = ReadCountingStore::most_read(&layer0);
+                let (&(node, layer), &n) = lists.iter().max_by_key(|&(_, &n)| n).unwrap();
                 assert_eq!(
                     n, 1,
-                    "{pct}%, query {q:?}: node {node}'s list read {n} times"
+                    "{pct}%, query {q:?}: node {node}'s list at layer {layer} read {n} times"
                 );
                 assert!(
                     via_store
