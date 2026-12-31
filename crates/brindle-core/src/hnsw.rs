@@ -251,10 +251,10 @@ struct Traversal {
     /// It bounds the predicate-aware layer searches, which is not the whole of a
     /// query: the descent's navigation half admits every live node, matching or
     /// not, and draws on no allowance, and an unfiltered layer search has this
-    /// same missing stop condition when nothing is admissible. That is unreachable while any live
-    /// row exists — navigation admits every live node whatever the predicate
-    /// says — and shows up only with the whole table tombstoned, where plain
-    /// unfiltered search has always had it too.
+    /// same missing stop condition when nothing is admissible. That is
+    /// unreachable while any live row exists — navigation admits every live node
+    /// whatever the predicate says — and shows up only with the whole table
+    /// tombstoned, where plain unfiltered search has always had it too.
     expansions: usize,
     cost: SearchCost,
     /// For an insert, the distance of the new row from itself, so of each copy of it.
@@ -270,9 +270,8 @@ impl Traversal {
     /// uncorrelated filter — recall and cost there are identical at 1× and 4×,
     /// to the distance — because a detour is only ever charged where two hops
     /// turn up no match at all, which there is almost nowhere. What it does
-    /// cost is ~3× on a predicate nothing satisfies (144 expansions per query
-    /// at 1×, 528 at 4×), a bill that stays flat in the size of the graph
-    /// either way.
+    /// cost is ~3× on a predicate nothing satisfies (175 expansions per query
+    /// at 1×, 559 at 4×), a bill that hardly grows with the graph either way.
     const DETOURS_PER_EF: usize = 4;
 
     /// Expansion allowance, as a multiple of `ef`.
@@ -5471,11 +5470,13 @@ mod tests {
                     .search_filtered_with_cost(&q, 10, 64, &never)
                     .expect("filtered search");
                 assert!(res.is_empty());
-                // Observed at most 616 distances and 528 expansions, at both
-                // sizes — flat in the graph, which is the property that matters.
+                // Observed at most 498 distances and 439 expansions at n = 2000,
+                // and 751 and 559 at 20 000. The allowance is the same for both
+                // and the rest is the way down, so a graph ten times the size
+                // costs a little more, which is the property that matters.
                 // The bars also hold the allowance's *per-node* charge: charge
                 // it once per stranded expansion instead, letting one unit queue
-                // a whole neighbour list, and this measures 1744 and 1034.
+                // a whole neighbour list, and this measured 1744 and 1034.
                 assert!(
                     cost.distances <= 1000,
                     "n={n}: {} distances for a predicate nothing satisfies",
