@@ -2414,12 +2414,14 @@ fn select_by_both<S: GraphStore>(
 
     let others = by_product.iter().filter(|c| is_other(c));
     let others = others.map(|&c| (c, None));
-    let product = apply_rule(store, node, base, others, vec![], room, selecting)?;
+    let none = Vec::with_capacity(room);
+    let product = apply_rule(store, node, base, others, none, room, selecting)?;
     let most = room.saturating_sub((room / 4).max(1));
     let mut kept = product.passed;
     let more = kept.split_off(kept.len().min(most));
 
-    by_l2.retain(|c| kept.iter().all(|k| k.id != c.id));
+    // A copy of a kept neighbor would fail beside it and pass for an ordinary leftover.
+    by_l2.retain(|c| kept.iter().chain(&product.copies).all(|k| k.id != c.id));
     let by_l2 = by_l2.into_iter().map(|c| (c, None));
     let l2 = apply_rule(&UnderL2(store), node, base, by_l2, kept, room, selecting)?;
     let mut list = l2.passed;

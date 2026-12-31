@@ -184,8 +184,8 @@ pub struct GraphBuilder<H: Host = ()> {
     linked: usize,
     /// The squared length of every node under inner product. Otherwise empty.
     lengths: Vec<f32>,
-    /// Whether all of those are the same, or nearly.
-    one_length: bool,
+    /// The least and the greatest of them.
+    length_range: (f32, f32),
     memory: Memory,
     threads: usize,
     host: H,
@@ -199,7 +199,7 @@ impl<H: Host> GraphBuilder<H> {
             graph: Hnsw::new(params),
             linked: 0,
             lengths: Vec::new(),
-            one_length: true,
+            length_range: (f32::INFINITY, 0.0),
             memory: Memory::default(),
             threads: threads.max(1),
             host,
@@ -217,7 +217,8 @@ impl<H: Host> GraphBuilder<H> {
         if self.graph.metric == Metric::InnerProduct {
             let length = dot(&vector, &vector);
             self.lengths.push(length);
-            self.one_length &= is_as_long(self.lengths[0], length);
+            let (least, greatest) = self.length_range;
+            self.length_range = (least.min(length), greatest.max(length));
         }
         if self.graph.len() < SERIAL_ROWS {
             let id = self.graph.insert_with_attrs(vector, attrs)?;
@@ -240,7 +241,8 @@ impl<H: Host> GraphBuilder<H> {
     }
 
     fn lengths(&self) -> Lengths<'_> {
-        if self.one_length {
+        let (least, greatest) = self.length_range;
+        if self.graph.metric != Metric::InnerProduct || is_as_long(least, greatest) {
             Lengths::Same
         } else {
             Lengths::Each(&self.lengths)
@@ -768,12 +770,15 @@ mod tests {
         let rows = of_one_length(rows(ROWS, false));
         let mut told = GraphBuilder::new(params(Metric::InnerProduct), 2, ());
         let mut untold = GraphBuilder::new(params(Metric::InnerProduct), 2, ());
-        untold.one_length = false;
+        untold.length_range.0 = 0.0;
         for row in &rows {
             told.add(row.clone(), Vec::new()).expect("a good row");
             untold.add(row.clone(), Vec::new()).expect("a good row");
         }
-        assert!(told.one_length, "rounding makes a length");
+        assert!(
+            matches!(told.lengths(), Lengths::Same),
+            "rounding makes a length"
+        );
         let told = told.finish().expect("a graph").to_bytes();
         assert!(told == untold.finish().expect("a graph").to_bytes());
     }
@@ -825,6 +830,16 @@ mod tests {
                     "in batches",
                     build(params(Metric::Cosine), 2, (), &rows),
                 ),
+                (
+                    Metric::InnerProduct,
+                    "in batches",
+                    build(params(Metric::InnerProduct), 2, (), &rows),
+                ),
+                (
+                    Metric::InnerProduct,
+                    "one by one",
+                    one_by_one(params(Metric::InnerProduct), &rows),
+                ),
             ] {
                 let what = format!("{metric:?}, {what}, {how}");
                 let found = graph.search(&repeated[0], COUNT, COUNT).expect("search");
@@ -855,6 +870,33 @@ mod tests {
                     assert!(others >= 8, "{what}: row {id} leads to {others} others");
                 }
             }
+        }
+    }
+
+    /// A copy of another neighbor leads nowhere new, so it only gets a place nothing else
+    /// wants, whichever of the two distances found it.
+    #[test]
+    fn copies_of_other_rows_come_last_under_inner_product() {
+        const LINKS: usize = 8;
+        for base in 0..20 {
+            let mut rows = seeded_rows(base, 1 + LINKS, false);
+            rows.extend_from_within(1..);
+            let graph = one_by_one(params(Metric::InnerProduct), &rows);
+            let base = graph.vector(0);
+            let mut candidates: Vec<Cand> = (1..rows.len())
+                .map(|id| Cand {
+                    dist: graph.distance(base, id as NodeRef).expect("a node"),
+                    id: id as NodeRef,
+                })
+                .collect();
+            candidates.sort_unstable();
+            let mut selecting = super::super::Selecting::default();
+            let list = select_among(&graph, 0, base, &candidates, LINKS, &mut selecting)
+                .expect("a list of nodes there are");
+            let mut different: Vec<usize> =
+                list.ids().map(|id| (id as usize - 1) % LINKS).collect();
+            different.sort_unstable();
+            assert_eq!(different, Vec::from_iter(0..LINKS));
         }
     }
 
