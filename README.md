@@ -261,6 +261,10 @@ and both build in about 205 s:
   `CREATE INDEX` than as inserts into an existing index.
 - **`VACUUM` does not reclaim space.** It tombstones deleted rows in place, so an
   index under heavy churn grows until it is rebuilt with `REINDEX`.
+- **On some data a ranked scan can't reach a few of the rows**, however high
+  `brindle.ef_search` is. Most data sets measured have none or almost none. The worst was
+  50 000 GloVe word vectors: 0.8% under L2, 0.1% by inner product. `docs/BENCHMARKS.md` has
+  [the figures](docs/BENCHMARKS.md#inner-product-with-rows-of-different-lengths).
 - **Quantization is not in the index yet.** RaBitQ 1-bit codes with exact
   re-rank are implemented and tested in the core crate
   (`crates/brindle-core/src/quantize.rs`), but the index still stores vectors at

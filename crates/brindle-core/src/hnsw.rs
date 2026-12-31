@@ -26,7 +26,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::distance::{l2_distance, DistanceError};
+use crate::distance::{dot, l2_distance, DistanceError};
 use crate::filter::{AttrValue, Predicate};
 use crate::vector::{cmp_distance, is_nearer, Metric};
 
@@ -575,6 +575,24 @@ pub trait GraphStore {
         node: NodeRef,
     ) -> Result<(f32, Option<bool>), Self::Error> {
         Ok((self.distance(query, node)?, None))
+    }
+
+    /// [`GraphStore::distance_and_tombstone`] under `metric`, which need not be the
+    /// graph's own.
+    ///
+    /// Inserting asks for it under inner product, where rows are linked by L2 as well.
+    /// This default copies the vector out first. A store that can measure it in place
+    /// should.
+    fn distance_under(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        node: NodeRef,
+    ) -> Result<(f32, Option<bool>), Self::Error> {
+        let mut vector = Vec::new();
+        self.load_vector(node, &mut vector)?;
+        let dist = metric.distance(query, &vector).map_err(HnswError::from)?;
+        Ok((dist, None))
     }
 
     /// Copy `node`'s vector into `out`, for when it must outlive a page pin — the
@@ -1176,6 +1194,16 @@ impl GraphStore for Hnsw {
 
     fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, HnswError> {
         Ok(self.metric.distance(query, self.vector(node as usize))?)
+    }
+
+    fn distance_under(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        node: NodeRef,
+    ) -> Result<(f32, Option<bool>), HnswError> {
+        let dist = metric.distance(query, self.vector(node as usize))?;
+        Ok((dist, None))
     }
 
     fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), HnswError> {
@@ -2005,10 +2033,13 @@ fn keep_nearest(nearest: &mut Vec<Cand>, cand: Cand) {
 /// A neighbor list as [`select_neighbors`] leaves it.
 struct Selection {
     /// First the neighbors that passed the rule, then the leftovers there was room for,
-    /// both nearest first.
+    /// both nearest first. [`select_by_both`] leaves them in no order.
     list: Vec<Cand>,
-    /// How many passed.
+    /// How many passed. None did as far as [`select_by_both`] says, which applies the rule
+    /// by two distances.
     passed: usize,
+    /// How many have a verdict: all of them, or after [`select_by_both`] none.
+    judged: usize,
 }
 
 impl Selection {
@@ -2017,7 +2048,15 @@ impl Selection {
     }
 }
 
-/// Buffers [`select_neighbors`] uses, kept from one list to the next.
+/// What the rule of [`select_neighbors`] made of the candidates for a list, nearest first.
+struct Ruled {
+    passed: Vec<Cand>,
+    failed: Vec<Cand>,
+    /// Those that say nothing another candidate does not, so they come last.
+    copies: Vec<Cand>,
+}
+
+/// Buffers [`apply_rule`] uses, kept from one list to the next.
 #[derive(Default)]
 struct Selecting {
     /// The candidate being compared to the others. Holding its vector is the reason
@@ -2053,8 +2092,38 @@ fn select_neighbors<S: GraphStore>(
     m: usize,
     selecting: &mut Selecting,
 ) -> Result<Selection, S::Error> {
+    let kept = Vec::with_capacity(m);
+    let ruled = apply_rule(store, node, base, candidates, kept, m, selecting)?;
+    let (mut list, mut leftovers, mut copies) = (ruled.passed, ruled.failed, ruled.copies);
+    let passed = list.len();
+    leftovers.truncate(m - passed);
+    if !copies.is_empty() {
+        copies.truncate(m - passed - leftovers.len());
+        leftovers.append(&mut copies);
+        leftovers.sort_unstable();
+    }
+    list.append(&mut leftovers);
+    let judged = list.len();
+    Ok(Selection {
+        list,
+        passed,
+        judged,
+    })
+}
+
+/// The rule of [`select_neighbors`], until `m` have passed. `kept` are neighbors the list
+/// has already, which none of the candidates is. They count as having passed.
+fn apply_rule<S: GraphStore>(
+    store: &S,
+    node: NodeRef,
+    base: &[f32],
+    candidates: impl IntoIterator<Item = (Cand, Option<bool>)>,
+    kept: Vec<Cand>,
+    m: usize,
+    selecting: &mut Selecting,
+) -> Result<Ruled, S::Error> {
     let Selecting { vector, tied } = selecting;
-    let mut list: Vec<Cand> = Vec::with_capacity(m);
+    let mut list = kept;
     let mut leftovers: Vec<Cand> = Vec::with_capacity(m);
     // Those in `list` that had not passed before, and whether one that had is missing.
     let mut new: Vec<Cand> = Vec::new();
@@ -2127,15 +2196,11 @@ fn select_neighbors<S: GraphStore>(
         list.append(&mut own);
         list.sort_unstable();
     }
-    let passed = list.len();
-    leftovers.truncate(m - passed);
-    if !copies.is_empty() {
-        copies.truncate(m - passed - leftovers.len());
-        leftovers.append(&mut copies);
-        leftovers.sort_unstable();
-    }
-    list.append(&mut leftovers);
-    Ok(Selection { list, passed })
+    Ok(Ruled {
+        passed: list,
+        failed: leftovers,
+        copies,
+    })
 }
 
 /// How many of a node's copies to keep in a list of `m`, before it in id order and after.
@@ -2211,6 +2276,214 @@ fn fingerprint(vector: &[f32]) -> u64 {
     })
 }
 
+/// A graph as it is, measured by [`Metric::L2`] whatever its own metric.
+struct UnderL2<'a, S>(&'a S);
+
+impl<S: GraphStore> GraphStore for UnderL2<'_, S> {
+    type Error = S::Error;
+
+    fn params(&self) -> GraphParams {
+        GraphParams {
+            metric: Metric::L2,
+            ..self.0.params()
+        }
+    }
+
+    fn entry(&self) -> Option<(NodeRef, usize)> {
+        self.0.entry()
+    }
+
+    fn is_deleted(&self, node: NodeRef) -> Result<bool, S::Error> {
+        self.0.is_deleted(node)
+    }
+
+    fn neighbors(
+        &self,
+        node: NodeRef,
+        layer: usize,
+        out: &mut Vec<NodeRef>,
+    ) -> Result<(), S::Error> {
+        self.0.neighbors(node, layer, out)
+    }
+
+    fn distance(&self, query: &[f32], node: NodeRef) -> Result<f32, S::Error> {
+        Ok(self.distance_and_tombstone(query, node)?.0)
+    }
+
+    fn distance_and_tombstone(
+        &self,
+        query: &[f32],
+        node: NodeRef,
+    ) -> Result<(f32, Option<bool>), S::Error> {
+        self.0.distance_under(Metric::L2, query, node)
+    }
+
+    fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), S::Error> {
+        self.0.load_vector(node, out)
+    }
+
+    fn attrs(&self, node: NodeRef, out: &mut Vec<AttrValue>) -> Result<(), S::Error> {
+        self.0.attrs(node, out)
+    }
+}
+
+/// Whether two rows, given their squared lengths, are so nearly equally long that inner
+/// product and L2 put the rows around them in the same order. Normalized embeddings are,
+/// also when they were rounded to four decimals. No row was out of reach until lengths
+/// varied by four times this much, even in very tight clusters.
+fn is_as_long(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1e-3 * a
+}
+
+/// What is known of the rows' lengths, which decide how rows are linked under inner product.
+#[derive(Clone, Copy)]
+enum Lengths<'a> {
+    /// Nothing, so the rows met on the way have to be measured.
+    Unknown,
+    /// All rows are as long as each other, or the metric is another one.
+    Same,
+    /// The squared length of every node.
+    Each(&'a [f32]),
+}
+
+impl Lengths<'_> {
+    /// Whether `ids` are all as long as `node`, if that is known.
+    fn are_same(self, node: NodeRef, mut ids: impl Iterator<Item = NodeRef>) -> Option<bool> {
+        match self {
+            Lengths::Unknown => None,
+            Lengths::Same => Some(true),
+            Lengths::Each(lengths) => {
+                let length = lengths[node as usize];
+                Some(ids.all(|id| is_as_long(length, lengths[id as usize])))
+            }
+        }
+    }
+}
+
+/// How far the node of `cand`, which has an inner product distance from `base`, is from it
+/// under L2, and whether it is as long as `base`. `length` is the squared length of `base`.
+fn remeasure<S: GraphStore>(
+    store: &S,
+    base: &[f32],
+    length: f32,
+    cand: Cand,
+) -> Result<(Cand, bool), S::Error> {
+    let (dist, _) = store.distance_under(Metric::L2, base, cand.id)?;
+    let same = is_as_long(length, dist - length - 2.0 * cand.dist);
+    Ok((Cand { dist, id: cand.id }, same))
+}
+
+/// [`select_neighbors`] under inner product, for rows that differ in length.
+///
+/// To inner product the longest rows are the nearest ones, whichever row is asking. Chosen
+/// by it alone, the lists all hold the same few long rows: nothing leads to a short row, and
+/// not always from one long row to the next. Under L2 a row's neighbors are the ones like
+/// it, so every row is a neighbor of some other. But a search takes longer to get to the
+/// longest rows by those links alone. So a list has both kinds.
+///
+/// The neighbors that pass the rule by inner product come first, in up to three quarters of
+/// the list. Those that pass it by L2 beside them come next. The leftovers share what room
+/// there is in the same way. Copies of other candidates come last.
+///
+/// `by_product` and `by_l2` can be different rows. The distances in the list are inner
+/// products, whichever found the neighbor.
+fn select_by_both<S: GraphStore>(
+    store: &S,
+    node: NodeRef,
+    base: &[f32],
+    by_product: &[Cand],
+    mut by_l2: Vec<Cand>,
+    m: usize,
+    selecting: &mut Selecting,
+) -> Result<Selection, S::Error> {
+    // The node's own copies have their places whatever else there is. By inner product
+    // longer rows are nearer than they are, so it is the L2 search that is sure to meet them.
+    let (mut own, mut spare) = (Vec::new(), Vec::new());
+    for &cand in by_l2.iter().take_while(|c| c.dist == 0.0) {
+        if is_copy(store, base, cand, &mut selecting.vector)? {
+            own.push(cand);
+        }
+    }
+    let copies_of_base: Vec<NodeRef> = own.iter().map(|c| c.id).collect();
+    let is_other = |c: &Cand| !copies_of_base.contains(&c.id);
+    if !own.is_empty() {
+        by_l2.retain(is_other);
+        place_own_copies(node, &mut own, &mut spare, m);
+    }
+    let room = m - own.len();
+
+    let others = by_product.iter().filter(|c| is_other(c));
+    let others = others.map(|&c| (c, None));
+    let none = Vec::with_capacity(room);
+    let product = apply_rule(store, node, base, others, none, room, selecting)?;
+    let most = room.saturating_sub((room / 4).max(1));
+    let mut kept = product.passed;
+    let more = kept.split_off(kept.len().min(most));
+
+    // A copy of a kept neighbor would fail beside it and pass for an ordinary leftover.
+    by_l2.retain(|c| kept.iter().chain(&product.copies).all(|k| k.id != c.id));
+    let by_l2 = by_l2.into_iter().map(|c| (c, None));
+    let l2 = apply_rule(&UnderL2(store), node, base, by_l2, kept, room, selecting)?;
+    let mut list = l2.passed;
+
+    let for_l2 = (room - list.len()) / 4;
+    for (from, until) in [
+        (more, room - for_l2),
+        (product.failed, room - for_l2),
+        (l2.failed, room),
+        (spare, room),
+        (product.copies, room),
+        (l2.copies, room),
+    ] {
+        for cand in from {
+            if list.len() >= until {
+                break;
+            }
+            if list.iter().all(|c| c.id != cand.id) {
+                list.push(cand);
+            }
+        }
+    }
+    list.append(&mut own);
+    for cand in &mut list {
+        cand.dist = match by_product.iter().find(|c| c.id == cand.id) {
+            Some(known) => known.dist,
+            None => store.distance(base, cand.id)?,
+        };
+    }
+    Ok(Selection {
+        list,
+        passed: 0,
+        judged: 0,
+    })
+}
+
+/// The list of `node` under inner product once it may hold any of `candidates`, which come
+/// nearest first, if it is not known that they are all as long as `node`.
+fn select_among<S: GraphStore>(
+    store: &S,
+    node: NodeRef,
+    base: &[f32],
+    candidates: &[Cand],
+    m: usize,
+    selecting: &mut Selecting,
+) -> Result<Selection, S::Error> {
+    let length = dot(base, base);
+    let mut by_l2 = Vec::with_capacity(candidates.len());
+    let mut one_length = true;
+    for &cand in candidates {
+        let (near, same) = remeasure(store, base, length, cand)?;
+        by_l2.push(near);
+        one_length &= same;
+    }
+    if one_length {
+        let candidates = candidates.iter().map(|&c| (c, None));
+        return select_neighbors(store, node, base, candidates, m, selecting);
+    }
+    by_l2.sort_unstable();
+    select_by_both(store, node, base, candidates, by_l2, m, selecting)
+}
+
 /// Leave in `scratch.cand_neighbors` what `node`'s list at `layer` becomes once
 /// `added` point back at it: the back-edge half of an insert. Past the degree cap
 /// the list is pruned with the same heuristic the forward edges use.
@@ -2227,15 +2500,18 @@ fn list_with<S: GraphStore>(
     if scratch.cand_neighbors.len() > max_deg {
         store.load_vector(node, &mut scratch.base)?;
         scratch.pruning.clear();
-        for i in 0..scratch.cand_neighbors.len() {
-            let nn = scratch.cand_neighbors[i];
+        for &nn in &scratch.cand_neighbors {
             let d = store.distance(&scratch.base, nn)?;
             scratch.pruning.push(Cand { dist: d, id: nn });
         }
         scratch.pruning.sort_unstable();
-        let candidates = scratch.pruning.iter().map(|&cand| (cand, None));
-        let selecting = &mut scratch.selecting;
-        let kept = select_neighbors(store, node, &scratch.base, candidates, max_deg, selecting)?;
+        let (base, selecting) = (&scratch.base, &mut scratch.selecting);
+        let kept = if store.params().metric == Metric::InnerProduct {
+            select_among(store, node, base, &scratch.pruning, max_deg, selecting)?
+        } else {
+            let candidates = scratch.pruning.iter().map(|&cand| (cand, None));
+            select_neighbors(store, node, base, candidates, max_deg, selecting)?
+        };
         scratch.cand_neighbors.clear();
         scratch.cand_neighbors.extend(kept.ids());
     }
@@ -2333,14 +2609,72 @@ fn borrow_links<S: GraphStore>(
 /// `peers` are nodes the graph does not lead to yet but the new one may still link
 /// to, each scored against `vector` and with its level. A lone insert has none; a
 /// batch passes the rows that come before this one in it.
+///
+/// Under inner product the rows it meets decide whether it looks for more by L2, which it
+/// need not do if all are as long as the new one. The search goes to the longest rows there
+/// are, so it does not miss them.
 fn choose_neighbors<S: GraphStore>(
     store: &S,
     id: NodeRef,
     vector: &[f32],
     level: usize,
     peers: &[(Cand, usize)],
+    lengths: Lengths,
     scratch: &mut Scratch,
 ) -> Result<Vec<(usize, Selection)>, S::Error> {
+    let params = store.params();
+    let found = find_neighbors(store, id, vector, level, peers, scratch)?;
+    let mut chosen = Vec::with_capacity(found.len());
+
+    let length = dot(vector, vector);
+    let met = || found.iter().flat_map(|(_, found)| found);
+    let one_length = if params.metric != Metric::InnerProduct {
+        true
+    } else if let Some(same) = lengths.are_same(id, met().map(|c| c.id)) {
+        same
+    } else {
+        let mut same = true;
+        for &cand in met() {
+            same = remeasure(store, vector, length, cand)?.1;
+            if !same {
+                break;
+            }
+        }
+        same
+    };
+    if one_length {
+        for (lc, found) in found {
+            let candidates = found.into_iter().map(|cand| (cand, None));
+            let (m, selecting) = (params.max_degree(lc), &mut scratch.selecting);
+            let selected = select_neighbors(store, id, vector, candidates, m, selecting)?;
+            chosen.push((lc, selected));
+        }
+        return Ok(chosen);
+    }
+
+    let mut peers = peers.to_vec();
+    for (peer, _) in &mut peers {
+        *peer = remeasure(store, vector, length, *peer)?.0;
+    }
+    let near = find_neighbors(&UnderL2(store), id, vector, level, &peers, scratch)?;
+    for ((lc, found), (_, near)) in found.into_iter().zip(near) {
+        let (m, selecting) = (params.max_degree(lc), &mut scratch.selecting);
+        let selected = select_by_both(store, id, vector, &found, near, m, selecting)?;
+        chosen.push((lc, selected));
+    }
+    Ok(chosen)
+}
+
+/// The rows near the new node `id` on each of its layers, nearest first, for
+/// [`choose_neighbors`] to choose from.
+fn find_neighbors<S: GraphStore>(
+    store: &S,
+    id: NodeRef,
+    vector: &[f32],
+    level: usize,
+    peers: &[(Cand, usize)],
+    scratch: &mut Scratch,
+) -> Result<Vec<(usize, Vec<Cand>)>, S::Error> {
     let params = store.params();
     let entry = store.entry();
     // Nothing has a neighbor above the highest node there is.
@@ -2380,7 +2714,7 @@ fn choose_neighbors<S: GraphStore>(
     }
 
     let highest = level.min(top);
-    let mut chosen = Vec::with_capacity(highest + 1);
+    let mut layers = Vec::with_capacity(highest + 1);
     for lc in (0..=highest).rev() {
         let mut found = Vec::new();
         if let Some((start, _)) = entry.filter(|&(_, entry_level)| lc <= entry_level) {
@@ -2411,18 +2745,15 @@ fn choose_neighbors<S: GraphStore>(
             found.extend(here.map(|&(cand, _)| cand));
         }
         found.sort_unstable();
-        let m = params.max_degree(lc);
         // Neither copies of the row nor the rest may keep the others out.
         let mut others = 0;
         found.retain(|c| {
             others += usize::from(c.dist != own);
             c.dist == own || others <= params.ef_construction
         });
-        let candidates = found.into_iter().map(|cand| (cand, None));
-        let selected = select_neighbors(store, id, vector, candidates, m, &mut scratch.selecting)?;
-        chosen.push((lc, selected));
+        layers.push((lc, found));
     }
-    Ok(chosen)
+    Ok(layers)
 }
 
 /// Approximate k-NN search over any [`GraphStore`]. Returns up to `k`
@@ -2612,7 +2943,15 @@ pub fn insert_into<S: GraphStoreMut>(
     // layer's search reads only that layer's lists, and the new node is not
     // reachable at a layer until its back-edges there are written.
     let mut scratch = Scratch::default();
-    let chosen = choose_neighbors(store, id, vector, level, &[], &mut scratch)?;
+    let chosen = choose_neighbors(
+        store,
+        id,
+        vector,
+        level,
+        &[],
+        Lengths::Unknown,
+        &mut scratch,
+    )?;
     let chosen: Vec<(usize, Vec<NodeRef>)> = chosen
         .into_iter()
         .map(|(lc, selected)| (lc, selected.ids().collect()))

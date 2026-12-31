@@ -354,6 +354,51 @@ two runs disagreed on which version was faster, by up to 9%.
 
 All of this section is one-off: no script in the repository reproduces it.
 
+### Inner product with rows of different lengths
+
+To inner product the longest rows are the nearest ones, whichever row is asking. Up to 0.5.1
+the links of an inner product index were chosen by it alone, so every row was linked to the
+same few long rows. Nothing led to most of the others, and a search could not always get from
+one long row to the next. Now up to three quarters of a row's links are chosen that way and
+the rest by L2, under which a row's neighbours are the rows like it. The number of links and
+the size of the index stay the same.
+
+"Out of reach" counts the rows that no search can return, however high `ef_search` is. 50 000
+rows, 1000 queries, default parameters, before → now:
+
+| | out of reach | recall@10 at 64 | build, CPU time |
+|---|---|---|---|
+| Last.fm, 64 dimensions | 94.6% → **0.06%** | 0.218 → **0.988** | 4 → 19 s |
+| SIFT, log-normal lengths (σ = 0.3) | 83.6% → **0.004%** | 0.9995 → 0.9994 | 12 → 32 s |
+| SIFT, lengths from 0.3 to 1 | 27.7% → **0** | 0.9988 → 0.9987 | 18 → 38 s |
+| SIFT, lengths that vary by 2% | 0.23% → **0** | 0.9950 → 0.9953 | 18 → 36 s |
+| GloVe words, 100 dimensions | 3.4% → **0.14%** | 0.878 → 0.873 | 22 → 51 s |
+| SIFT, all of one length (15 000 rows) | 0 → 0 | the same index | the same |
+
+Last.fm holds real vectors for music recommendations, and GloVe real word vectors. The SIFT
+rows are real too, but their lengths were made up.
+
+**What it costs.** A row is searched for twice, and its list is pruned without the shortcut
+[above](#what-a-build-remembers), if it meets rows of another length. Hence the longer builds.
+At `ef_search` 64 a search looks at up to 6% more rows, and on Last.fm at a quarter fewer. At
+200 it is up to 16% more. GloVe loses half a point of recall: over five other builds of 10 000
+rows it went from 0.962 to 0.956 at 64, and from 0.997 to 0.996 at 200.
+
+**A few odd rows.** One zero vector among 15 000 rows of one length made no difference to the
+build time (4.1 and 4.0 s), as few rows meet it. Rows longer than the rest are met by most: one
+that was three times as long took the same build from 2.0 to 3.3 s, and one in every thousand
+took 8000 rows from 1.3 to 3.5 s. That is not wasted. Before, they put 0.04% and 0.6% of the
+rows out of reach, and now none are. Lengths within 0.05% of each other count as equal, which
+covers normalized embeddings stored with four decimals.
+
+**Not everything is within reach yet.** Under L2, 0.8% of these GloVe rows are out of reach,
+as before: they are far from all others, so they are on nobody's list. The other sets had none
+under L2 or cosine, in tables of 15 000 to 30 000 rows. Under cosine, rows that differ only in
+length can still be missed if there are about a hundred or more of them.
+
+These are single builds outside Postgres on one thread, made by a program that is not in this
+repository.
+
 ## What the search itself costs
 
 Total latency is a blunt instrument for this. The clustered sweep spans about a

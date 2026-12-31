@@ -8,6 +8,33 @@ versions may break).
 
 ## [Unreleased]
 
+**If you have an index `USING brindle (… brindle_vector_ip_ops)` and the vectors are not all
+equally long, `REINDEX` it.** This shows the shortest and longest squared length. If the two
+are about equal, as they are for normalized embeddings, you have nothing to do.
+
+```sql
+SELECT min(-(embedding <#> embedding)) AS shortest,
+       max(-(embedding <#> embedding)) AS longest FROM docs;
+```
+
+### Fixed
+
+- **Inner product indexes find rows of every length.** If the vectors differed in length, no
+  search could reach many of the shorter ones, whatever `brindle.ef_search` was, and some
+  searches missed most of the right rows. On 50 000 vectors from music recommendations (Last.fm)
+  95% of the rows were out of reach and recall@10 was 0.22. Now 0.06% are, and recall is 0.99.
+  How bad it was depends on the data: with lengths that vary by 2% it was 0.2% of the rows.
+  An index built by an earlier version stays as it was until a `REINDEX`. Indexes for L2 and
+  cosine, and for vectors of one length, come out the same as before, byte for byte.
+
+### Changed
+
+- **Inner product indexes on vectors of different lengths take longer to build,** two to three
+  times the CPU time on most of the data measured, and inserts into them take longer too. Each
+  row is now linked in two ways. Recall on GloVe word vectors is half a point lower at the
+  default `ef_search`. [docs/BENCHMARKS.md](docs/BENCHMARKS.md#inner-product-with-rows-of-different-lengths)
+  has the figures.
+
 ## [0.5.1] - 2026-12-30
 
 Rows with the same vector are all found, and indexes build faster.
