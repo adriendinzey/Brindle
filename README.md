@@ -164,25 +164,26 @@ same rows and same ground truth on every side:
 
 | rows matching the filter | Brindle | pgvector iterative | pgvector post-filter | exact scan |
 |---|---|---|---|---|
-| 50% | **0.933** / 1.07 ms | 0.803 / 0.55 ms | 0.657 / 0.77 ms | 1.000 / 27.2 ms |
-| 10% | **0.807** / 3.81 ms | 0.643 / 4.84 ms | 0.170 / 0.82 ms | 1.000 / 16.7 ms |
-| 5% | **0.710** / 4.19 ms | 0.633 / 5.22 ms | 0.113 / 0.82 ms | 1.000 / 15.2 ms |
-| 1% | **0.980** / 5.75 ms | 0.087 / 49.6 ms | 0.030 / 0.84 ms | 1.000 / 14.0 ms |
+| 50% | **0.937** / 1.17 ms | 0.840 / 0.70 ms | 0.687 / 0.90 ms | 1.000 / 27.1 ms |
+| 10% | **0.807** / 3.93 ms | 0.653 / 5.24 ms | 0.170 / 0.89 ms | 1.000 / 16.8 ms |
+| 5% | **0.710** / 4.22 ms | 0.617 / 6.10 ms | 0.113 / 0.89 ms | 1.000 / 15.5 ms |
+| 1% | **0.980** / 6.11 ms | 0.080 / 52.1 ms | 0.030 / 0.90 ms | 1.000 / 14.3 ms |
 
 *recall@10 / median latency.* **Recall is the result.** Under a correlated
 filter Brindle finds more of the true neighbours than either pgvector strategy
-at every selectivity: at 1%, eleven times as many as iterative scan, in about a
+at every selectivity: at 1%, twelve times as many as iterative scan, in about a
 ninth of the time. From 10% down, at this default beam, it is also faster than
 both iterative scan and the exact scan. Even given its best scan budget, pgvector's
-iterative scan stays below Brindle's recall at about 26 times its latency.
+iterative scan stays below Brindle's recall at about 27 times its latency.
 
 **Where it does not win.** With an *uncorrelated* filter, where matching rows are
 sprinkled through every neighbourhood, pgvector's iterative scan is faster in every
-measured cell: by about 20% to 40% at the default beam, and by up to five times at a
-wide one. Brindle's recall there is mostly level or better, though behind at 1% and the
-default beam. How the two compare depends on which pgvector build you draw, because its
-build is randomised and Brindle's is not. With matches everywhere there is nothing for
-predicate-aware traversal to be clever about.
+measured cell: Brindle takes about 20% to 75% longer at the default beam, and up to
+five times as long at a wide one. Its recall there is level, better or less than half
+a point behind, except at 1% and the default beam, where it is further behind. How the
+two compare depends on which pgvector build you draw, because its build is randomised
+and Brindle's is not. With matches everywhere there is nothing for predicate-aware
+traversal to be clever about.
 With a wide beam (`ef_search` 256)
 and a 1% filter of either kind, an exact scan is faster than Brindle. And under a
 tight correlated filter post-filtering is the cheapest arm of all, while answering

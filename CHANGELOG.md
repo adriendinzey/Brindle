@@ -34,6 +34,15 @@ SELECT min(-(embedding <#> embedding)) AS shortest,
   row is now linked in two ways. Recall on GloVe word vectors is half a point lower at the
   default `ef_search`. [docs/BENCHMARKS.md](docs/BENCHMARKS.md#inner-product-with-rows-of-different-lengths)
   has the figures.
+- **Filters that keep a fifth of the rows or more find more of them.** Such a search could
+  miss rows that filtering after an ordinary search would have found, and raising
+  `brindle.ef_search` hardly helped. On 100 000 rows in 1 000 clusters, recall@10 with a 20%
+  filter goes from 0.90 to 0.99 at the default setting. Most of these searches take 10 to
+  40% longer there on average, and less than that with a higher `brindle.ef_search`. Filters
+  that keep 5% or less take about as long as before, and some of those find more too. This
+  needs no `REINDEX`.
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md#broad-filters-led-by-the-nearest-rows) has the
+  figures.
 
 ## [0.5.1] - 2026-12-30
 

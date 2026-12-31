@@ -113,11 +113,12 @@ kind, and expands those in order of distance along with the frontier. Expanding 
 scores its first `m` non-matching neighbours too, which is how the next nearest are
 met. Non-matching rows still never enter the results. The same search now finds 0.992.
 
-It costs distances, 20 to 90% more of them at `ef_search` 64, and buys nothing when
-few rows match: there the walk already bridges at every step. So it applies only while
-at least one in seven of the rows listed so far matches. At 5% and below, a predicate
-that is spread evenly does the same work as before. One that follows position can still
-switch it on, because a search inside the matching region sees mostly matches.
+It costs distances, 20 to 90% more of them at `ef_search` 64 and 10 to 40% more time,
+and buys nothing when few rows match: there the walk already bridges at every step. So
+it applies only while at least one in seven of the rows listed so far matches. At 5%
+and below, a predicate that is spread evenly does the same work as before. One that
+follows position can still switch it on, because a search inside the matching region
+sees mostly matches.
 
 ### (c) a predicate-aware descent, so the search starts somewhere useful
 
