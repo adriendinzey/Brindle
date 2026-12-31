@@ -70,6 +70,10 @@ for each candidate c popped from the frontier:
     if matching == 0 and detours_left:       # no match within two hops at all
         for n in neighbors(c):
             consider(n)                      # routes only; never returned
+
+    if broad and c is among the 24 nearest met:   # layer 0 only, see below
+        for n in the first m non-matching neighbors:
+            score(n)                         # leads the walk if it is as near
 ```
 
 **Why it terminates and stays cheap.** One expansion reaches at most two hops — a
@@ -78,7 +82,7 @@ expansion*, though it expands normally once it is popped — so each expansion i
 bounded work. What terminates the search is the visited set: a node joins the
 frontier only on first sight, so there are at most *n* expansions. The two-hop
 scan also stops as soon as it has produced `m` matching neighbors, so an
-unselective predicate pays essentially nothing. What bridging mostly spends is
+unselective predicate hardly bridges at all. What bridging mostly spends is
 *predicate evaluations* rather than distance computations: a two-hop node is
 scored only if it matches, and Tier-1 attributes are tested inline without
 touching a vector.
@@ -95,6 +99,25 @@ degree, and so worst on exactly the γ-dense graphs the feature is built around.
 With the per-node charge, an unsatisfiable predicate over a 20 000-node graph
 costs ~530 expansions and ~610 vector distances per query, and that bill is flat
 in the size of the graph.
+
+**Under a broad predicate the nearest rows lead, matching or not.** With half the
+rows matching, an expansion has its `m` matches at once and never bridges, so the
+walk sees only what matching rows link to. A row that only non-matching rows link to
+is then out of reach, and so is a small cluster entered through one, however large
+`ef_search` is. Filtering *after* an ordinary search does not have that problem, and
+used to find more: on 100 000 rows in 1 000 clusters with a 20% filter at `ef_search`
+64, 0.962 against 0.882.
+
+So on layer 0 a filtered walk also keeps the 24 nearest rows it has met, of either
+kind, and expands those in order of distance along with the frontier. Expanding one
+scores its first `m` non-matching neighbours too, which is how the next nearest are
+met. Non-matching rows still never enter the results. The same search now finds 0.992.
+
+It costs distances, 20 to 90% more of them at `ef_search` 64, and buys nothing when
+few rows match: there the walk already bridges at every step. So it applies only while
+at least one in seven of the rows listed so far matches. At 5% and below, a predicate
+that is spread evenly does the same work as before. One that follows position can still
+switch it on, because a search inside the matching region sees mostly matches.
 
 ### (c) a predicate-aware descent, so the search starts somewhere useful
 
@@ -208,6 +231,10 @@ dozen hops away unreachable at any sane `ef_search`.
 |---|---|---|---|
 | detours | `4 × ef_search` non-matching nodes enqueued | one for the descent probe, one for layer 0 | both walks through non-matching ground: the two-hop-stranded case above, and the rescue in § 2(d), which is the larger consumer of layer 0's share |
 | expansions | `16 × ef_search` nodes popped and expanded | every predicate-aware layer search, together | the filtered walk, whatever the predicate does |
+
+The non-matching rows that lead under a broad predicate (§ 2(b)) draw on the second one,
+and on the first only where they are stranded, like any other row. Expanding one scores at
+most `m` more rows than it otherwise would.
 
 The detour allowance is *per phase* rather than per search, because the descent
 probe and the layer-0 walk spend it on different jobs — finding a region that
