@@ -2152,7 +2152,8 @@ fn descend<S: GraphStore>(
             break;
         }
         let is_extra = match live.get(DESCENT_EXPLORED - 1) {
-            Some(c) => is_past(c),
+            // Deleted copies of a live row are as near as it is, and may have lower ids.
+            Some(c) => wide && !is_nearer(next.dist, c.dist),
             None => live.last().is_some_and(|c| *c < next),
         };
         // A live node this near would be in `live`.
@@ -5500,8 +5501,8 @@ mod tests {
         //
         // Only the matching rows are deleted here, which is the case the
         // allowance actually bounds. Tombstone the *whole* table and the
-        // descent's unfiltered navigation has nothing admissible either, so it
-        // sweeps as a plain unfiltered search always has: 363 expansions at
+        // descent's navigation has nothing admissible either, so it
+        // sweeps as a plain unfiltered search always has: 622 expansions at
         // n = 2000 and 2353 at n = 20 000, against a 1024 allowance. Bounding
         // that means changing where an unfiltered search stops.
         let pred = selectivity(10);
@@ -5847,8 +5848,8 @@ mod tests {
     }
 
     /// 200 clusters of 50 rows, far apart, and one row in ten matches: about five a cluster.
-    /// Before a filtered search looked further on its way down, 47 of these 500 ended in the
-    /// wrong cluster. Observed: none.
+    /// Before a filtered search looked further on its way down, 47 of these 500 found nothing
+    /// right. Observed: none.
     #[test]
     fn a_filtered_search_reaches_small_clusters() {
         const CLUSTERS: usize = 200;
@@ -5961,33 +5962,34 @@ mod tests {
     /// or not a filter has the search look further.
     #[test]
     fn the_way_down_stays_short_in_a_crowd() {
+        const ROWS: u32 = 1000;
         let (all, none) = (selectivity(100), selectivity(0));
+        let past = |live: usize| live + DESCENT_KEPT;
         for (what, live, filter, a_layer) in [
-            ("identical", 1000, None, DESCENT_EXPLORED),
-            ("identical", 1000, Some(&all), DESCENT_MATCHING),
-            ("identical", 1000, Some(&none), DESCENT_KEPT),
-            ("deleted", 1, None, 1 + DESCENT_KEPT),
-            ("deleted", 1, Some(&all), 1 + DESCENT_KEPT),
-            ("deleted", 3, Some(&all), 3 + DESCENT_KEPT),
-            ("deleted", 3, Some(&none), 3 + DESCENT_KEPT),
-            ("far", 3, None, DESCENT_EXPLORED),
-            ("far", 3, Some(&all), DESCENT_EXPLORED + DESCENT_KEPT),
+            ("identical", ROWS, None, DESCENT_EXPLORED),
+            ("identical", ROWS, Some(&all), DESCENT_MATCHING),
+            ("identical", ROWS, Some(&none), DESCENT_KEPT),
+            ("in a line", 1, None, past(1)),
+            ("in a line", 1, Some(&all), past(1)),
+            ("in a line", 3, Some(&all), past(3)),
+            ("in a line", 3, Some(&none), past(3)),
+            ("last one far", 3, None, DESCENT_EXPLORED),
+            ("last one far", 3, Some(&all), past(DESCENT_EXPLORED)),
         ] {
             let mut h = Hnsw::new(HnswParams {
                 metric: Metric::L2,
                 ..HnswParams::default()
             });
-            // Each row is linked to the next eight, and the first ones are always live. The
-            // last of those can be behind all the deleted ones.
-            for node in 0..1000u32 {
+            // Each row is linked to the next eight, and only the first ones are live.
+            for node in 0..ROWS {
                 let x = match what {
                     "identical" => 1.0,
-                    "far" if node + 1 == live => 5000.0,
+                    "last one far" if node + 1 == live => 5000.0,
                     _ => node as f32,
                 };
                 let label = AttrValue::Int(50);
                 GraphStoreMut::add_node(&mut h, 1, &[x], &[label], ()).unwrap();
-                let next: Vec<u32> = (node + 1..(node + 9).min(1000)).collect();
+                let next: Vec<u32> = (node + 1..(node + 9).min(ROWS)).collect();
                 h.set_neighbors(node as usize, 1, &next);
                 h.deleted[node as usize] = node >= live;
             }
@@ -5998,6 +6000,40 @@ mod tests {
             }
             let explored = tr.cost.expansions;
             assert_eq!(explored, 2 * a_layer, "{what}, {live} live, {filter:?}");
+        }
+    }
+
+    /// The live rows come last, so every deleted one has a lower id. All of them are at one
+    /// distance from the query, or at none.
+    #[test]
+    fn the_way_down_stays_short_among_deleted_copies() {
+        let all = selectivity(100);
+        for (metric, row, query) in [
+            (Metric::L2, [1.0, 0.0], [0.0, 0.0]),
+            (Metric::Cosine, [1.0, 0.0], [0.0, 0.0]),
+        ] {
+            let mut h = Hnsw::new(HnswParams {
+                metric,
+                ..HnswParams::default()
+            });
+            // Each row is linked to the eight before it.
+            for node in 0..1000u32 {
+                let label = AttrValue::Int(50);
+                GraphStoreMut::add_node(&mut h, 1, &row, &[label], ()).unwrap();
+                let before: Vec<u32> = (node.saturating_sub(8)..node).collect();
+                h.set_neighbors(node as usize, 1, &before);
+                h.deleted[node as usize] = node < 997;
+            }
+            for filter in [None, Some(&all)] {
+                let mut tr = Traversal::unfiltered();
+                let mut starts = vec![Start::scored(&h, &query, 999, &mut tr).unwrap()];
+                way_down(&h, &query, &mut starts, 1, filter, &mut tr);
+                let explored = tr.cost.expansions;
+                assert!(
+                    explored <= 3 + DESCENT_KEPT,
+                    "{metric:?}, {filter:?}: {explored} explored"
+                );
+            }
         }
     }
 
