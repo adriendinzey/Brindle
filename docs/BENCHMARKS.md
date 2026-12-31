@@ -342,15 +342,78 @@ So at the same setting some filtered searches take longer, 41% at worst, and for
 answer all but the last are quicker. If a filtered query got slower and its answers were
 already good enough, lower `ef_search`.
 
-**What is left.** Exploring four finds nearly every query its cluster, and costs ordinary
-searches about 5%. With two, a 10% filter over 1000 small clusters still leaves 27 of 300
-queries with nothing right, against 58 before.
+**What was left.** Exploring four finds nearly every query its cluster, and costs ordinary
+searches about 5%. With two, a 10% filter over 1000 small clusters still left 27 of 300
+queries with nothing right, against 58 before. [The next
+section](#looking-further-under-a-filter) is about those.
 
 Rows inserted into an existing index are placed by the same walk. Of 100 000 clustered rows
 inserted one at a time, 19 to 30 have no neighbor in their own cluster, where it was 47 to
 61, and recall at `ef_search` 64 averages 0.988, close to the 0.990 of a batch build before
 this change (five seeds, outside Postgres). Builds and inserts take about as long as before:
 two runs disagreed on which version was faster, by up to 9%.
+
+All of this section is one-off: no script in the repository reproduces it.
+
+### Looking further under a filter
+
+With many small clusters, some filtered searches still ended in the wrong cluster and found
+nothing right, and a larger `ef_search` hardly helped. After 0.5.1 a filtered search explores
+more of the layer above the bottom one: until it has explored the four nearest nodes that
+match, or the sixteen nearest if fewer of them do.
+[FILTERING.md](FILTERING.md#c-a-predicate-aware-descent-so-the-search-starts-somewhere-useful)
+says why. **Existing indexes gain without a `REINDEX`,** and unfiltered searches do exactly
+what they did.
+
+"Before" in this section already has the [nearest rows leading under broad
+filters](#broad-filters-led-by-the-nearest-rows), so it shows what this change adds to that.
+
+100 000 rows in 1000 clusters, `ef_search` 64, scattered filters, outside Postgres. 300 or
+400 queries on each of five data sets:
+
+| Filter | found nothing right | recall@10 |
+|---|---|---|
+| 5% | 97 → **2** of 1500 | 0.818 → 0.927 |
+| 10% | 196 → **9** of 2000 | 0.879 → 0.987 |
+| 20% | 15 → **1** of 1500 | 0.989 → 0.998 |
+| 50% | 9 → **1** of 1500 | 0.993 → 0.998 |
+
+A larger `ef_search` hardly helped before: at 256, 145 of the 2000 searches under the 10%
+filter still found nothing right.
+
+**What it costs.** The two versions of the library took turns over the same indexes inside
+Postgres, five to fifteen passes of 200 queries, each counting at its fastest. The old one
+ran under two names, and the two came out at most 1.2% apart. Mean times at `ef_search` 64,
+and what the old search needs to find as much:
+
+| Filter | before | now | the old search finds that at |
+|---|---|---|---|
+| none, 1000 clusters | 0.994 / 0.26 ms | 0.994 / 0.26 ms | 64 |
+| none, SIFT, 200 000 rows | 0.982 / 0.87 ms | 0.982 / 0.86 ms | 64 |
+| 1000 clusters, 1% scattered | 0.722 / 4.78 ms | 0.744 / 4.79 ms | not by 80, 5.87 ms |
+| 1000 clusters, 5% scattered | 0.837 / 1.24 ms | 0.919 / 1.24 ms | not by 200, 3.01 ms |
+| 1000 clusters, 10% scattered | 0.913 / 0.88 ms | 0.982 / 0.87 ms | not by 200, 2.10 ms |
+| 1000 clusters, 20% scattered | 1.000 / 0.70 ms | 1.000 / 0.71 ms | 64, 0.70 ms |
+| 1000 clusters, 50% scattered | 0.994 / 0.48 ms | 0.994 / 0.48 ms | 64, 0.48 ms |
+| 1000 clusters, 10 of them | 0.911 / 3.94 ms | 0.913 / 4.03 ms | 72, 4.29 ms |
+| 1000 clusters, 100 of them | 0.937 / 1.97 ms | 0.949 / 1.96 ms | 96, 2.52 ms |
+| 100 clusters, 1% scattered | 0.886 / 3.55 ms | 0.894 / 3.50 ms | not by 72, 3.69 ms |
+| 100 clusters, 10% scattered | 0.994 / 0.81 ms | 0.999 / 0.79 ms | not by 200, 3.83 ms |
+| 100 clusters, 50% scattered | 0.996 / 0.77 ms | 0.996 / 0.76 ms | 72, 0.79 ms |
+| 100 clusters, 5 of them | 0.879 / 3.82 ms | 0.874 / 3.81 ms | 64, 3.82 ms |
+| 100 clusters, 50 of them | 0.881 / 2.23 ms | 0.880 / 2.20 ms | 64, 2.23 ms |
+| SIFT, 200 000 rows, 1% scattered | 0.931 / 4.19 ms | 0.941 / 4.30 ms | 80, 4.92 ms |
+| SIFT, 200 000 rows, 10% scattered | 0.944 / 1.32 ms | 0.956 / 1.38 ms | 80, 1.58 ms |
+| SIFT, 200 000 rows, 50% scattered | 0.982 / 1.04 ms | 0.981 / 1.06 ms | 64, 1.04 ms |
+
+At the same setting no case takes more than 5% longer, and for the same recall most are
+quicker. Where recall hardly moves, 200 queries are too few to tell, so those cases were
+counted again outside Postgres over 2500 queries on five data sets. **One comes out behind:**
+a filter that matches 5 whole clusters of 100 finds slightly less, 0.842 against 0.845, which
+the old search would have found about 2% faster. The rest are level or ahead.
+
+**What is left.** Smaller clusters, and more of them, are still harder: over 200 000 rows in
+2000 clusters, 11 of 500 searches under a 10% filter found nothing right, against 63 before.
 
 All of this section is one-off: no script in the repository reproduces it.
 
