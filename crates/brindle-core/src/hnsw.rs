@@ -363,7 +363,96 @@ struct Beam<'t> {
     deferred: Vec<Cand>,
     /// Set when one row of each vector is enough: those met so far.
     spread: Option<Spread>,
+    /// Set for a filtered walk of the bottom layer.
+    guides: Option<Guides>,
     tr: &'t mut Traversal,
+}
+
+/// The rows nearest the query that a filtered walk has met, matching or not. Under a broad
+/// filter they lead the walk even if they do not match.
+///
+/// A walk that expands only matching rows never meets a row that only others link to, and
+/// may not get from one cluster to the next. A selective filter gets round that by
+/// bridging, which goes on until it has seen `m` matches. Under a broad one the first list
+/// has about that many.
+struct Guides {
+    /// Nearest first, and at most `most`.
+    nearest: Vec<Guide>,
+    most: usize,
+    /// How many rows were in the lists read so far, and how many of those match.
+    listed: usize,
+    matching: usize,
+    /// Rows that do not match and were not near enough to lead, or not for long.
+    left_out: Vec<NodeRef>,
+}
+
+struct Guide {
+    cand: Cand,
+    /// Whether it does not match and has yet to be expanded. One that matches waits in the
+    /// frontier.
+    waiting: bool,
+}
+
+impl Guides {
+    /// How many there are. Closing in on the query and finding the last rows next to it
+    /// takes few, and the vectors read for each are what they cost. Clustered rows are found
+    /// as well with 16, and uniform ones are not.
+    const MOST: usize = 24;
+
+    /// A filter is broad if one row in this many matches, of those the walk has seen. Under
+    /// a more selective one a list has few matches, so bridging does look past them, and
+    /// most of the vectors a guide has read are of no use.
+    const BROAD: usize = 7;
+
+    /// A search with a small `ef` is meant to be a short one, so it gets fewer.
+    fn new(ef: usize) -> Self {
+        let most = ef.min(Self::MOST);
+        Self {
+            nearest: Vec::with_capacity(most + 1),
+            most,
+            listed: 0,
+            matching: 0,
+            left_out: Vec::new(),
+        }
+    }
+
+    /// Whether a row at `dist` is among the nearest. One as far away as the last is not, or
+    /// the rows of an identical crowd would go on taking each other's place.
+    fn is_near(&self, dist: f32) -> bool {
+        self.nearest.len() < self.most
+            || (self.nearest.last()).is_some_and(|last| is_nearer(dist, last.cand.dist))
+    }
+
+    /// Take in a row that was just scored.
+    fn meet(&mut self, cand: Cand, waiting: bool) {
+        let mut out = Some(Guide { cand, waiting });
+        if self.is_near(cand.dist) {
+            let at = self.nearest.partition_point(|g| g.cand < cand);
+            self.nearest.extend(out.take());
+            self.nearest[at..].rotate_right(1);
+            if self.nearest.len() > self.most {
+                out = self.nearest.pop();
+            }
+        }
+        self.left_out
+            .extend(out.filter(|g| g.waiting).map(|g| g.cand.id));
+    }
+
+    /// Whether to read the vectors of rows in `cand`'s list that do not match.
+    fn follow(&self, cand: Cand) -> bool {
+        let is_among = (self.nearest.last()).is_some_and(|last| cand <= last.cand);
+        is_among && self.matching * Self::BROAD >= self.listed
+    }
+
+    /// The nearest guide that has yet to be expanded, if it is nearer than `other`.
+    fn next_before(&mut self, other: Option<&Cand>) -> Option<Cand> {
+        let next = self.nearest.iter_mut().find(|g| g.waiting)?;
+        if other.is_some_and(|other| *other < next.cand) {
+            return None;
+        }
+        next.waiting = false;
+        Some(next.cand)
+    }
 }
 
 impl<'t> Beam<'t> {
@@ -375,8 +464,21 @@ impl<'t> Beam<'t> {
             ef,
             deferred: Vec::new(),
             spread: None,
+            guides: None,
             tr,
         }
+    }
+
+    /// Take the nearest node that is still to be expanded.
+    #[inline]
+    fn next(&mut self) -> Option<Cand> {
+        if let Some(guides) = &mut self.guides {
+            let guide = guides.next_before(self.frontier.peek().map(|Reverse(c)| c));
+            if guide.is_some() {
+                return guide;
+            }
+        }
+        self.frontier.pop().map(|Reverse(c)| c)
     }
 
     /// Distance of the farthest result held. `NaN`, which nothing is farther
@@ -1563,6 +1665,9 @@ fn visit<S: GraphStore>(
     }
     let (d, deleted) = store.distance_and_tombstone(query, node)?;
     beam.tr.cost.distances += 1;
+    if let Some(guides) = &mut beam.guides {
+        guides.meet(Cand { dist: d, id: node }, false);
+    }
     if beam.results.len() < beam.ef || is_nearer(d, beam.farthest()) {
         let mut admissible = store_admissible(store, node, deleted, predicate, memo)?;
         if let Some(spread) = beam.spread.as_mut().filter(|_| admissible) {
@@ -1597,6 +1702,9 @@ fn visit<S: GraphStore>(
 /// match anywhere in its two-hop neighborhood, so such a node routes on through
 /// its non-matching neighbors, limited by the search's detour allowance.
 ///
+/// Under a broad filter the list has enough matches to need no bridge, and the walk is led
+/// by the nearest rows whether they match or not: see [`Guides`].
+///
 /// Node ids are read out of the scratch buffers by index rather than borrowed
 /// across the calls to [`visit`], so one scratch slot can be read while another
 /// is written without aliasing.
@@ -1604,13 +1712,14 @@ fn visit<S: GraphStore>(
 fn expand<S: GraphStore>(
     store: &S,
     query: &[f32],
-    node: NodeRef,
+    from: Cand,
     layer: usize,
     predicate: Option<&Predicate>,
     m: usize,
     beam: &mut Beam,
     scratch: &mut Scratch,
 ) -> Result<bool, S::Error> {
+    let node = from.id;
     let Some(filter) = active_filter(predicate) else {
         store.neighbors(node, layer, &mut scratch.neighbors)?;
         for i in 0..scratch.neighbors.len() {
@@ -1644,6 +1753,10 @@ fn expand<S: GraphStore>(
         } else if scratch.bridges.len() < max_bridges {
             scratch.bridges.push(n);
         }
+    }
+    if let Some(guides) = &mut beam.guides {
+        guides.listed += scratch.neighbors.len();
+        guides.matching += matching;
     }
 
     let mut bi = 0;
@@ -1683,6 +1796,19 @@ fn expand<S: GraphStore>(
             &mut scratch.verdicts,
         )?;
         return Ok(true);
+    }
+    if beam.guides.as_ref().is_some_and(|g| g.follow(from)) {
+        // The first ones will do: a list starts with the links chosen to lead different ways.
+        for &n in &scratch.bridges {
+            if !beam.visited.insert(n) {
+                continue;
+            }
+            let (dist, _) = store.distance_and_tombstone(query, n)?;
+            beam.tr.cost.distances += 1;
+            if let Some(guides) = &mut beam.guides {
+                guides.meet(Cand { dist, id: n }, true);
+            }
+        }
     }
     // It found something, so it has no reason to leave its neighbourhood — unless
     // the walk later ends short. The caller records it for that.
@@ -1855,6 +1981,7 @@ fn walk_layer<S: GraphStore>(
     let filtered = predicate_is_filtered(predicate);
     let mut beam = Beam::new(ef, tr);
     beam.spread = spread.then(|| Spread::new(ef));
+    beam.guides = (filtered && layer == 0).then(|| Guides::new(ef));
 
     for &Start { cand, deleted } in starts {
         if beam.visited.insert(cand.id) {
@@ -1865,12 +1992,15 @@ fn walk_layer<S: GraphStore>(
             if let Some(spread) = beam.spread.as_mut().filter(|_| admissible) {
                 admissible = spread.is_new(store, cand.id)?;
             }
+            if let Some(guides) = &mut beam.guides {
+                guides.meet(cand, false);
+            }
             beam.push(cand, admissible);
         }
     }
 
     loop {
-        while let Some(Reverse(c)) = beam.frontier.pop() {
+        while let Some(c) = beam.next() {
             // A filtered search admits only matching nodes, so a result set that
             // is not yet full means the budget is still unspent and its farthest
             // entry is no cutoff. Unfiltered, the original rule stands, except that
@@ -1888,7 +2018,7 @@ fn walk_layer<S: GraphStore>(
                 beam.tr.expansions -= 1;
             }
             beam.tr.cost.expansions += 1;
-            let bridged = expand(store, query, c.id, layer, predicate, m, &mut beam, scratch)?;
+            let bridged = expand(store, query, c, layer, predicate, m, &mut beam, scratch)?;
             if filtered && !bridged {
                 beam.deferred.push(c);
             }
@@ -1910,6 +2040,10 @@ fn walk_layer<S: GraphStore>(
             break;
         }
         deferred.sort_unstable();
+        // What was not near enough to lead can still be a way out.
+        for node in beam.guides.iter_mut().flat_map(|g| g.left_out.drain(..)) {
+            beam.visited.remove(&node);
+        }
         let mut progressed = false;
         for cand in deferred {
             if beam.tr.detours == 0 {
@@ -5121,6 +5255,170 @@ mod tests {
             "recall@10 over a correlated 5% filter: {recall:.3}"
         );
         assert_eq!(short, 0, "{short} queries came back under 10 rows");
+    }
+
+    // ---- broad filters ----------------------------------------------------
+
+    /// `n` rows in clusters of 50, each row tagged at random with one of 100 labels, and
+    /// queries from the same clusters.
+    fn build_small_clusters(n: usize, seed: u64) -> (Hnsw, Vec<Vec<f32>>) {
+        const DIM: usize = 24;
+        let mut rng = 0x0B5E_55ED ^ (seed << 32);
+        let mut unit = || next_f64(&mut rng) as f32 - 0.5;
+        let clusters = n / 50;
+        let centers: Vec<Vec<f32>> = (0..clusters)
+            .map(|_| (0..DIM).map(|_| unit()).collect())
+            .collect();
+        let mut near = |i: usize| -> Vec<f32> {
+            let center = &centers[i % clusters];
+            center.iter().map(|c| c + unit() * 0.25).collect()
+        };
+        let rows: Vec<_> = (0..n).map(&mut near).collect();
+        let queries = (0..60).map(|i| near(i * 7)).collect();
+        let mut h = Hnsw::new(HnswParams {
+            m: 8,
+            ef_construction: 40,
+            seed: seed + 1,
+            metric: Metric::L2,
+            ..HnswParams::default()
+        });
+        for row in rows {
+            let label = (next_f64(&mut rng) * 100.0) as i64;
+            h.insert_with_attrs(row, vec![AttrValue::Int(label)])
+                .unwrap();
+        }
+        (h, queries)
+    }
+
+    /// A filter in the search must be worth having whatever it matches: no worse than
+    /// searching without it and dropping the rows that fail.
+    #[test]
+    fn a_broad_filter_finds_what_post_filtering_does() {
+        const EF: usize = 64;
+        let mut found = HashMap::new();
+        for seed in 0..5 {
+            let (h, queries) = build_small_clusters(4000, seed);
+            for q in &queries {
+                let all = h.search(q, EF, EF).unwrap();
+                for percent in [20, 30, 50] {
+                    let pred = selectivity(percent);
+                    let truth = matching_truth(&h, q, &pred, 10);
+                    let right = |ids: &mut dyn Iterator<Item = usize>| {
+                        ids.take(10).filter(|id| truth.contains(id)).count()
+                    };
+                    let inside = h.search_filtered(q, 10, EF, &pred).unwrap();
+                    let mut after = all
+                        .iter()
+                        .map(|&(_, id)| id)
+                        .filter(|&id| pred.matches(h.attrs(id)));
+                    let counts: &mut (usize, usize) = found.entry(percent).or_default();
+                    counts.0 += right(&mut inside.iter().map(|&(_, id)| id));
+                    counts.1 += right(&mut after);
+                }
+            }
+        }
+        for (percent, (inside, after)) in found {
+            let (inside, after) = (inside as f64 / 3000.0, after as f64 / 3000.0);
+            println!("{percent}%: inside {inside:.4}, afterwards {after:.4}");
+            assert!(
+                inside >= after - 0.01,
+                "{percent}%: {inside:.3} inside, {after:.3} afterwards"
+            );
+        }
+    }
+
+    /// The start's list has all the matches an expansion looks for, so nothing is bridged,
+    /// and the nearest row hangs on one that does not match.
+    #[test]
+    fn a_row_that_only_others_link_to_is_found() {
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::L2,
+            ..HnswParams::default()
+        });
+        let m = h.m() as u32;
+        let (other, nearest) = (m + 1, m + 2);
+        for id in 0..=nearest {
+            let x = match id {
+                _ if id == nearest => 1.0,
+                _ if id == other => 2.0,
+                _ => 10.0 + id as f32,
+            };
+            let label = AttrValue::Int(i64::from(id != other));
+            GraphStoreMut::add_node(&mut h, 0, &[x], &[label], ()).unwrap();
+        }
+        h.set_neighbors(0, 0, &(1..=other).collect::<Vec<_>>());
+        h.set_neighbors(other as usize, 0, &[0, nearest]);
+        for id in (1..=m).chain([nearest]) {
+            h.set_neighbors(id as usize, 0, &[0]);
+        }
+        let pred = Predicate::And(vec![Atom::Eq {
+            col: 0,
+            value: AttrValue::Int(1),
+        }]);
+        for ef in [1, 4, 10] {
+            let mut tr = Traversal::for_ef(ef);
+            let start = Start::scored(&h, &[0.0], 0, &mut tr).unwrap();
+            let scratch = &mut Scratch::default();
+            let found = search_layer(
+                &h,
+                &[0.0],
+                &[start],
+                ef,
+                0,
+                Some(&pred),
+                &mut tr,
+                scratch,
+                m as usize,
+            )
+            .unwrap();
+            assert_eq!(found.len(), ef);
+            assert_eq!(found[0].id, NodeRef::from(nearest), "ef {ef}");
+        }
+    }
+
+    /// Identical rows are all at one distance, so they can fill the guides once and no more.
+    #[test]
+    fn a_crowd_that_does_not_match_does_not_lead_a_search_astray() {
+        let expansions = |copies: usize| {
+            let (mut h, mut rng) = build_labeled(1500, 16, 1.0);
+            let q: Vec<f32> = (0..16).map(|_| next_f64(&mut rng) as f32).collect();
+            for _ in 0..copies {
+                h.insert_with_attrs(q.clone(), vec![AttrValue::Int(99)])
+                    .unwrap();
+            }
+            let pred = selectivity(50);
+            let (found, cost) = h.search_filtered_with_cost(&q, 10, 64, &pred).unwrap();
+            assert_eq!(found.len(), 10);
+            cost.expansions
+        };
+        let (without, with) = (expansions(0), expansions(1500));
+        assert!(
+            with <= without + Guides::MOST,
+            "{without} without, {with} with"
+        );
+    }
+
+    #[test]
+    fn guides_lead_only_under_a_broad_filter_and_none_is_forgotten() {
+        let cand = |id: NodeRef| Cand {
+            dist: id as f32,
+            id,
+        };
+        let mut guides = Guides::new(2);
+        for (id, waiting) in [(5, true), (3, false), (9, true), (1, true)] {
+            guides.meet(cand(id), waiting);
+        }
+        assert_eq!(guides.left_out, [9, 5], "never near, and pushed out");
+        assert_eq!(guides.next_before(Some(&cand(0))), None);
+        assert_eq!(guides.next_before(Some(&cand(2))), Some(cand(1)));
+        assert_eq!(guides.next_before(None), None, "3 is in the frontier");
+
+        guides.listed = 100;
+        guides.matching = 14;
+        assert!(!guides.follow(cand(1)), "one row in seven has to match");
+        guides.matching = 15;
+        assert!(guides.follow(cand(1)) && guides.follow(cand(3)));
+        assert!(!guides.follow(cand(4)), "not among the nearest");
     }
 
     // ---- what the filtered path is allowed to cost ------------------------
