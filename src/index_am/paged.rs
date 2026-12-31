@@ -1223,7 +1223,15 @@ impl GraphStore for PagedStore {
         query: &[f32],
         node: NodeRef,
     ) -> Result<(f32, Option<bool>), StoreError> {
-        let metric = self.meta.metric;
+        self.distance_under(self.meta.metric, query, node)
+    }
+
+    fn distance_under(
+        &self,
+        metric: Metric,
+        query: &[f32],
+        node: NodeRef,
+    ) -> Result<(f32, Option<bool>), StoreError> {
         self.with_vector(node, |v, deleted| {
             Ok((metric.distance(query, v)?, Some(deleted)))
         })

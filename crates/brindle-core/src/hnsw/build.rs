@@ -27,10 +27,12 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::{
-    check_vector, choose_neighbors, select_neighbors, Cand, GraphStore, Hnsw, HnswError,
-    HnswParams, NodeRef, Scratch, Selection,
+    check_vector, choose_neighbors, is_as_long, select_among, select_neighbors, Cand, GraphStore,
+    Hnsw, HnswError, HnswParams, NodeRef, Scratch, Selection,
 };
+use crate::distance::dot;
 use crate::filter::AttrValue;
+use crate::vector::Metric;
 
 /// Rows inserted one by one before the first batch, so that a batch has a graph to
 /// search.
@@ -81,6 +83,8 @@ impl Host for () {}
 /// that happened. Finding the same verdicts again took nine in ten of the distances a
 /// build of clustered rows computed. The price is about 140 bytes a row at the default
 /// parameters, until the build is finished.
+///
+/// A list chosen by two distances at once ([`Lengths::Differ`]) has nothing here.
 #[derive(Default)]
 struct Memory {
     /// How far each neighbor is from the node whose list it is in, slot for slot beside
@@ -172,11 +176,22 @@ struct BackEdge {
     dist: f32,
 }
 
+/// What is known of the rows' lengths, which decides how they are linked under inner
+/// product.
+#[derive(Clone, Copy, PartialEq)]
+enum Lengths {
+    /// All have this squared length, or nearly. Other metrics stay here, whatever the
+    /// rows are like.
+    Same(Option<f32>),
+    Differ,
+}
+
 /// Builds an [`Hnsw`] from rows added in order.
 pub struct GraphBuilder<H: Host = ()> {
     graph: Hnsw,
     /// Nodes `linked..` are stored in `graph` but nothing leads to them yet.
     linked: usize,
+    lengths: Lengths,
     memory: Memory,
     threads: usize,
     host: H,
@@ -189,6 +204,7 @@ impl<H: Host> GraphBuilder<H> {
         Self {
             graph: Hnsw::new(params),
             linked: 0,
+            lengths: Lengths::Same(None),
             memory: Memory::default(),
             threads: threads.max(1),
             host,
@@ -203,6 +219,7 @@ impl<H: Host> GraphBuilder<H> {
     /// Add a row and its filterable attributes, returning its node id. An error leaves
     /// a graph that is only good for dropping.
     pub fn add(&mut self, vector: Vec<f32>, attrs: Vec<AttrValue>) -> Result<usize, HnswError> {
+        self.note_length(&vector);
         if self.graph.len() < SERIAL_ROWS {
             let id = self.graph.insert_with_attrs(vector, attrs)?;
             self.linked = self.graph.len();
@@ -217,6 +234,22 @@ impl<H: Host> GraphBuilder<H> {
         Ok(id)
     }
 
+    fn note_length(&mut self, vector: &[f32]) {
+        if self.graph.metric != Metric::InnerProduct {
+            return;
+        }
+        if let Lengths::Same(first) = self.lengths {
+            let length = dot(vector, vector);
+            let first = first.unwrap_or(length);
+            self.lengths = if is_as_long(first, length) {
+                Lengths::Same(Some(first))
+            } else {
+                self.memory = Memory::default();
+                Lengths::Differ
+            };
+        }
+    }
+
     /// The finished graph.
     pub fn finish(mut self) -> Result<Hnsw, HnswError> {
         self.link_batch()?;
@@ -226,6 +259,7 @@ impl<H: Host> GraphBuilder<H> {
     fn link_batch(&mut self) -> Result<(), HnswError> {
         let first = self.linked;
         let rows = self.graph.len() - first;
+        let one_length = self.lengths != Lengths::Differ;
 
         let chosen = self.share_out(rows, 1, |graph, i, scratch| {
             let id = first + i;
@@ -237,13 +271,23 @@ impl<H: Host> GraphBuilder<H> {
                 peers.push((Cand { dist, id }, graph.levels(peer) - 1));
             }
             let level = graph.levels(id) - 1;
-            choose_neighbors(graph, id as NodeRef, vector, level, &peers, scratch)
+            choose_neighbors(
+                graph,
+                id as NodeRef,
+                vector,
+                level,
+                &peers,
+                one_length,
+                scratch,
+            )
         })?;
 
-        let nothing_known = self.memory.judged.is_empty();
-        self.memory.grow(&self.graph);
-        if nothing_known {
-            self.memory.catch_up(&self.graph, first)?;
+        if one_length {
+            let nothing_known = self.memory.judged.is_empty();
+            self.memory.grow(&self.graph);
+            if nothing_known {
+                self.memory.catch_up(&self.graph, first)?;
+            }
         }
         let mut back: Vec<BackEdge> = Vec::new();
         for (id, lists) in (first..).zip(&chosen) {
@@ -279,6 +323,13 @@ impl<H: Host> GraphBuilder<H> {
                 if graph.neighbors(id, layer).len() + nodes[i].len() <= cap {
                     return Ok(None);
                 }
+                let base = graph.vector(id);
+                let selecting = &mut scratch.selecting;
+                if !one_length {
+                    let old = graph.neighbors(id, layer).iter().map(|&n| n.into());
+                    let ids: Vec<NodeRef> = old.chain(nodes[i].iter().map(|e| e.row)).collect();
+                    return select_among(graph, node, base, &ids, cap, selecting).map(Some);
+                }
                 scratch.pruning.clear();
                 let edges = nodes[i].iter();
                 scratch.pruning.extend(edges.map(|e| Cand {
@@ -286,9 +337,7 @@ impl<H: Host> GraphBuilder<H> {
                     id: e.row,
                 }));
                 let candidates = memory.candidates(graph, id, layer, &mut scratch.pruning);
-                let base = graph.vector(id);
-                let selecting = &mut scratch.selecting;
-                select_neighbors(graph, node, base, candidates, cap, selecting).map(Some)
+                select_neighbors(graph, node, base, candidates, vec![], cap, selecting).map(Some)
             })?;
             for (edges, pruned) in nodes.iter().zip(&lists) {
                 let BackEdge { node, layer, .. } = edges[0];
@@ -314,6 +363,9 @@ impl<H: Host> GraphBuilder<H> {
     fn set_list(&mut self, id: usize, layer: usize, selected: &Selection) {
         let ids: Vec<u32> = selected.ids().map(|n| n as u32).collect();
         self.graph.set_neighbors(id, layer, &ids);
+        if self.lengths == Lengths::Differ {
+            return;
+        }
         let from = self.graph.layer_slot(id, layer);
         for (dist, cand) in self.memory.dists[from..].iter_mut().zip(&selected.list) {
             *dist = cand.dist;
@@ -330,7 +382,9 @@ impl<H: Host> GraphBuilder<H> {
         let from = self.graph.layer_slot(id, layer) + self.graph.link_counts[list] as usize;
         for (slot, edge) in (from..).zip(edges) {
             self.graph.links[slot] = edge.row as u32;
-            self.memory.dists[slot] = edge.dist;
+            if self.lengths != Lengths::Differ {
+                self.memory.dists[slot] = edge.dist;
+            }
         }
         self.graph.link_counts[list] += edges.len() as u32;
     }
@@ -551,12 +605,22 @@ mod tests {
         rows
     }
 
+    /// The rows that have a direction, all equally long, as normalized embeddings are.
+    fn of_one_length(mut rows: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+        rows.retain(|row| dot(row, row) > 0.0);
+        for row in &mut rows {
+            let length = dot(row, row).sqrt();
+            row.iter_mut().for_each(|x| *x /= length);
+        }
+        rows
+    }
+
     #[test]
     fn remembering_verdicts_does_not_change_the_graph() {
         for (metric, m, gamma, rows) in [
             (Metric::L2, 16, 1.0, awkward_rows()),
             (Metric::Cosine, 16, 1.0, awkward_rows()),
-            (Metric::InnerProduct, 4, 1.0, awkward_rows()),
+            (Metric::InnerProduct, 4, 1.0, of_one_length(awkward_rows())),
             (Metric::L2, 4, 2.5, rows(ROWS, false)),
             (Metric::Cosine, 4, 1.0, rows(ROWS, true)),
         ] {
@@ -580,9 +644,13 @@ mod tests {
 
     #[test]
     fn a_build_remembers_its_lists_as_they_are() {
-        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+        for (metric, rows) in [
+            (Metric::L2, awkward_rows()),
+            (Metric::Cosine, awkward_rows()),
+            (Metric::InnerProduct, of_one_length(awkward_rows())),
+        ] {
             let mut builder = GraphBuilder::new(params(metric), 1, ());
-            for row in awkward_rows() {
+            for row in rows {
                 builder.add(row, Vec::new()).expect("a good row");
             }
             builder.link_batch().expect("a batch");
@@ -611,8 +679,9 @@ mod tests {
                     let cap = graph.max_degree(layer);
                     let (node, base) = (id as NodeRef, graph.vector(id));
                     let mut selecting = super::super::Selecting::default();
-                    let again = select_neighbors(graph, node, base, fresh, cap, &mut selecting)
-                        .expect("a list of nodes there are");
+                    let again =
+                        select_neighbors(graph, node, base, fresh, vec![], cap, &mut selecting)
+                            .expect("a list of nodes there are");
                     assert_eq!(again.passed, known.passed as usize);
                     assert_eq!(again.ids().collect::<Vec<_>>(), was);
                 }
@@ -622,6 +691,89 @@ mod tests {
                 "{metric:?}: hardly anything was judged"
             );
         }
+    }
+
+    /// Rows that lean one way, some much longer than others, as in recommendation data where
+    /// the popular items are long.
+    fn leaning_rows(count: usize) -> Vec<Vec<f32>> {
+        let mut rng = 0x1EA4;
+        let mut unit = || (xorshift64(&mut rng) >> 40) as f32 / (1 << 24) as f32 - 0.5;
+        (0..count)
+            .map(|_| {
+                let length = (5.0 * unit()).exp();
+                let mut row: Vec<f32> = (0..DIM).map(|_| unit() * length).collect();
+                row[0] += 3.0 * length;
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_row_can_be_reached() {
+        const COUNT: usize = 2000;
+        for (what, rows) in [
+            ("clusters", rows(COUNT, false)),
+            ("leaning rows", leaning_rows(COUNT)),
+        ] {
+            for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+                for (how, graph) in [
+                    ("in batches", build(params(metric), 2, (), &rows)),
+                    ("one by one", one_by_one(params(metric), &rows)),
+                ] {
+                    let found = graph.search(&rows[0], COUNT, COUNT).expect("search");
+                    let lost = COUNT - found.len();
+                    assert!(
+                        lost <= COUNT / 1000,
+                        "{metric:?}, {what}, {how}: {lost} lost"
+                    );
+                }
+            }
+        }
+    }
+
+    /// If the lists hold nothing but the longest rows, the longest in some other direction
+    /// than most are out of reach, and those can be what a query wants.
+    #[test]
+    fn inner_product_finds_long_rows_that_lean_no_way() {
+        let rows = leaning_rows(2000);
+        for (how, graph) in [
+            (
+                "in batches",
+                build(params(Metric::InnerProduct), 2, (), &rows),
+            ),
+            (
+                "one by one",
+                one_by_one(params(Metric::InnerProduct), &rows),
+            ),
+        ] {
+            let queries: Vec<_> = seeded_rows(0xD1FF, 100, false)
+                .into_iter()
+                .map(|mut query| {
+                    query[0] = 0.0;
+                    let tenth = graph.brute_force(&query, 10).expect("exact")[9].0;
+                    (query, tenth)
+                })
+                .collect();
+            let recall = recall(&graph, &queries, 64, None);
+            assert!(recall >= 0.98, "{how}: {recall}");
+        }
+    }
+
+    /// The rows decide for themselves whether inner product needs links by L2 as well. A
+    /// builder that knows them to be equally long only saves them the trouble.
+    #[test]
+    fn rows_of_one_length_are_linked_by_inner_product_alone() {
+        let rows = of_one_length(rows(ROWS, false));
+        let mut told = GraphBuilder::new(params(Metric::InnerProduct), 2, ());
+        let mut untold = GraphBuilder::new(params(Metric::InnerProduct), 2, ());
+        untold.lengths = Lengths::Differ;
+        for row in &rows {
+            told.add(row.clone(), Vec::new()).expect("a good row");
+            untold.add(row.clone(), Vec::new()).expect("a good row");
+        }
+        assert!(told.lengths != Lengths::Differ, "rounding makes a length");
+        let told = told.finish().expect("a graph").to_bytes();
+        assert!(told == untold.finish().expect("a graph").to_bytes());
     }
 
     /// Boilerplate text and documents loaded twice give rows with equal vectors. They used
