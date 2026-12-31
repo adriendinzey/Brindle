@@ -164,21 +164,21 @@ same rows and same ground truth on every side:
 
 | rows matching the filter | Brindle | pgvector iterative | pgvector post-filter | exact scan |
 |---|---|---|---|---|
-| 50% | **0.937** / 1.17 ms | 0.840 / 0.70 ms | 0.687 / 0.90 ms | 1.000 / 27.1 ms |
-| 10% | **0.807** / 3.93 ms | 0.653 / 5.24 ms | 0.170 / 0.89 ms | 1.000 / 16.8 ms |
-| 5% | **0.710** / 4.22 ms | 0.617 / 6.10 ms | 0.113 / 0.89 ms | 1.000 / 15.5 ms |
-| 1% | **0.980** / 6.11 ms | 0.080 / 52.1 ms | 0.030 / 0.90 ms | 1.000 / 14.3 ms |
+| 50% | **0.937** / 1.05 ms | 0.817 / 0.56 ms | 0.657 / 0.79 ms | 1.000 / 26.8 ms |
+| 10% | **0.800** / 3.75 ms | 0.650 / 4.71 ms | 0.170 / 0.78 ms | 1.000 / 16.3 ms |
+| 5% | **0.710** / 4.10 ms | 0.663 / 5.47 ms | 0.113 / 0.81 ms | 1.000 / 14.9 ms |
+| 1% | **0.980** / 5.90 ms | 0.080 / 47.5 ms | 0.030 / 0.81 ms | 1.000 / 13.6 ms |
 
 *recall@10 / median latency.* **Recall is the result.** Under a correlated
 filter Brindle finds more of the true neighbours than either pgvector strategy
-at every selectivity: at 1%, twelve times as many as iterative scan, in about a
-ninth of the time. From 10% down, at this default beam, it is also faster than
+at every selectivity: at 1%, twelve times as many as iterative scan, in about an
+eighth of the time. From 10% down, at this default beam, it is also faster than
 both iterative scan and the exact scan. Even given its best scan budget, pgvector's
-iterative scan stays below Brindle's recall at about 27 times its latency.
+iterative scan stays below Brindle's recall at about 24 times its latency.
 
 **Where it does not win.** With an *uncorrelated* filter, where matching rows are
 sprinkled through every neighbourhood, pgvector's iterative scan is faster in every
-measured cell: Brindle takes about 20% to 75% longer at the default beam, and up to
+measured cell: Brindle takes about 30% to 90% longer at the default beam, and up to
 five times as long at a wide one. Its recall there is level, better or less than half
 a point behind, except at 1% and the default beam, where it is further behind. How the
 two compare depends on which pgvector build you draw, because its build is randomised

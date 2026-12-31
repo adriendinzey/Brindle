@@ -799,39 +799,39 @@ unnoticed for four tasks (`docs/FILTERING.md` § 2(d)).
 
 | selectivity | ef | brindle | pgv_iter | pgv_post | exact |
 |---|---|---|---|---|---|
-| 50% | 64 | **0.937** / 1.17 ms | 0.840 / **0.70** | 0.687 / 0.90 | 1.000 / 27.1 |
-| 50% | 256 | **0.960** / 1.80 | 0.847 / **0.87** | 0.747 / 1.14 | " |
-| 10% | 64 | **0.807** / 3.93 | 0.653 / 5.24 | 0.170 / **0.89** | 1.000 / 16.8 |
-| 10% | 256 | **0.907** / 9.14 | 0.707 / 5.26 | 0.197 / **1.44** | " |
-| 5% | 64 | **0.710** / 4.22 | 0.617 / 6.10 | 0.113 / **0.89** | 1.000 / 15.5 |
-| 5% | 256 | **0.817** / 10.2 | 0.647 / 6.43 | 0.140 / **1.44** | " |
-| 1% | 64 | **0.980** / 6.11 | 0.080 / 52.1 | 0.030 / **0.90** | 1.000 / 14.3 |
-| 1% | 256 | **1.000** / 16.8 | 0.080 / 51.4 | 0.030 / **1.46** | " |
+| 50% | 64 | **0.937** / 1.05 ms | 0.817 / **0.56** | 0.657 / 0.79 | 1.000 / 26.8 |
+| 50% | 256 | **0.960** / 1.78 | 0.827 / **0.83** | 0.723 / 1.03 | " |
+| 10% | 64 | **0.800** / 3.75 | 0.650 / 4.71 | 0.170 / **0.78** | 1.000 / 16.3 |
+| 10% | 256 | **0.880** / 9.28 | 0.677 / 4.63 | 0.200 / **1.32** | " |
+| 5% | 64 | **0.710** / 4.10 | 0.663 / 5.47 | 0.113 / **0.81** | 1.000 / 14.9 |
+| 5% | 256 | **0.817** / 10.4 | 0.687 / 5.45 | 0.143 / **1.33** | " |
+| 1% | 64 | **0.980** / 5.90 | 0.080 / 47.5 | 0.030 / **0.81** | 1.000 / 13.6 |
+| 1% | 256 | **1.000** / 16.3 | 0.083 / 46.4 | 0.033 / **1.34** | " |
 
 `exact` is a sequential scan with the index disabled; it has no `ef_search`, so
 one figure covers both rows.
 
 **Recall is what nobody else reaches, and at the default beam it is the faster
-index too.** At 1% selectivity Brindle answers at 0.980<!--local,1,64,brindle,recall--> recall in 6.11<!--local,1,64,brindle,ms--> ms.
-pgvector's iterative scan reaches 0.080<!--local,1,64,pgv_iter,recall--> in 52.1<!--local,1,64,pgv_iter,ms--> ms: Brindle finds twelve
-times as many of the true rows in about a ninth of the time. The exact scan,
-always correct, takes 14.3<!--local,1,-,exact,ms--> ms, more than twice Brindle's latency for the last two
+index too.** At 1% selectivity Brindle answers at 0.980<!--local,1,64,brindle,recall--> recall in 5.90<!--local,1,64,brindle,ms--> ms.
+pgvector's iterative scan reaches 0.080<!--local,1,64,pgv_iter,recall--> in 47.5<!--local,1,64,pgv_iter,ms--> ms: Brindle finds twelve
+times as many of the true rows in about an eighth of the time. The exact scan,
+always correct, takes 13.6<!--local,1,-,exact,ms--> ms, more than twice Brindle's latency for the last two
 points of recall. At 10% and 5% the picture is the same: Brindle is ahead of
 iterative scan on recall and on latency, and faster than the exact scan.
 
 **At 50% iterative scan is faster.** Brindle answers at 0.937<!--local,50,64,brindle,recall--> in
-1.17<!--local,50,64,brindle,ms--> ms against iterative scan's 0.840<!--local,50,64,pgv_iter,recall--> in 0.70<!--local,50,64,pgv_iter,ms--> ms; both are far below the exact
-scan's 27.1<!--local,50,-,exact,ms--> ms. Half the rows match, so a typical query starts inside or
+1.05<!--local,50,64,brindle,ms--> ms against iterative scan's 0.817<!--local,50,64,pgv_iter,recall--> in 0.56<!--local,50,64,pgv_iter,ms--> ms; both are far below the exact
+scan's 26.8<!--local,50,-,exact,ms--> ms. Half the rows match, so a typical query starts inside or
 beside the matching region and seldom needs to bridge.
 
 **Post-filtering is the fastest column at every tight point and the least
-useful.** 0.030<!--local,1,256,pgv_post,recall--> recall means it found, on average, less than a third of one of the
+useful.** 0.030<!--local,1,64,pgv_post,recall--> recall means it found, on average, less than a third of one of the
 ten rows the query asked for. Speed on a wrong answer is not a trade-off.
 
 **The wide beam is where Brindle still costs more.** At `ef_search` 256 it
-takes 9.14<!--local,10,256,brindle,ms--> to 16.8<!--local,1,256,brindle,ms--> ms at the tight end: slower than iterative scan at 10%
+takes 9.28<!--local,10,256,brindle,ms--> to 16.3<!--local,1,256,brindle,ms--> ms at the tight end: slower than iterative scan at 10%
 and 5%, and at 1% slower than the exact scan, though still well ahead of
-iterative scan's 51.4<!--local,1,256,pgv_iter,ms--> ms there.
+iterative scan's 46.4<!--local,1,256,pgv_iter,ms--> ms there.
 
 ### pgvector's figure is a range, not a number
 
@@ -840,11 +840,10 @@ at length above, and which an earlier draft of *this* section then ignored by
 quoting one run as though it were the value.
 
 The harness measures three builds of pgvector's index at the headline point and
-reports each. Over the six made for this version, in two runs, iterative-scan recall at
-1% correlated stayed within two points of the table's; 30 builds in earlier
-sessions ranged **0.057 – 0.120**.
+reports each. Iterative-scan recall at 1% correlated ranged **0.057 – 0.120** over 36
+builds in earlier sessions, and the six made for this version, in two runs, stayed within that.
 Brindle's figure at that point is identical in every run. In the run above the three
-took 52–53 ms.
+took about 48 ms.
 
 ### What pgvector's scan budget actually buys
 
@@ -855,46 +854,47 @@ itself (`=== what the pgvector scan budget buys ===`):
 
 | mode | `max_scan_tuples` | `scan_mem_multiplier` | recall | p50 |
 |---|---|---|---|---|
-| relaxed_order | 20 000 (default) | 1 (default) | 0.080 | 51.9 ms |
-| relaxed_order | 20 000 | 8 | 0.080 | 50.7 ms |
-| relaxed_order | 1 000 000 | 1 | 0.233 | 104.5 ms |
-| relaxed_order | 1 000 000 | 8 | **0.633** | 166.1 ms |
-| strict_order | 1 000 000 | 8 | 0.153 | 156.1 ms |
+| relaxed_order | 20 000 (default) | 1 (default) | 0.080 | 47.8 ms |
+| relaxed_order | 20 000 | 8 | 0.080 | 48.0 ms |
+| relaxed_order | 1 000 000 | 1 | 0.153 | 93.3 ms |
+| relaxed_order | 1 000 000 | 8 | **0.837** | 139.3 ms |
+| strict_order | 1 000 000 | 8 | 0.053 | 141.4 ms |
 
 **Raising `scan_mem_multiplier` alone changes nothing**: the first two rows of
 that table have the same recall, because `max_scan_tuples` binds first. Raising
 tuples alone helps a little; only both together get pgvector near its ceiling.
 
 So pgvector's best case at 1% correlated is the fourth row above, against
-Brindle's 0.980<!--local,1,64,brindle,recall--> at 6.11<!--local,1,64,brindle,ms--> ms: still behind on recall, and about 27 times
+Brindle's 0.980<!--local,1,64,brindle,recall--> at 5.90<!--local,1,64,brindle,ms--> ms: still behind on recall, and about 24 times
 slower. That row depends most on the build pgvector drew: in the other run made for this
-version it found 85%. `relaxed_order` is the better mode; `strict_order` at the same open budget
-is the last row.
+version it found 77%, and in the two before those 63% and 85%. `relaxed_order` is the better
+mode; `strict_order` at the same open budget is the last row.
 
 ### Uncorrelated predicate — where Brindle does *not* win
 
 | selectivity | ef | brindle | pgv_iter | pgv_post | exact |
 |---|---|---|---|---|---|
-| 50% | 64 | **0.993** / 1.09 ms | 0.987 / **0.63** | 0.987 / 0.87 | 1.000 / 25.0 |
-| 50% | 256 | **1.000** / 1.64 | **1.000** / **0.84** | **1.000** / 1.04 | " |
-| 10% | 64 | **1.000** / 1.16 | 0.993 / **0.90** | 0.567 / 0.91 | 1.000 / 16.0 |
-| 10% | 256 | **1.000** / 2.99 | **1.000** / **0.92** | **1.000** / 1.18 | " |
-| 5% | 64 | 0.997 / 1.59 | **1.000** / 1.17 | 0.240 / **0.89** | 1.000 / 14.8 |
-| 5% | 256 | 0.997 / 4.48 | **1.000** / **1.14** | 0.960 / 1.40 | " |
-| 1% | 64 | 0.917 / 3.77 | **0.963** / 3.10 | 0.030 / **0.89** | 1.000 / 13.9 |
-| 1% | 256 | **0.990** / 14.8 | 0.967 / 2.89 | 0.217 / **1.50** | " |
+| 50% | 64 | **0.993** / 1.05 ms | 0.947 / **0.54** | 0.947 / 0.78 | 1.000 / 24.5 |
+| 50% | 256 | **1.000** / 1.64 | 0.957 / **0.82** | 0.957 / 0.98 | " |
+| 10% | 64 | **1.000** / 1.09 | 0.960 / 0.85 | 0.543 / **0.83** | 1.000 / 15.4 |
+| 10% | 256 | **1.000** / 2.83 | 0.967 / **0.86** | 0.967 / 1.10 | " |
+| 5% | 64 | **0.997** / 1.54 | 0.967 / 1.05 | 0.233 / **0.82** | 1.000 / 14.3 |
+| 5% | 256 | **0.997** / 4.22 | 0.967 / **0.97** | 0.927 / 1.23 | " |
+| 1% | 64 | 0.920 / 3.70 | **0.943** / 2.68 | 0.030 / **0.81** | 1.000 / 13.3 |
+| 1% | 256 | **0.987** / 14.4 | 0.957 / 2.76 | 0.217 / **1.36** | " |
 
 When matching rows are spread through every neighbourhood, iterative scan is
 excellent. **It is faster than Brindle in every cell.** At the default beam Brindle
-takes 22% longer at 1% (3.77<!--spread,1,64,brindle,ms--> ms against 3.10<!--spread,1,64,pgv_iter,ms-->) and 73% longer at 50%, where it also
+takes 38% longer at 1% (3.70<!--spread,1,64,brindle,ms--> ms against 2.68<!--spread,1,64,pgv_iter,ms-->) and 92% longer at 50%, where it also
 follows [rows that do not match](#broad-filters-led-by-the-nearest-rows). At the wide one it
 takes three to five times as long from 10% down, and at 1% longer than the exact scan.
 That last cell is where the [second way down](#two-ways-down-instead-of-one) shows most:
 it finds two points more than it did without, and takes a third longer.
 
-**The recall columns depend on which build pgvector drew.** In both runs made for this
-version Brindle is level or ahead in five of the eight cells. It was behind at 5%, by a third
-of a point, and at 1% with the default beam.
+**The recall columns depend on which build pgvector drew,** and the one in this table missed
+more than most. Brindle is ahead here in every cell but 1% at the default beam. In the two
+runs before, on the same rows and queries, pgvector found every row at 5% and Brindle was a
+third of a point behind; at 10% and 50% they were level or nearly so.
 
 Brindle has no edge to expect here. With matches everywhere, pulling more candidates
 finds them, and there is nothing for predicate-aware traversal to be clever
@@ -911,7 +911,7 @@ into recall until there is none left to find:
 
 | correlated | ef 64 | 256 | 1024 | 4096 |
 |---|---|---|---|---|
-| 10% | 0.807 | 0.907 | 0.997 | 1.000 |
+| 10% | 0.800 | 0.880 | 0.993 | 0.997 |
 | 5% | 0.710 | 0.817 | 0.860 | 0.970 |
 | 1% | 0.980 | 1.000 | 1.000 | 1.000 |
 
@@ -958,6 +958,12 @@ and § 2(d).
   tenth of a millisecond is a large share of the total; recall is deterministic on
   Brindle's side and moves on pgvector's, whose build is randomised (see the note
   further up).
+- **Thirty queries are few, and a change to Brindle can move a cell by chance.** When filtered
+  searches began to [look further](#looking-further-under-a-filter), the correlated 10% cells
+  lost 2 of their 300 true rows at the default beam and 8 at the wide one. Over 2000 queries on
+  five data sets like this one, the two versions came out within a quarter of a point of each
+  other, which is no more than chance. That check is one-off: no script in the repository
+  reproduces it.
 - The same `-march=native` asymmetry described in the unfiltered comparison
   applies here unchanged.
 - **Both sides build at `m = 16`, `ef_construction = 64`, and Brindle at
