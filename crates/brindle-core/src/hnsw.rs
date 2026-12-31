@@ -2138,26 +2138,29 @@ fn descend<S: GraphStore>(
             }
         }
     }
-    // How far past the live nodes it has a walk goes while they are too few, so that one
-    // row in a layer of deleted ones does not send every search through all of them.
+    // How many deleted nodes a walk explores past the first live ones, so that a few rows in
+    // a layer of deleted ones do not send every search through all of them.
     let mut spare = DESCENT_KEPT;
     while let Some(Reverse(next)) = frontier.pop() {
         // Of nodes at one distance the lower id is the nearer, so that a crowd of identical
         // rows counts too. Not when there is no distance: one of those may yet lead to a
         // row that has one.
         let is_past = |c: &Cand| !c.dist.is_nan() && *c < next;
-        if matching.get(DESCENT_MATCHING - 1).is_some_and(is_past) {
+        if matching.get(DESCENT_MATCHING - 1).is_some_and(is_past)
+            || live.get(explored - 1).is_some_and(is_past)
+        {
             break;
         }
-        match live.get(explored - 1) {
-            Some(c) if is_past(c) => break,
-            None if live.last().is_some_and(|c| *c < next) => {
-                if spare == 0 {
-                    break;
-                }
-                spare -= 1;
+        let is_extra = match live.get(DESCENT_EXPLORED - 1) {
+            Some(c) => is_past(c),
+            None => live.last().is_some_and(|c| *c < next),
+        };
+        // A live node this near would be in `live`.
+        if is_extra && live.binary_search(&next).is_err() {
+            if spare == 0 {
+                break;
             }
-            _ => {}
+            spare -= 1;
         }
         tr.cost.expansions += 1;
         match filter {
@@ -2982,8 +2985,11 @@ pub fn search_generic<S: GraphStore>(
                 }
             }
             if let Some(near) = near {
-                seeds.clear();
-                seeds.push(near);
+                // The one from the layer above can still be the nearer.
+                if seeds.first().is_none_or(|seed| near.cand < seed.cand) {
+                    seeds.clear();
+                    seeds.push(near);
+                }
                 continue;
             }
             // If not, the layer is probed for one. The nearest node is way in enough: its
@@ -5521,11 +5527,11 @@ mod tests {
         // The expansion allowance is 16x ef, so a tenfold graph may cost at most
         // the slack between the small case and that ceiling — never tenfold.
         //
-        // The extra ef is what the descent's *navigation* spends: it runs
-        // unfiltered and so draws on no allowance. It stays small here because
+        // The extra ef is what the descent's *navigation* spends: it goes through
+        // every live node and so draws on no allowance. It stays small here because
         // only the matching rows are deleted, leaving navigation plenty that is
         // admissible; tombstone the whole table and that term is unbounded, as
-        // it is for a plain unfiltered search. Observed 1036 of 1088.
+        // it is for a plain unfiltered search. Observed 1052 of 1088.
         let ceiling = 16 * 64 + 64;
         assert!(
             costs[1] <= ceiling,
@@ -5811,6 +5817,35 @@ mod tests {
         }
     }
 
+    /// The probe finds node 3 on layer 2. Layer 1 leads only to node 4, which matches too but
+    /// is further away, and nothing on the bottom layer leads from there to the answer.
+    #[test]
+    fn a_nearer_match_from_the_layer_above_is_kept() {
+        let mut h = Hnsw::new(HnswParams {
+            metric: Metric::L2,
+            ..HnswParams::default()
+        });
+        let rows = [(1.0, 9), (2.0, 9), (3.0, 9), (5.0, 0), (-6.0, 0), (4.5, 0)];
+        for (x, label) in rows {
+            GraphStoreMut::add_node(&mut h, 2, &[x], &[AttrValue::Int(label)], ()).unwrap();
+        }
+        GraphStoreMut::set_entry(&mut h, 0, 2).unwrap();
+        let links: [(usize, usize, &[u32]); 7] = [
+            (0, 2, &[1]),
+            (1, 2, &[0, 2]),
+            (2, 2, &[1, 3]),
+            (0, 1, &[1]),
+            (1, 1, &[0, 4]),
+            (3, 0, &[5]),
+            (5, 0, &[3]),
+        ];
+        for (node, layer, list) in links {
+            h.set_neighbors(node, layer, list);
+        }
+        let found = h.search_filtered(&[0.0], 1, 1, &selectivity(5)).unwrap();
+        assert_eq!(found, [(4.5 * 4.5, 5)]);
+    }
+
     /// 200 clusters of 50 rows, far apart, and one row in ten matches: about five a cluster.
     /// Before a filtered search looked further on its way down, 47 of these 500 ended in the
     /// wrong cluster. Observed: none.
@@ -5935,14 +5970,21 @@ mod tests {
             ("deleted", 1, Some(&all), 1 + DESCENT_KEPT),
             ("deleted", 3, Some(&all), 3 + DESCENT_KEPT),
             ("deleted", 3, Some(&none), 3 + DESCENT_KEPT),
+            ("far", 3, None, DESCENT_EXPLORED),
+            ("far", 3, Some(&all), DESCENT_EXPLORED + DESCENT_KEPT),
         ] {
             let mut h = Hnsw::new(HnswParams {
                 metric: Metric::L2,
                 ..HnswParams::default()
             });
-            // Each row is linked to the next eight, and the first ones are always live.
+            // Each row is linked to the next eight, and the first ones are always live. The
+            // last of those can be behind all the deleted ones.
             for node in 0..1000u32 {
-                let x = if what == "deleted" { node as f32 } else { 1.0 };
+                let x = match what {
+                    "identical" => 1.0,
+                    "far" if node + 1 == live => 5000.0,
+                    _ => node as f32,
+                };
                 let label = AttrValue::Int(50);
                 GraphStoreMut::add_node(&mut h, 1, &[x], &[label], ()).unwrap();
                 let next: Vec<u32> = (node + 1..(node + 9).min(1000)).collect();
