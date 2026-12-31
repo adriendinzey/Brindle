@@ -97,8 +97,8 @@ node would let one unit of allowance queue an entire neighbor list, each member 
 which then pays a two-hop scan of its own when popped: work quadratic in the
 degree, and so worst on exactly the γ-dense graphs the feature is built around.
 With the per-node charge, an unsatisfiable predicate over a 20 000-node graph
-costs ~560 expansions and ~740 vector distances per query, against ~440 and ~490
-over 2000 nodes: the allowance is the same, and only the way down gets longer.
+costs ~560 expansions and ~740 vector distances per query, and that bill is flat
+in the size of the graph: over 60 000 nodes it is ~560 and ~780.
 
 **Under a broad predicate the nearest rows lead, matching or not.** With half the
 rows matching, an expansion has its `m` matches at once and never bridges, so the
@@ -151,14 +151,14 @@ else:
 ```
 
 Navigation goes through every node, matching or not, because the nearest nodes to
-the query do not depend on the filter. The second step is the filter's own: it
-hands one foothold in the matching set down to the next layer. Under a scattered
-filter navigation has nearly always met one. Under a correlated one it has not,
-and a predicate-aware probe looks for it, seeded from the nearest node navigation
-just found *and* from what the layer above found. Layer 0 is then entered from
-both: the usual entry points, and a node that actually matches. It starts inside
-the matching region instead of tens of hops from it. No more than `ef_search` of
-the usual ones are used, because each is explored out of the allowance
+the query do not depend on the filter. The second step is the filter's own: it hands
+one foothold in the matching set down to the next layer. Under a broad filter
+navigation has nearly always met one. Under a selective or a correlated one it often
+has not, and a predicate-aware probe looks for it, seeded from the nearest node
+navigation just found *and* from what the layer above found. Layer 0 is then entered
+from both: the usual entry points, and a node that actually matches. It starts
+inside the matching region instead of tens of hops from it. No more than `ef_search`
+of the usual ones are used, because each is explored out of the allowance
 [below](#what-bounds-all-this) whether it matches or not.
 
 Navigation explores the two nearest nodes it meets on a layer, where plain HNSW
@@ -169,13 +169,16 @@ the edge of the wrong cluster, and what is below seldom leads out of it.
 
 **On layer 1 a filter makes navigation look further.** With many small clusters, about one
 way down in seven still ends outside the query's own cluster. Without a filter that hardly
-matters: every node on layer 0 leads on, and nearly every search finds its way over. With
-one, only matching nodes do, and a search that starts in the wrong cluster stays there. In
-every lost search we traced, no row of the right cluster was ever looked at. So on the last
-layer above the bottom, a filtered search goes on until it has explored:
+matters: every node on layer 0 leads on, and nearly every search finds its way over. Under a
+selective one only matching nodes do, and a search that starts in the wrong cluster stays
+there. In every lost search we traced, no row of the right cluster was ever looked at. So on
+the last layer above the bottom, a filtered search goes on until it has explored:
 
 - the **four nearest nodes that match**, or
 - the **sixteen nearest** of any kind, if fewer than four of those match.
+
+Deleted nodes count as neither, but it stops after sixteen of them, so that a table with
+many deleted rows does not make every search long.
 
 The rarer the matches, the further it looks. A filter that nearly every row passes costs a
 search two more nodes there; one that a tenth of the rows pass usually costs it all
@@ -272,7 +275,7 @@ The second exists because the first cannot bound everything. A node that
 deliberately keeps going while that heap is under-filled. With every match
 deleted, nothing about the predicate ends the walk: measured, the search expanded
 206 nodes at n = 2000 and 2007 at n = 20 000, i.e. Θ(*n*). The expansion
-allowance holds it to 527 and 1052 — the second being the ceiling itself plus what
+allowance holds it to 538 and 1052 — the second being the ceiling itself plus what
 navigation spends on its way down.
 
 **What it does not bound, and the honest limit of the claim.** Only the
@@ -301,7 +304,7 @@ is not needed. On the correlated fixture it lifts recall@10 from 0.93 to 1.00 at
 and cost are identical at 1× and 4×, to the distance, because a detour is only
 ever charged where two hops turn up no match at all, which there is almost
 nowhere. What it does cost is ~3× on a predicate nothing satisfies — 175
-expansions per query at 1×, 559 at 4× — a bill that hardly grows with the size of
+expansions per query at 1×, 559 at 4× — a bill that stays flat in the size of
 the graph.
 
 ## 3. How predicates reach the index

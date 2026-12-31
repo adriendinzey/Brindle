@@ -271,7 +271,8 @@ impl Traversal {
     /// to the distance — because a detour is only ever charged where two hops
     /// turn up no match at all, which there is almost nowhere. What it does
     /// cost is ~3× on a predicate nothing satisfies (175 expansions per query
-    /// at 1×, 559 at 4×), a bill that hardly grows with the graph either way.
+    /// at 1×, 559 at 4×), a bill that stays flat in the size of the graph
+    /// either way.
     const DETOURS_PER_EF: usize = 4;
 
     /// Expansion allowance, as a multiple of `ef`.
@@ -5470,10 +5471,10 @@ mod tests {
                     .search_filtered_with_cost(&q, 10, 64, &never)
                     .expect("filtered search");
                 assert!(res.is_empty());
-                // Observed at most 498 distances and 439 expansions at n = 2000,
-                // and 751 and 559 at 20 000. The allowance is the same for both
-                // and the rest is the way down, so a graph ten times the size
-                // costs a little more, which is the property that matters.
+                // Observed at most 751 distances and 559 expansions at n = 20 000,
+                // and 832 and 564 at 60 000: flat in the graph, which is the
+                // property that matters. At n = 2000 the search runs out of nodes
+                // to look at before it runs out of allowance, at 498 and 439.
                 // The bars also hold the allowance's *per-node* charge: charge
                 // it once per stranded expansion instead, letting one unit queue
                 // a whole neighbour list, and this measured 1744 and 1034.
@@ -5849,7 +5850,7 @@ mod tests {
     }
 
     /// 200 clusters of 50 rows, far apart, and one row in ten matches: about five a cluster.
-    /// Before a filtered search looked further on its way down, 47 of these 500 found nothing
+    /// Before a filtered search looked further on its way down, 42 of these 500 found nothing
     /// right. Observed: none.
     #[test]
     fn a_filtered_search_reaches_small_clusters() {
