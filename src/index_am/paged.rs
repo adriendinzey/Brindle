@@ -828,11 +828,12 @@ pub(crate) unsafe fn build(
 
 const ATTR_COUNT_DISAGREES: &str = "element attribute count disagrees with the metapage";
 
-/// Most vector components a [`NodeCache`] holds: 16 MiB of `f32`. An insert at
-/// the default `ef_construction` reads about 1 900 nodes, which fits even at
-/// [`page::MAX_INDEXABLE_DIM`]; the cap is for a much larger setting. Past it,
-/// nodes not already held are read from their pages every time, so an insert
-/// that far past the default gives back part of what the cache saves.
+/// Most vector components a [`NodeCache`] holds for each search an insert makes:
+/// 16 MiB of `f32`. A search at the default `ef_construction` reads about 1 900
+/// nodes, which fits even at [`page::MAX_INDEXABLE_DIM`]; the cap is for a much
+/// larger setting. Past it, nodes not already held are read from their pages
+/// every time, so an insert that far past the default gives back part of what
+/// the cache saves.
 const NODE_CACHE_CAP: usize = 4 << 20;
 
 /// The nodes one insert has read, so each comes off its page once.
@@ -854,7 +855,8 @@ struct NodeCache {
     /// Every held attribute row, end to end, when the index keeps attributes in
     /// its neighbor lists: linking a node writes its row beside its address.
     attrs: Vec<AttrValue>,
-    /// Most components `data` may hold: [`NODE_CACHE_CAP`], outside tests.
+    /// Most components `data` may hold: [`NODE_CACHE_CAP`] for each search,
+    /// outside tests.
     cap: usize,
 }
 
@@ -863,9 +865,17 @@ impl NodeCache {
     ///
     /// The search visits up to `ef_construction` nodes' neighbors, so their
     /// product is about how many nodes it reads: 2 048 at the defaults, where
-    /// 1 700 to 1 900 is typical. Memory that goes unused is never touched.
+    /// 1 700 to 1 900 is typical. Under inner product an insert searches a second
+    /// time, by L2, unless all the rows it meets are as long as the new one. The
+    /// two read about 3 000 nodes. Memory that goes unused is never touched.
     fn for_insert(meta: &Meta, params: &GraphParams, cap: usize) -> Self {
-        let nodes = (params.ef_construction * params.degree_cap(0)).min(meta.node_count as usize);
+        let searches = match params.metric {
+            Metric::InnerProduct => 2,
+            Metric::L2 | Metric::Cosine => 1,
+        };
+        let cap = searches * cap;
+        let nodes = searches * params.ef_construction * params.degree_cap(0);
+        let nodes = nodes.min(meta.node_count as usize);
         let mut cache = Self {
             nodes: NodeMap::default(),
             data: Vec::new(),

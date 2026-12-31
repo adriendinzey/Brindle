@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::{
     check_vector, choose_neighbors, is_as_long, select_among, select_neighbors, Cand, GraphStore,
-    Hnsw, HnswError, HnswParams, NodeRef, Scratch, Selection,
+    Hnsw, HnswError, HnswParams, Lengths, NodeRef, Scratch, Selection,
 };
 use crate::distance::dot;
 use crate::filter::AttrValue;
@@ -84,7 +84,8 @@ impl Host for () {}
 /// build of clustered rows computed. The price is about 140 bytes a row at the default
 /// parameters, until the build is finished.
 ///
-/// A list chosen by two distances at once ([`Lengths::Differ`]) has nothing here.
+/// A list chosen by two distances at once ([`select_by_both`](super::select_by_both)) has
+/// no verdicts here, only distances.
 #[derive(Default)]
 struct Memory {
     /// How far each neighbor is from the node whose list it is in, slot for slot beside
@@ -176,22 +177,15 @@ struct BackEdge {
     dist: f32,
 }
 
-/// What is known of the rows' lengths, which decides how they are linked under inner
-/// product.
-#[derive(Clone, Copy, PartialEq)]
-enum Lengths {
-    /// All have this squared length, or nearly. Other metrics stay here, whatever the
-    /// rows are like.
-    Same(Option<f32>),
-    Differ,
-}
-
 /// Builds an [`Hnsw`] from rows added in order.
 pub struct GraphBuilder<H: Host = ()> {
     graph: Hnsw,
     /// Nodes `linked..` are stored in `graph` but nothing leads to them yet.
     linked: usize,
-    lengths: Lengths,
+    /// The squared length of every node under inner product. Otherwise empty.
+    lengths: Vec<f32>,
+    /// Whether all of those are the same, or nearly.
+    one_length: bool,
     memory: Memory,
     threads: usize,
     host: H,
@@ -204,7 +198,8 @@ impl<H: Host> GraphBuilder<H> {
         Self {
             graph: Hnsw::new(params),
             linked: 0,
-            lengths: Lengths::Same(None),
+            lengths: Vec::new(),
+            one_length: true,
             memory: Memory::default(),
             threads: threads.max(1),
             host,
@@ -219,7 +214,11 @@ impl<H: Host> GraphBuilder<H> {
     /// Add a row and its filterable attributes, returning its node id. An error leaves
     /// a graph that is only good for dropping.
     pub fn add(&mut self, vector: Vec<f32>, attrs: Vec<AttrValue>) -> Result<usize, HnswError> {
-        self.note_length(&vector);
+        if self.graph.metric == Metric::InnerProduct {
+            let length = dot(&vector, &vector);
+            self.lengths.push(length);
+            self.one_length &= is_as_long(self.lengths[0], length);
+        }
         if self.graph.len() < SERIAL_ROWS {
             let id = self.graph.insert_with_attrs(vector, attrs)?;
             self.linked = self.graph.len();
@@ -234,32 +233,24 @@ impl<H: Host> GraphBuilder<H> {
         Ok(id)
     }
 
-    fn note_length(&mut self, vector: &[f32]) {
-        if self.graph.metric != Metric::InnerProduct {
-            return;
-        }
-        if let Lengths::Same(first) = self.lengths {
-            let length = dot(vector, vector);
-            let first = first.unwrap_or(length);
-            self.lengths = if is_as_long(first, length) {
-                Lengths::Same(Some(first))
-            } else {
-                self.memory = Memory::default();
-                Lengths::Differ
-            };
-        }
-    }
-
     /// The finished graph.
     pub fn finish(mut self) -> Result<Hnsw, HnswError> {
         self.link_batch()?;
         Ok(self.graph)
     }
 
+    fn lengths(&self) -> Lengths<'_> {
+        if self.one_length {
+            Lengths::Same
+        } else {
+            Lengths::Each(&self.lengths)
+        }
+    }
+
     fn link_batch(&mut self) -> Result<(), HnswError> {
         let first = self.linked;
         let rows = self.graph.len() - first;
-        let one_length = self.lengths != Lengths::Differ;
+        let lengths = self.lengths();
 
         let chosen = self.share_out(rows, 1, |graph, i, scratch| {
             let id = first + i;
@@ -277,17 +268,15 @@ impl<H: Host> GraphBuilder<H> {
                 vector,
                 level,
                 &peers,
-                one_length,
+                lengths,
                 scratch,
             )
         })?;
 
-        if one_length {
-            let nothing_known = self.memory.judged.is_empty();
-            self.memory.grow(&self.graph);
-            if nothing_known {
-                self.memory.catch_up(&self.graph, first)?;
-            }
+        let nothing_known = self.memory.judged.is_empty();
+        self.memory.grow(&self.graph);
+        if nothing_known {
+            self.memory.catch_up(&self.graph, first)?;
         }
         let mut back: Vec<BackEdge> = Vec::new();
         for (id, lists) in (first..).zip(&chosen) {
@@ -315,7 +304,7 @@ impl<H: Host> GraphBuilder<H> {
         // changes nothing.
         let part = (NEIGHBORS_HELD / self.graph.max_degree(0)).max(1);
         for nodes in nodes.chunks(part) {
-            let memory = &self.memory;
+            let (lengths, memory) = (self.lengths(), &self.memory);
             let lists = self.share_out(nodes.len(), LISTS_AT_ONCE, |graph, i, scratch| {
                 let BackEdge { node, layer, .. } = nodes[i][0];
                 let id = node as usize;
@@ -324,12 +313,9 @@ impl<H: Host> GraphBuilder<H> {
                     return Ok(None);
                 }
                 let base = graph.vector(id);
-                let selecting = &mut scratch.selecting;
-                if !one_length {
-                    let old = graph.neighbors(id, layer).iter().map(|&n| n.into());
-                    let ids: Vec<NodeRef> = old.chain(nodes[i].iter().map(|e| e.row)).collect();
-                    return select_among(graph, node, base, &ids, cap, selecting).map(Some);
-                }
+                let old = graph.neighbors(id, layer).iter().map(|&n| n.into());
+                let ids = old.chain(nodes[i].iter().map(|e| e.row));
+                let one_length = lengths.are_same(node, ids) == Some(true);
                 scratch.pruning.clear();
                 let edges = nodes[i].iter();
                 scratch.pruning.extend(edges.map(|e| Cand {
@@ -337,7 +323,14 @@ impl<H: Host> GraphBuilder<H> {
                     id: e.row,
                 }));
                 let candidates = memory.candidates(graph, id, layer, &mut scratch.pruning);
-                select_neighbors(graph, node, base, candidates, vec![], cap, selecting).map(Some)
+                let selecting = &mut scratch.selecting;
+                let selected = if one_length {
+                    select_neighbors(graph, node, base, candidates, cap, selecting)?
+                } else {
+                    let candidates: Vec<Cand> = candidates.map(|(cand, _)| cand).collect();
+                    select_among(graph, node, base, &candidates, cap, selecting)?
+                };
+                Ok(Some(selected))
             })?;
             for (edges, pruned) in nodes.iter().zip(&lists) {
                 let BackEdge { node, layer, .. } = edges[0];
@@ -363,16 +356,13 @@ impl<H: Host> GraphBuilder<H> {
     fn set_list(&mut self, id: usize, layer: usize, selected: &Selection) {
         let ids: Vec<u32> = selected.ids().map(|n| n as u32).collect();
         self.graph.set_neighbors(id, layer, &ids);
-        if self.lengths == Lengths::Differ {
-            return;
-        }
         let from = self.graph.layer_slot(id, layer);
         for (dist, cand) in self.memory.dists[from..].iter_mut().zip(&selected.list) {
             *dist = cand.dist;
         }
         self.memory.judged[self.graph.layer_base[id] as usize + layer] = Judged {
             passed: selected.passed as u32,
-            all: selected.list.len() as u32,
+            all: selected.judged as u32,
         };
     }
 
@@ -382,9 +372,7 @@ impl<H: Host> GraphBuilder<H> {
         let from = self.graph.layer_slot(id, layer) + self.graph.link_counts[list] as usize;
         for (slot, edge) in (from..).zip(edges) {
             self.graph.links[slot] = edge.row as u32;
-            if self.lengths != Lengths::Differ {
-                self.memory.dists[slot] = edge.dist;
-            }
+            self.memory.dists[slot] = edge.dist;
         }
         self.graph.link_counts[list] += edges.len() as u32;
     }
@@ -615,12 +603,23 @@ mod tests {
         rows
     }
 
+    /// Rows of one length but for a few odd ones, all of which come after several batches.
+    fn mostly_of_one_length() -> Vec<Vec<f32>> {
+        let mut rows = of_one_length(rows(ROWS, false));
+        for (i, times) in [(300, 0.0), (330, 3.0), (331, 0.2), (390, 1.1)] {
+            rows[i].iter_mut().for_each(|x| *x *= times);
+        }
+        rows
+    }
+
     #[test]
     fn remembering_verdicts_does_not_change_the_graph() {
         for (metric, m, gamma, rows) in [
             (Metric::L2, 16, 1.0, awkward_rows()),
             (Metric::Cosine, 16, 1.0, awkward_rows()),
             (Metric::InnerProduct, 4, 1.0, of_one_length(awkward_rows())),
+            (Metric::InnerProduct, 16, 1.0, awkward_rows()),
+            (Metric::InnerProduct, 4, 1.0, mostly_of_one_length()),
             (Metric::L2, 4, 2.5, rows(ROWS, false)),
             (Metric::Cosine, 4, 1.0, rows(ROWS, true)),
         ] {
@@ -648,6 +647,7 @@ mod tests {
             (Metric::L2, awkward_rows()),
             (Metric::Cosine, awkward_rows()),
             (Metric::InnerProduct, of_one_length(awkward_rows())),
+            (Metric::InnerProduct, mostly_of_one_length()),
         ] {
             let mut builder = GraphBuilder::new(params(metric), 1, ());
             for row in rows {
@@ -679,9 +679,8 @@ mod tests {
                     let cap = graph.max_degree(layer);
                     let (node, base) = (id as NodeRef, graph.vector(id));
                     let mut selecting = super::super::Selecting::default();
-                    let again =
-                        select_neighbors(graph, node, base, fresh, vec![], cap, &mut selecting)
-                            .expect("a list of nodes there are");
+                    let again = select_neighbors(graph, node, base, fresh, cap, &mut selecting)
+                        .expect("a list of nodes there are");
                     assert_eq!(again.passed, known.passed as usize);
                     assert_eq!(again.ids().collect::<Vec<_>>(), was);
                 }
@@ -711,19 +710,22 @@ mod tests {
     #[test]
     fn every_row_can_be_reached() {
         const COUNT: usize = 2000;
+        let few_odd = mostly_of_one_length();
         for (what, rows) in [
             ("clusters", rows(COUNT, false)),
             ("leaning rows", leaning_rows(COUNT)),
+            ("a few of another length", few_odd),
         ] {
+            let count = rows.len();
             for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
                 for (how, graph) in [
                     ("in batches", build(params(metric), 2, (), &rows)),
                     ("one by one", one_by_one(params(metric), &rows)),
                 ] {
-                    let found = graph.search(&rows[0], COUNT, COUNT).expect("search");
-                    let lost = COUNT - found.len();
+                    let found = graph.search(&rows[0], count, count).expect("search");
+                    let lost = count - found.len();
                     assert!(
-                        lost <= COUNT / 1000,
+                        lost <= count / 1000,
                         "{metric:?}, {what}, {how}: {lost} lost"
                     );
                 }
@@ -766,12 +768,12 @@ mod tests {
         let rows = of_one_length(rows(ROWS, false));
         let mut told = GraphBuilder::new(params(Metric::InnerProduct), 2, ());
         let mut untold = GraphBuilder::new(params(Metric::InnerProduct), 2, ());
-        untold.lengths = Lengths::Differ;
+        untold.one_length = false;
         for row in &rows {
             told.add(row.clone(), Vec::new()).expect("a good row");
             untold.add(row.clone(), Vec::new()).expect("a good row");
         }
-        assert!(told.lengths != Lengths::Differ, "rounding makes a length");
+        assert!(told.one_length, "rounding makes a length");
         let told = told.finish().expect("a graph").to_bytes();
         assert!(told == untold.finish().expect("a graph").to_bytes());
     }

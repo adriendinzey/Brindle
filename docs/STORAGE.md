@@ -427,6 +427,11 @@ pub trait GraphStore {
     fn distance_and_tombstone(&self, query: &[f32], node: NodeRef)
         -> Result<(f32, Option<bool>), Self::Error>;
 
+    /// The same under `metric`, which need not be the graph's own. An insert under
+    /// inner product asks for it (§ 7.2 step 2). The default copies the vector out.
+    fn distance_under(&self, metric: Metric, query: &[f32], node: NodeRef)
+        -> Result<(f32, Option<bool>), Self::Error>;
+
     /// Copy `node`'s vector into `out`, for when it must outlive the page pin.
     fn load_vector(&self, node: NodeRef, out: &mut Vec<f32>) -> Result<(), Self::Error>;
 
@@ -624,8 +629,10 @@ what the code does today:
 
 The build still holds the whole graph in memory, unchanged from today. Until the graph is
 finished it also holds each link's distance and which links the selection rule has already
-judged, about 140 bytes a row at `m = 16`, so that pruning a list does not start over. Making
-build spill to disk under `maintenance_work_mem` is a separate, later concern.
+judged, about 140 bytes a row at `m = 16`, so that pruning a list does not start over. Under
+inner product a list whose rows differ in length is chosen by two rules (§ 7.2 step 2), and
+is judged afresh every time. Making build spill to disk under `maintenance_work_mem` is a
+separate, later concern.
 
 `ambuildempty` writes a metapage-only image (no elements, entry point invalid)
 to the init fork.
@@ -648,6 +655,10 @@ paged `GraphStore`:
    If the search meets rows with the same vector, the insert also follows their links to the
    one with the nearest id, at most 256 per layer, and considers that one's neighbors too.
    Only that row and those next to it will link back.
+   Under inner product, if the rows it meets are not all as long as the new one, it searches
+   a second time by L2, and up to three quarters of each list come from the first search and
+   the rest from the second. The two read about 3 000 nodes. Lists that are pruned in step 4
+   are divided in the same way. Nothing on a page says which links are which.
 3. Allocate and write the node (`add_node`): one **empty** neighbor chunk per
    layer, then the element tuple naming them (heap TID, attributes, vector,
    `neighbor_ptr[]`). Chunks before the element that points at them, so a write
