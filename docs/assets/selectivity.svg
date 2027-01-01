@@ -18,18 +18,18 @@
 <text x="342.9" y="296" class="ax mid">10%</text>
 <text x="463.1" y="296" class="ax mid">5%</text>
 <text x="742.0" y="296" class="ax mid">1%</text>
-<polyline points="64.0,90.7 342.9,116.7 463.1,136.0 742.0,82.0" fill="none" stroke="#2b6cb0" stroke-width="2.4"/>
+<polyline points="64.0,90.7 342.9,118.0 463.1,136.0 742.0,82.0" fill="none" stroke="#2b6cb0" stroke-width="2.4"/>
 <circle cx="64.0" cy="90.7" r="3.4" fill="#2b6cb0"/>
-<circle cx="342.9" cy="116.7" r="3.4" fill="#2b6cb0"/>
+<circle cx="342.9" cy="118.0" r="3.4" fill="#2b6cb0"/>
 <circle cx="463.1" cy="136.0" r="3.4" fill="#2b6cb0"/>
 <circle cx="742.0" cy="82.0" r="3.4" fill="#2b6cb0"/>
-<polyline points="64.0,110.0 342.9,147.3 463.1,154.7 742.0,262.0" fill="none" stroke="#b7791f" stroke-width="2.4"/>
-<circle cx="64.0" cy="110.0" r="3.4" fill="#b7791f"/>
-<circle cx="342.9" cy="147.3" r="3.4" fill="#b7791f"/>
-<circle cx="463.1" cy="154.7" r="3.4" fill="#b7791f"/>
+<polyline points="64.0,114.7 342.9,148.0 463.1,145.3 742.0,262.0" fill="none" stroke="#b7791f" stroke-width="2.4"/>
+<circle cx="64.0" cy="114.7" r="3.4" fill="#b7791f"/>
+<circle cx="342.9" cy="148.0" r="3.4" fill="#b7791f"/>
+<circle cx="463.1" cy="145.3" r="3.4" fill="#b7791f"/>
 <circle cx="742.0" cy="262.0" r="3.4" fill="#b7791f"/>
-<polyline points="64.0,140.7 342.9,244.0 463.1,255.3 742.0,272.0" fill="none" stroke="#c53030" stroke-width="2.4"/>
-<circle cx="64.0" cy="140.7" r="3.4" fill="#c53030"/>
+<polyline points="64.0,146.7 342.9,244.0 463.1,255.3 742.0,272.0" fill="none" stroke="#c53030" stroke-width="2.4"/>
+<circle cx="64.0" cy="146.7" r="3.4" fill="#c53030"/>
 <circle cx="342.9" cy="244.0" r="3.4" fill="#c53030"/>
 <circle cx="463.1" cy="255.3" r="3.4" fill="#c53030"/>
 <circle cx="742.0" cy="272.0" r="3.4" fill="#c53030"/>
@@ -39,42 +39,44 @@
 <circle cx="463.1" cy="78.0" r="3.4" fill="#4a5568"/>
 <circle cx="742.0" cy="78.0" r="3.4" fill="#4a5568"/>
 <text x="64" y="346" class="ttl">median latency in ms, lower is better (log scale)</text>
-<line x1="64" y1="528.9" x2="742" y2="528.9" class="grid"/>
-<text x="56" y="532.9" class="ax ar">1</text>
-<line x1="64" y1="499.3" x2="742" y2="499.3" class="grid"/>
-<text x="56" y="503.3" class="ax ar">2</text>
-<line x1="64" y1="460.1" x2="742" y2="460.1" class="grid"/>
-<text x="56" y="464.1" class="ax ar">5</text>
-<line x1="64" y1="430.5" x2="742" y2="430.5" class="grid"/>
-<text x="56" y="434.5" class="ax ar">10</text>
-<line x1="64" y1="400.9" x2="742" y2="400.9" class="grid"/>
-<text x="56" y="404.9" class="ax ar">20</text>
-<line x1="64" y1="361.8" x2="742" y2="361.8" class="grid"/>
-<text x="56" y="365.8" class="ax ar">50</text>
+<line x1="64" y1="549.1" x2="742" y2="549.1" class="grid"/>
+<text x="56" y="553.1" class="ax ar">0.5</text>
+<line x1="64" y1="520.3" x2="742" y2="520.3" class="grid"/>
+<text x="56" y="524.3" class="ax ar">1</text>
+<line x1="64" y1="491.5" x2="742" y2="491.5" class="grid"/>
+<text x="56" y="495.5" class="ax ar">2</text>
+<line x1="64" y1="453.4" x2="742" y2="453.4" class="grid"/>
+<text x="56" y="457.4" class="ax ar">5</text>
+<line x1="64" y1="424.6" x2="742" y2="424.6" class="grid"/>
+<text x="56" y="428.6" class="ax ar">10</text>
+<line x1="64" y1="395.8" x2="742" y2="395.8" class="grid"/>
+<text x="56" y="399.8" class="ax ar">20</text>
+<line x1="64" y1="357.7" x2="742" y2="357.7" class="grid"/>
+<text x="56" y="361.7" class="ax ar">50</text>
 <text x="64.0" y="572" class="ax mid">50%</text>
 <text x="342.9" y="572" class="ax mid">10%</text>
 <text x="463.1" y="572" class="ax mid">5%</text>
 <text x="742.0" y="572" class="ax mid">1%</text>
-<polyline points="64.0,522.3 342.9,470.4 463.1,467.4 742.0,451.6" fill="none" stroke="#2b6cb0" stroke-width="2.4"/>
-<circle cx="64.0" cy="522.3" r="3.4" fill="#2b6cb0"/>
-<circle cx="342.9" cy="470.4" r="3.4" fill="#2b6cb0"/>
-<circle cx="463.1" cy="467.4" r="3.4" fill="#2b6cb0"/>
-<circle cx="742.0" cy="451.6" r="3.4" fill="#2b6cb0"/>
-<polyline points="64.0,544.5 342.9,458.2 463.1,451.6 742.0,360.0" fill="none" stroke="#b7791f" stroke-width="2.4"/>
-<circle cx="64.0" cy="544.5" r="3.4" fill="#b7791f"/>
-<circle cx="342.9" cy="458.2" r="3.4" fill="#b7791f"/>
-<circle cx="463.1" cy="451.6" r="3.4" fill="#b7791f"/>
-<circle cx="742.0" cy="360.0" r="3.4" fill="#b7791f"/>
-<polyline points="64.0,533.6 342.9,533.8 463.1,534.1 742.0,533.3" fill="none" stroke="#c53030" stroke-width="2.4"/>
-<circle cx="64.0" cy="533.6" r="3.4" fill="#c53030"/>
-<circle cx="342.9" cy="533.8" r="3.4" fill="#c53030"/>
-<circle cx="463.1" cy="534.1" r="3.4" fill="#c53030"/>
-<circle cx="742.0" cy="533.3" r="3.4" fill="#c53030"/>
-<polyline points="64.0,387.9 342.9,408.2 463.1,411.8 742.0,415.3" fill="none" stroke="#4a5568" stroke-width="2.4"/>
-<circle cx="64.0" cy="387.9" r="3.4" fill="#4a5568"/>
-<circle cx="342.9" cy="408.2" r="3.4" fill="#4a5568"/>
-<circle cx="463.1" cy="411.8" r="3.4" fill="#4a5568"/>
-<circle cx="742.0" cy="415.3" r="3.4" fill="#4a5568"/>
+<polyline points="64.0,518.3 342.9,465.3 463.1,461.7 742.0,446.6" fill="none" stroke="#2b6cb0" stroke-width="2.4"/>
+<circle cx="64.0" cy="518.3" r="3.4" fill="#2b6cb0"/>
+<circle cx="342.9" cy="465.3" r="3.4" fill="#2b6cb0"/>
+<circle cx="463.1" cy="461.7" r="3.4" fill="#2b6cb0"/>
+<circle cx="742.0" cy="446.6" r="3.4" fill="#2b6cb0"/>
+<polyline points="64.0,544.7 342.9,455.9 463.1,449.7 742.0,359.8" fill="none" stroke="#b7791f" stroke-width="2.4"/>
+<circle cx="64.0" cy="544.7" r="3.4" fill="#b7791f"/>
+<circle cx="342.9" cy="455.9" r="3.4" fill="#b7791f"/>
+<circle cx="463.1" cy="449.7" r="3.4" fill="#b7791f"/>
+<circle cx="742.0" cy="359.8" r="3.4" fill="#b7791f"/>
+<polyline points="64.0,530.0 342.9,530.5 463.1,529.0 742.0,529.0" fill="none" stroke="#c53030" stroke-width="2.4"/>
+<circle cx="64.0" cy="530.0" r="3.4" fill="#c53030"/>
+<circle cx="342.9" cy="530.5" r="3.4" fill="#c53030"/>
+<circle cx="463.1" cy="529.0" r="3.4" fill="#c53030"/>
+<circle cx="742.0" cy="529.0" r="3.4" fill="#c53030"/>
+<polyline points="64.0,383.6 342.9,404.3 463.1,408.0 742.0,411.8" fill="none" stroke="#4a5568" stroke-width="2.4"/>
+<circle cx="64.0" cy="383.6" r="3.4" fill="#4a5568"/>
+<circle cx="342.9" cy="404.3" r="3.4" fill="#4a5568"/>
+<circle cx="463.1" cy="408.0" r="3.4" fill="#4a5568"/>
+<circle cx="742.0" cy="411.8" r="3.4" fill="#4a5568"/>
 <text x="403" y="594" class="ax mid">share of rows matching the predicate</text>
 <line x1="64" y1="612" x2="86" y2="612" stroke="#2b6cb0" stroke-width="2.4"/>
 <circle cx="75" cy="612" r="3.4" fill="#2b6cb0"/>
@@ -88,5 +90,5 @@
 <line x1="64" y1="628" x2="86" y2="628" stroke="#4a5568" stroke-width="2.4"/>
 <circle cx="75" cy="628" r="3.4" fill="#4a5568"/>
 <text x="92" y="632" class="lg">exact scan (the ceiling)</text>
-<!-- plotted brindle:50:0.9367:1.167;brindle:10:0.8067:3.933;brindle:5:0.7100:4.220;brindle:1:0.9800:6.110;exact:50:1.0000:27.136;exact:10:1.0000:16.846;exact:5:1.0000:15.497;exact:1:1.0000:14.294;pgv_iter:50:0.8400:0.695;pgv_iter:10:0.6533:5.237;pgv_iter:5:0.6167:6.104;pgv_iter:1:0.0800:52.137;pgv_post:50:0.6867:0.897;pgv_post:10:0.1700:0.892;pgv_post:5:0.1133:0.885;pgv_post:1:0.0300:0.902 -->
+<!-- plotted brindle:50:0.9367:1.050;brindle:10:0.8000:3.754;brindle:5:0.7100:4.095;brindle:1:0.9800:5.895;exact:50:1.0000:26.827;exact:10:1.0000:16.311;exact:5:1.0000:14.922;exact:1:1.0000:13.624;pgv_iter:50:0.8167:0.556;pgv_iter:10:0.6500:4.709;pgv_iter:5:0.6633:5.474;pgv_iter:1:0.0800:47.547;pgv_post:50:0.6567:0.792;pgv_post:10:0.1700:0.783;pgv_post:5:0.1133:0.811;pgv_post:1:0.0300:0.812 -->
 </svg>
